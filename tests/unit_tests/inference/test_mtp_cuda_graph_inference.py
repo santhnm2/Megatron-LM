@@ -477,13 +477,13 @@ class TestMTPCudaGraphInference:
 
         for batch_size in batch_sizes[:3]:
             hidden = torch.randn(
-                batch_size, 1, self.HIDDEN_SIZE, device='cuda', dtype=torch.bfloat16
+                batch_size, 1, self.HIDDEN_SIZE, device="cuda", dtype=torch.bfloat16
             )
             dist.broadcast(hidden, src=0)
             hidden_sp = scatter_to_sequence_parallel_region(hidden, group=tp_group)
-            token_ids = torch.randint(0, self.VOCAB_SIZE, (1, batch_size), device='cuda')
+            token_ids = torch.randint(0, self.VOCAB_SIZE, (1, batch_size), device="cuda")
             dist.broadcast(token_ids, src=0)
-            position_ids = torch.arange(batch_size, device='cuda', dtype=torch.int64).unsqueeze(0)
+            position_ids = torch.arange(batch_size, device="cuda", dtype=torch.int64).unsqueeze(0)
 
             def mtp_step(**kwargs):
                 h, logits = unwrapped.compute_mtp_single_step(

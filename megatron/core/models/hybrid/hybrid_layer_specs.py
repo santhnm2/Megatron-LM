@@ -1,5 +1,5 @@
 # Copyright (c) 2023-2026, NVIDIA CORPORATION. All rights reserved.
-from dataclasses import fields, is_dataclass, replace
+from dataclasses import dataclass, fields, is_dataclass, replace
 from functools import partial
 
 from megatron.core.extensions.transformer_engine import (
@@ -27,7 +27,10 @@ from megatron.core.ssm.gated_delta_product import (
 from megatron.core.ssm.mamba_layer import MambaLayer, MambaLayerSubmodules
 from megatron.core.ssm.mamba_mixer import MambaMixer, MambaMixerSubmodules
 from megatron.core.ssm.mlp_layer import MLPLayer
-from megatron.core.ssm.wide_residual_mamba_layer import WideResidualMambaLayer
+from megatron.core.ssm.wide_residual_mamba_layer import (
+    WideResidualMambaLayer,
+    WideResidualMambaLayerSubmodules,
+)
 from megatron.core.tensor_parallel import (
     InferenceColumnParallelLinear,
     InferenceLayerNormColumnParallelLinear,
@@ -79,7 +82,11 @@ from megatron.core.transformer.transformer_layer import (
     TransformerLayer,
     TransformerLayerSubmodules,
 )
-from megatron.core.transformer.wide_residual_transformer_layer import WideResidualTransformerLayer
+from megatron.core.transformer.wide_residual import DeferredWrite, WriteReadNorm
+from megatron.core.transformer.wide_residual_transformer_layer import (
+    WideResidualTransformerLayer,
+    WideResidualTransformerLayerSubmodules,
+)
 
 # This should be private and should not be used outside of this file.
 moe = get_moe_module_spec(
@@ -731,6 +738,135 @@ def with_norm_backend(stack_spec: ModuleSpec, norm_backend: str = "te") -> Modul
     if norm_backend == "te":
         return stack_spec
     return _replace_norm(stack_spec, get_norm_module_spec(norm_backend))
+
+
+@dataclass
+class _ShortcutFusionSubmodules(HybridStackSubmodules):
+    first_layer_submodules: HybridStackSubmodules | None = None
+    last_layer_submodules: HybridStackSubmodules | None = None
+
+
+class _ShortcutFusionStack(HybridStack):
+    """Select the first, interior and last seam specs as the physical layers are built."""
+
+    def __init__(self, config, submodules, *args, **kwargs):
+        # HybridStack looks up each physical layer's ModuleSpec before appending it.
+        # Scope the lookup to this build so shared stack specs can be reused.
+        stack = self
+
+        class LayerSpecs:
+            def __getattr__(self, name):
+                index = len(stack.layers)
+                if index == 0 and stack.layer_config_list:
+                    return getattr(submodules.first_layer_submodules, name)
+                if index == len(stack.layer_config_list) - 1:
+                    return getattr(submodules.last_layer_submodules, name)
+                return getattr(submodules, name)
+
+        super().__init__(config, LayerSpecs(), *args, **kwargs)
+
+
+def _shortcut_fusion_layer_specs(spec: ModuleSpec) -> tuple[ModuleSpec, ModuleSpec, ModuleSpec]:
+    """Move the input norm into the residual read and defer writes at interior seams."""
+    # The fused kernel performs the layernorm, so first map the linear's layernorm to its
+    # no norm version, while keeping the checkpoint key unchanged
+    try:
+        location = spec.module.get_input_layernorm_module(spec.submodules)
+    except ValueError:
+        return (spec,) * 3
+    if len(location) == 1:
+        (norm,) = location
+        without_norm = {norm: IdentityOp}
+        norm_key = f"{norm}.weight"
+    else:
+        branch_name, projection = location
+        branch = getattr(spec.submodules, branch_name)
+        # Dense MLP binds submodules by keyword. Attention and mixers use ModuleSpec.
+        if isinstance(branch, partial):
+            modules, rebuild = branch.keywords["submodules"], partial
+        else:
+            modules, rebuild = branch.submodules, replace
+        linear = {
+            TELayerNormColumnParallelLinear: TEColumnParallelLinear,
+            InferenceLayerNormColumnParallelLinear: InferenceColumnParallelLinear,
+        }.get(getattr(modules, projection, None))
+        if linear is None:
+            return (spec,) * 3
+        modules = replace(modules, **{projection: linear})
+        without_norm = {branch_name: rebuild(branch, submodules=modules)}
+        norm_key = f"{branch_name}.{projection}.layer_norm_weight"
+
+    # Map the fused residual read's weight to the original norm key.
+    if spec.module is WideResidualMambaLayer:
+        layer = WideResidualMambaLayerSubmodules.widen(spec.submodules)
+        suffix = ""
+    else:
+        layer = WideResidualTransformerLayerSubmodules.widen(spec.submodules)
+        suffix = "_mlp" if layer.self_attention is IdentityOp else "_self_attn"
+    read = f"residual_read{suffix}"
+    write = {f"residual_write{suffix}": DeferredWrite}
+    fused_read = replace(
+        layer,
+        **without_norm,
+        **{read: WriteReadNorm},
+        sharded_state_dict_keys_map={
+            **layer.sharded_state_dict_keys_map,
+            f"{read}.weight": norm_key,
+        },
+    )
+
+    first = replace(spec, submodules=replace(layer, **write))
+    middle = replace(spec, submodules=replace(fused_read, **write))
+    last = replace(spec, submodules=fused_read)
+    return first, middle, last
+
+
+_shortcut_fusion_specs: list[tuple[ModuleSpec, ModuleSpec]] = []
+
+
+def register_shortcut_fusion_stack_spec(stack_spec: ModuleSpec) -> ModuleSpec:
+    """Build the static fused counterpart and associate it with this exact wide-residual spec."""
+    submodules = stack_spec.submodules
+    first, middle, last = {}, {}, {}
+    for name, layer in vars(submodules).items():
+        if isinstance(layer, ModuleSpec) and layer.module in (
+            WideResidualMambaLayer,
+            WideResidualTransformerLayer,
+        ):
+            first[name], middle[name], last[name] = _shortcut_fusion_layer_specs(layer)
+    fused = replace(
+        stack_spec,
+        module=_ShortcutFusionStack,
+        submodules=_ShortcutFusionSubmodules(
+            **(vars(submodules) | middle),
+            first_layer_submodules=replace(submodules, **first),
+            last_layer_submodules=replace(submodules, **last),
+        ),
+    )
+    _shortcut_fusion_specs.append((stack_spec, fused))
+    return fused
+
+
+wide_residual_fused_hybrid_stack_spec = register_shortcut_fusion_stack_spec(
+    wide_residual_hybrid_stack_spec
+)
+wide_residual_fused_gated_delta_product_stack_spec = register_shortcut_fusion_stack_spec(
+    wide_residual_gated_delta_product_stack_spec
+)
+wide_residual_fused_hybrid_inference_stack_spec = register_shortcut_fusion_stack_spec(
+    wide_residual_hybrid_inference_stack_spec
+)
+wide_residual_fused_gated_delta_product_inference_stack_spec = register_shortcut_fusion_stack_spec(
+    wide_residual_gated_delta_product_inference_stack_spec
+)
+
+
+def shortcut_fusion_stack_spec(stack_spec: ModuleSpec) -> ModuleSpec:
+    """Select a registered fused counterpart. Other specs own their seams."""
+    for wide, fused in _shortcut_fusion_specs:
+        if stack_spec is wide:
+            return fused
+    return stack_spec
 
 
 # Backward-compatible aliases

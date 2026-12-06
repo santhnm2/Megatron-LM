@@ -3,17 +3,37 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, fields
 from typing import Optional
 
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.spec_utils import build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer, TransformerLayerSubmodules
 from megatron.core.transformer.wide_residual import (
     StreamwiseSigmoidWideResidualConnection,
+    _unfused_error,
     apply_combined_residual_keys,
     load_residual_state,
 )
+
+
+@dataclass
+class WideResidualTransformerLayerSubmodules(TransformerLayerSubmodules):
+    """TransformerLayerSubmodules plus the branches' wide-residual connections (a fused spec
+    selects WriteReadNorm reads and DeferredWrite writes)."""
+
+    residual_read_self_attn: type = StreamwiseSigmoidWideResidualConnection
+    residual_write_self_attn: type = StreamwiseSigmoidWideResidualConnection
+    residual_read_mlp: type = StreamwiseSigmoidWideResidualConnection
+    residual_write_mlp: type = StreamwiseSigmoidWideResidualConnection
+
+    @classmethod
+    def widen(cls, submodules: TransformerLayerSubmodules):
+        """``submodules`` with the default wide-residual connections."""
+        return cls(**{f.name: getattr(submodules, f.name) for f in fields(submodules)})
 
 
 class WideResidualTransformerLayer(TransformerLayer):
@@ -21,10 +41,67 @@ class WideResidualTransformerLayer(TransformerLayer):
 
     supports_wide_residual_connections: bool = True
 
+    @staticmethod
+    def _is_attention_layer(submodules: TransformerLayerSubmodules) -> bool:
+        """Whether a single-branch layer's branch is attention (else its MLP)."""
+        attention = submodules.self_attention is not IdentityOp
+        if attention == (submodules.mlp is not IdentityOp):
+            raise ValueError("a fused layer has exactly one of self_attention and mlp")
+        return attention
+
+    @classmethod
+    def get_input_layernorm_module(cls, submodules: TransformerLayerSubmodules) -> tuple[str, ...]:
+        """Where a spec puts this single-branch layer's input RMSNorm, as attribute names from
+        the layer: fused into attention's linear_qkv (or a GDN mixer's in_proj); fused into the
+        MLP's linear_fc1, or held in pre_mlp_layernorm (MoE). Raises elsewhere."""
+        if not cls._is_attention_layer(submodules):
+            if submodules.pre_mlp_layernorm is not IdentityOp:
+                return ("pre_mlp_layernorm",)
+            return ("mlp", "linear_fc1")
+        attention = getattr(submodules.self_attention, "submodules", None)
+        for projection in ("linear_qkv", "in_proj"):
+            if submodules.input_layernorm is IdentityOp and hasattr(attention, projection):
+                return ("self_attention", projection)
+        raise ValueError(
+            "its input RMSNorm must be fused into self_attention's linear_qkv or in_proj"
+        )
+
+    def seam_connections(self):
+        """Return the constructed residual read and write for this branch."""
+        if self._is_attention_layer(self.submodules_config):
+            return self.residual_read_self_attn, self.residual_write_self_attn
+        return self.residual_read_mlp, self.residual_write_mlp
+
+    def seam_read_consumers(self):
+        """Return the modules consuming the fused branch input."""
+        from megatron.core.transformer.experimental_attention_variant.dsa_gqa import (
+            DSGroupedSelfAttention,
+        )
+        from megatron.core.transformer.moe.moe_layer import MoELayer
+
+        if isinstance(self.mlp, MoELayer):
+            return (self.mlp,)
+        if isinstance(self.self_attention, DSGroupedSelfAttention):
+            # QKV and the DSA indexer share the same BF16 input.
+            return (self.self_attention,)
+        location = self.get_input_layernorm_module(self.submodules_config)
+        if len(location) != 2:
+            raise _unfused_error(self)
+        return (self.get_submodule(".".join(location)),)
+
+    def seam_write_producers(self):
+        """Return the projection producing the branch update, if any."""
+        if self._is_attention_layer(self.submodules_config):
+            projection = getattr(self.self_attention, "linear_proj", None)
+            if projection is None:
+                projection = getattr(self.self_attention, "out_proj", None)
+            return (projection,)
+        return (getattr(self.mlp, "linear_fc2", None),)
+
     def __init__(
         self,
         config: TransformerConfig,
-        submodules: TransformerLayerSubmodules,
+        submodules: WideResidualTransformerLayerSubmodules | TransformerLayerSubmodules,
         layer_number: int = 1,
         hidden_dropout: Optional[float] = None,
         pg_collection: Optional[ProcessGroupCollection] = None,
@@ -35,6 +112,8 @@ class WideResidualTransformerLayer(TransformerLayer):
         hash_moe_layer_threshold: Optional[int] = None,
         name: str | None = None,
     ) -> None:
+        if not isinstance(submodules, WideResidualTransformerLayerSubmodules):
+            submodules = WideResidualTransformerLayerSubmodules.widen(submodules)
         if is_mtp_layer:
             raise ValueError(
                 "MTP auxiliary stacks must use ordinary-width TransformerLayer, not "
@@ -61,21 +140,29 @@ class WideResidualTransformerLayer(TransformerLayer):
         self.residual_read_self_attn = None
         self.residual_write_self_attn = None
         if has_attention:
-            self.residual_read_self_attn = StreamwiseSigmoidWideResidualConnection(
-                config, self.layer_number, "self_attention", operation="read"
+            self.residual_read_self_attn = build_module(
+                submodules.residual_read_self_attn,
+                config,
+                self.layer_number,
+                "self_attention",
+                operation="read",
             )
-            self.residual_write_self_attn = StreamwiseSigmoidWideResidualConnection(
-                config, self.layer_number, "self_attention", operation="write"
+            self.residual_write_self_attn = build_module(
+                submodules.residual_write_self_attn,
+                config,
+                self.layer_number,
+                "self_attention",
+                operation="write",
             )
 
         self.residual_read_mlp = None
         self.residual_write_mlp = None
         if has_mlp:
-            self.residual_read_mlp = StreamwiseSigmoidWideResidualConnection(
-                config, self.layer_number, "mlp", operation="read"
+            self.residual_read_mlp = build_module(
+                submodules.residual_read_mlp, config, self.layer_number, "mlp", operation="read"
             )
-            self.residual_write_mlp = StreamwiseSigmoidWideResidualConnection(
-                config, self.layer_number, "mlp", operation="write"
+            self.residual_write_mlp = build_module(
+                submodules.residual_write_mlp, config, self.layer_number, "mlp", operation="write"
             )
 
         self.register_load_state_dict_pre_hook(load_residual_state)

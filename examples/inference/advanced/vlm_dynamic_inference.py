@@ -587,11 +587,8 @@ def get_model(
     model = model[0]
     model.eval()
 
-    # Same MXFP8 weight conversion as the text path (get_model_for_inference). Only the
-    # language model is converted: the vision encoder and projector are TE modules, which
-    # cannot consume MCore MXFP8 weights.
-    unwrapped = unwrap_model(model)
-    language_model = getattr(unwrapped, 'language_model', unwrapped)
-    if language_model is not None:
-        quantize_model_weights_for_inference(language_model, args)
+    # Same MXFP8 weight conversion as the text path (get_model_for_inference). It converts
+    # only the inference-optimized layers; TE layers, such as the vision encoder and
+    # projector or a language model built with a TE spec, keep their TE storage.
+    quantize_model_weights_for_inference(model, args)
     return model

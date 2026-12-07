@@ -251,7 +251,7 @@ class MTPControllerMixin:
         under rejection sampling stores q, the backend's filtered distribution (`probs_kernel`,
         the request's temperature / top-k / top-p), in `_mtp_draft_probs[depth]` and samples
         the draft from that stored q, so verification uses exactly the distribution the draft
-        was drawn from. Greedy (top_k == 1) rows draft their argmax in every mode, and an
+        was drawn from. Greedy (`is_greedy`) rows draft their argmax in every mode, and an
         all-greedy batch keeps the plain sampler, so it is bit-identical across modes.
 
         Args:
@@ -263,9 +263,10 @@ class MTPControllerMixin:
             Tensor: `[num_rows]` draft tokens.
         """
         context = self.inference_wrapped_model.inference_context
-        # Pinned CPU metadata: no device sync. An all-greedy (top_k == 1) batch keeps the plain
-        # sampler in every mode, so its drafts are bit-identical across modes.
-        greedy = context.active_request_metadata["top_k"][:num_rows] == 1
+        # Pinned CPU metadata: no device sync. An all-greedy batch keeps the plain sampler in
+        # every mode, so its drafts are bit-identical across modes. Greedy rows are flagged by
+        # `is_greedy`; their top_k / top_p / temperature metadata hold neutral values.
+        greedy = context.active_request_metadata["is_greedy"][:num_rows].bool()
         if num_rows == 0 or bool(greedy.all()):
             return self._sample_from_logits_2d(logits_2d)
         if self._mtp_greedy_drafts():
@@ -323,12 +324,12 @@ class MTPControllerMixin:
         context = self.inference_wrapped_model.inference_context
         start = context.paused_request_count
         request_ids = context.request_ids[start : start + num_decode_requests].tolist()
-        top_k = context.active_request_metadata["top_k"][:num_decode_requests].tolist()
+        is_greedy = context.active_request_metadata["is_greedy"][:num_decode_requests].tolist()
         rows: List[int] = []
         draft_rows: List[int] = []
         plan_imported: Dict[int, Tuple[Tensor, Tensor]] = {}
-        for row, (rid, k) in enumerate(zip(request_ids, top_k)):
-            if k == 1:
+        for row, (rid, greedy) in enumerate(zip(request_ids, is_greedy)):
+            if greedy:
                 continue
             draft_row = row_of_request.get(rid)
             if draft_row is None:
@@ -758,10 +759,11 @@ class MTPControllerMixin:
 
         One varlen roll-by-one forward over all active requests' committed tokens, so a committed
         position p always holds draft KV = f(h_p^main + emb(t_{p+1})) and never a stale
-        chained-draft-hidden value (the cause of depth-increasing acceptance decay). K/V are pure
-        projections of the input (no RoPE), so only the write positions matter; the output hidden
-        is discarded. `_mtp_decode_commit_segments` and `_mtp_prefill_commit_segments` derive the
-        per-request positions.
+        chained-draft-hidden value (the cause of depth-increasing acceptance decay). K/V depend
+        only on the input and the write position (MLA's RoPE reads it from the context's token
+        positions; other heads have no RoPE), so only the write positions matter; the output
+        hidden is discarded. `_mtp_decode_commit_segments` and `_mtp_prefill_commit_segments`
+        derive the per-request positions.
 
         `token_row_indices` is the async-scheduling map from each token row of the current
         (survivor-ordered) batch to its row in the forward that produced `gathered_hidden`; None
@@ -1024,7 +1026,8 @@ class MTPControllerMixin:
             NVLSAllGatherVDispatcher.modify_real_token_count_for_mtp(total)
 
         token_ids = packed_tokens.view(1, -1).to(torch.long)
-        # Positions are unused for attention (no RoPE); the write positions come from the metadata.
+        # Attention takes its positions from the metadata's write maps (MLA's RoPE included), and
+        # MTP KV caching rejects learned position embeddings, so these positions are unused.
         position_ids = torch.zeros_like(token_ids)
         if padded_total > total:
             token_ids = F.pad(token_ids, (0, padded_total - total))

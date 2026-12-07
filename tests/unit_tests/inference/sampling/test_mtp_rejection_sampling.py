@@ -223,6 +223,8 @@ class _Ctx:
             "temperature": torch.tensor(temperature, dtype=torch.float32),
             "top_k": torch.tensor(top_k, dtype=torch.int32),
             "top_p": torch.tensor(top_p, dtype=torch.float32),
+            # top_k=1 rows are greedy, as SamplingParams derives `is_greedy`; samplers read the flag.
+            "is_greedy": torch.tensor([k == 1 for k in top_k], dtype=torch.bool),
         }
         self.gpu_view = SimpleNamespace(
             **{k: v.to(DEVICE) for k, v in self.active_request_metadata.items()}

@@ -1632,8 +1632,11 @@ class InferenceGroupedMLP(TEGroupedMLP):
         if getattr(self, "_use_flashinfer_nemotron", False):
             from megatron.core.inference.moe.flashinfer_nemotron import FlashInferNemotronExperts
 
-            if self.ep_group.size() != 4 or self.num_local_experts != 128:
-                raise ValueError("FlashInfer Nemotron requires EP4 and 128 local experts")
+            if (
+                self.ep_group.size() != self.config.expert_model_parallel_size
+                or self.num_local_experts * self.ep_group.size() != self.config.num_moe_experts
+            ):
+                raise ValueError("Nemotron local experts do not match the configured EP group")
             canonical = [
                 self._stack_mxfp8_linear_weight(name, "triton")
                 for name, _ in self._EXPERT_WEIGHT_GROUPS

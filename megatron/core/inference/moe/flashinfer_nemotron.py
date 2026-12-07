@@ -20,7 +20,7 @@ def supports_flashinfer_nemotron(config):
         and config.bf16
         and config.tensor_model_parallel_size == 1
         and config.expert_tensor_parallel_size == 1
-        and config.expert_model_parallel_size == 4
+        and config.expert_model_parallel_size in (4, 8, 32)
         and config.inference_moe_token_dispatcher_type == 'nvls'
         and config.num_moe_experts == 512
         and config.moe_router_topk == 10
@@ -51,7 +51,8 @@ def supports_flashinfer_nemotron(config):
             stacklevel=2,
         )
         return False
-    return True
+    local_experts = config.num_moe_experts // config.expert_model_parallel_size
+    return local_experts in getattr(nemotron_mxfp8, "SUPPORTED_LOCAL_EXPERT_COUNTS", (128,))
 
 
 def _raw_scales(weight: MXFP8Tensor) -> torch.Tensor:

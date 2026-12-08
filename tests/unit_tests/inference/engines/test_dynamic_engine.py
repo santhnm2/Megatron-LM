@@ -1466,6 +1466,7 @@ class DynamicEngineTestConfig:
     transformer_impl: str = "local"
     inference_grouped_gemm_backend: str = "vllm"
     inference_moe_nvfp4_recipe: Optional[str] = None
+    inference_flashinfer_mxfp8_token_capacity: Optional[int] = None
     normalization: str = "LayerNorm"
     inference_moe_token_dispatcher_type: str = "nccl"
     moe_enable_routing_replay: bool = False
@@ -1906,48 +1907,50 @@ class DynamicInferenceEngineTestBase:
                 and test_config.transformer_impl == "transformer_engine"
             )
 
+        # Inference-optimized MXFP8 MoE models quantize only the routed experts; every other
+        # linear stays BF16.
+        quant_recipe = None
+        if (
+            test_config.fp8
+            and test_config.fp8_recipe == "mxfp8"
+            and test_config.transformer_impl == "inference_optimized"
+            and num_moe_experts is not None
+        ):
+            from megatron.core.quantization.quant_config import RecipeConfig
+
+            quant_recipe = RecipeConfig.from_config_dict(
+                {
+                    "configs": {
+                        "bf16": {
+                            "transformer_engine_config_type": "TEQuantizationParams",
+                            "training_recipe": {"override_quantized_autocast": True},
+                        },
+                        "mxfp8": {
+                            "transformer_engine_config_type": "TEQuantizationParams",
+                            "training_recipe": {
+                                "fp8_quantization_recipe": "mxfp8",
+                                "override_quantized_autocast": True,
+                            },
+                        },
+                    },
+                    "matchers": {
+                        "routed_experts": {
+                            "type": "glob",
+                            "pattern": "*mlp.experts.linear_fc*",
+                            "config": "mxfp8",
+                            "enabled": True,
+                        },
+                        "dense_layers": {
+                            "type": "glob",
+                            "pattern": "*",
+                            "config": "bf16",
+                            "enabled": True,
+                        },
+                    },
+                }
+            )
         if test_config.model_provider in ("gpt", "vlm"):
             # Transformer config.
-            quant_recipe = None
-            if (
-                test_config.fp8
-                and test_config.fp8_recipe == "mxfp8"
-                and test_config.transformer_impl == "inference_optimized"
-                and num_moe_experts is not None
-            ):
-                from megatron.core.quantization.quant_config import RecipeConfig
-
-                quant_recipe = RecipeConfig.from_config_dict(
-                    {
-                        "configs": {
-                            "bf16": {
-                                "transformer_engine_config_type": "TEQuantizationParams",
-                                "training_recipe": {"override_quantized_autocast": True},
-                            },
-                            "mxfp8": {
-                                "transformer_engine_config_type": "TEQuantizationParams",
-                                "training_recipe": {
-                                    "fp8_quantization_recipe": "mxfp8",
-                                    "override_quantized_autocast": True,
-                                },
-                            },
-                        },
-                        "matchers": {
-                            "routed_experts": {
-                                "type": "glob",
-                                "pattern": "*mlp.experts.linear_fc*",
-                                "config": "mxfp8",
-                                "enabled": True,
-                            },
-                            "dense_layers": {
-                                "type": "glob",
-                                "pattern": "*",
-                                "config": "bf16",
-                                "enabled": True,
-                            },
-                        },
-                    }
-                )
             transformer_config = TransformerConfig(
                 params_dtype=torch.bfloat16,
                 flash_attention_version=test_config.flash_attention_version,
@@ -2197,6 +2200,10 @@ class DynamicInferenceEngineTestBase:
                 inference_moe_token_dispatcher_type=(
                     test_config.inference_moe_token_dispatcher_type
                 ),
+                inference_flashinfer_mxfp8_token_capacity=(
+                    test_config.inference_flashinfer_mxfp8_token_capacity
+                ),
+                quant_recipe=quant_recipe,
                 moe_enable_routing_replay=test_config.moe_enable_routing_replay,
                 moe_num_hash_layers=test_config.moe_num_hash_layers,
                 hash_moe_vocab_size=(

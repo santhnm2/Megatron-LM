@@ -684,3 +684,143 @@ def test_flashinfer_nvls_clears_routing_before_metadata_fence(monkeypatch):
 
     assert calls == [("clear", -1), ("metadata", 7)]
     assert base_cls._host_valid_tokens_estimate == 28
+
+
+# ---- Decode-only row bound for the token capacity ------------------------------------------ #
+
+
+def _decode_graphs(kind, *, tp, max_requests, max_tokens, k, monkeypatch):
+    """CUDA-graph buckets of one graph-padding regime, built by the production builder."""
+    from megatron.core.inference import batch_dimensions_utils
+    from megatron.core.inference.batch_dimensions_utils import CUDAGraphBatchDimensionBuilder
+
+    if kind == "eager":
+        return []
+    if kind == "batch_invariant":
+        # Buckets align their token counts UP to 64, past max_requests * (k + 1).
+        monkeypatch.setattr(batch_dimensions_utils, "_batch_invariant_mode_enabled", lambda: True)
+    graphs, _ = CUDAGraphBatchDimensionBuilder.generate_cuda_graph_batch_dimensions_list(
+        tp_size=tp,
+        num_cuda_graphs=4 if kind == "decode_coarse" else -1,
+        cuda_graph_max_tokens=max_tokens,
+        cuda_graph_mixed_prefill_request_count=16,
+        max_requests=max_requests,
+        max_tokens=max_tokens,
+        max_sequence_length=max_tokens,
+        use_cuda_graphs_for_non_decode_steps=kind == "mixed",
+        num_speculative_tokens=k,
+    )
+    return graphs
+
+
+def _dispatched_rows_per_rank(num_requests, graphs, *, tp, sp, max_requests, max_tokens, k):
+    """Rows one rank feeds the NVLS all-gather-v on a decode-only step of `num_requests`.
+
+    Follows the step, not the bound: the bucket the matcher picks (else the context's eager
+    decode padding), the sequence-parallel scatter, and the MTP forwards' metadata refresh
+    (`_mtp_refresh_nvls_metadata` over the commit pass and draft depths).
+    """
+    from megatron.core.inference.batch_dimensions_utils import (
+        CUDAGraphBatchDimensionBuilder,
+        InferenceBatchDimensions,
+    )
+    from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
+
+    real = InferenceBatchDimensions(
+        token_count=num_requests * (k + 1), prefill_req_count=0, decode_req_count=num_requests
+    )
+    bucket = CUDAGraphBatchDimensionBuilder.match_graph_config(
+        real, graphs, strict=True, match_ep_token_counts=False, num_speculative_tokens=k
+    )
+    shard = tp if sp and tp > 1 else 1
+    if bucket is not None:
+        tokens = bucket.token_count
+        mtp_requests = -(-bucket.req_count // shard) * shard
+    elif k > 0:
+        padded = min(max_requests, DynamicInferenceContext.round_up_requests(num_requests, tp))
+        tokens = padded * (k + 1)
+        mtp_requests = -(-num_requests // shard) * shard
+    else:
+        tokens = min(
+            max_tokens, max_requests, DynamicInferenceContext.round_up_tokens(num_requests, tp)
+        )
+        mtp_requests = 0
+    assert tokens % shard == 0, "the sequence-parallel scatter needs a TP-multiple token count"
+    rows = tokens // shard
+    if k > 0:
+        mtp_rows = max(mtp_requests * k, tokens)
+        rows = max(rows, -(-mtp_rows // shard))
+    return rows
+
+
+@pytest.mark.parametrize("graphs", ["eager", "decode", "decode_coarse", "mixed", "batch_invariant"])
+@pytest.mark.parametrize("k", [0, 1, 2])
+@pytest.mark.parametrize(("etp", "ep"), [(1, 4), (2, 8)])
+@pytest.mark.parametrize("sp", [False, True])
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+def test_decode_only_row_bound_covers_every_decode_step(tp, sp, etp, ep, k, graphs, monkeypatch):
+    """The bound is at least the rows every rank can gather on any decode-only step, and tight.
+
+    Every EP rank picks its own bucket under the NVLS dispatcher, so the worst case is every
+    one of the ETP x EP ranks at its largest decode-only row count. Rows past the bound are
+    silently dropped by a bounded kernel, so it must hold for all of them; tightness keeps
+    the capacity from being needlessly refused.
+    """
+    from megatron.core.inference.batch_dimensions_utils import CUDAGraphBatchDimensionBuilder
+    from megatron.core.transformer.moe.token_dispatcher_inference import (
+        decode_only_dispatched_row_bound,
+    )
+
+    max_requests, max_tokens = 40, 512
+    bucket_list = _decode_graphs(
+        graphs,
+        tp=tp,
+        max_requests=max_requests,
+        max_tokens=max_tokens,
+        k=k,
+        monkeypatch=monkeypatch,
+    )
+    bound = decode_only_dispatched_row_bound(
+        max_decode_tokens=CUDAGraphBatchDimensionBuilder.max_decode_only_token_count(
+            bucket_list, max_requests=max_requests, num_speculative_tokens=k
+        ),
+        tp_size=tp,
+        sequence_parallel=sp,
+        tp_ep_size=etp * ep,
+    )
+    worst = (
+        etp
+        * ep
+        * max(
+            _dispatched_rows_per_rank(
+                n, bucket_list, tp=tp, sp=sp, max_requests=max_requests, max_tokens=max_tokens, k=k
+            )
+            for n in range(1, max_requests + 1)
+        )
+    )
+    assert worst <= bound
+    assert worst == bound
+    if graphs == "batch_invariant" and k == 2:
+        # 40 x 3 = 120 tokens pad to a 128-token bucket: the bound follows the bucket.
+        assert bound == etp * ep * (128 // tp if sp else 128)
+
+
+@pytest.mark.parametrize(
+    ("tp", "sp", "etp", "ep", "expected"),
+    [
+        (8, True, 1, 32, 1536),  # 4 data-parallel replicas x 384 tokens
+        (8, False, 1, 32, 12288),  # without SP every TP rank feeds all 384 tokens
+        (2, True, 1, 4, 768),
+        (1, False, 1, 2, 768),
+        (2, True, 2, 2, 768),
+    ],
+)
+def test_decode_only_row_bound_production_shapes(tp, sp, etp, ep, expected):
+    from megatron.core.transformer.moe.token_dispatcher_inference import (
+        decode_only_dispatched_row_bound,
+    )
+
+    bound = decode_only_dispatched_row_bound(
+        max_decode_tokens=128 * 3, tp_size=tp, sequence_parallel=sp, tp_ep_size=etp * ep
+    )
+    assert bound == expected

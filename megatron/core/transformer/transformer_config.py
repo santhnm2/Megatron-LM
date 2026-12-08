@@ -1735,9 +1735,13 @@ class TransformerConfig(ModelParallelConfig):
     NVFP4 MoE (inference_moe_nvfp4_recipe).
 
     Decode-only dynamic-inference graphs use this fixed prefix when their
-    host-known EP-wide token ceiling fits. Prefill, mixed, static-inference,
-    and oversized decode graphs retain the full dispatcher buffer. Requires
-    the NVLS inference dispatcher and EP > 1.
+    host-known EP-wide token ceiling fits. The ceiling is the rows the NVLS
+    dispatcher gathers over the ETP x EP ranks: each rank contributes its
+    share of the largest padded decode-only batch (max_requests x
+    (num_speculative_tokens + 1), or a larger decode CUDA-graph bucket),
+    divided by the attention TP size under sequence parallelism. Prefill,
+    mixed, static-inference, and oversized decode graphs retain the full
+    dispatcher buffer. Requires the NVLS inference dispatcher and EP > 1.
     """
 
     inference_moe_nvfp4_recipe: Optional[Literal['per_token']] = None

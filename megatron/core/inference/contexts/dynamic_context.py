@@ -38,6 +38,7 @@ from megatron.core.transformer.moe.token_dispatcher_inference import (
     InferenceAllGatherDispatcherBase,
     NCCLAllGatherDispatcher,
     NVLSAllGatherVDispatcher,
+    decode_only_dispatched_row_bound,
 )
 from megatron.core.tuning import use_deterministic_mode
 from megatron.core.utils import deprecate_args
@@ -1186,6 +1187,23 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                     (self.max_prefill_tokens,) if self.max_prefill_tokens < self.max_tokens else ()
                 ),
             )
+        )
+
+        # Largest padded token count of a decode-only step in this data-parallel replica.
+        self.max_decode_only_token_count = (
+            CUDAGraphBatchDimensionBuilder.max_decode_only_token_count(
+                self.cuda_graph_batch_dimensions_list,
+                max_requests=self.max_requests,
+                num_speculative_tokens=self.num_speculative_tokens,
+            )
+        )
+        # Rows the NVLS dispatcher gathers on a decode-only step, across all EP ranks; the
+        # controller bounds the FlashInfer MXFP8 rows only when this fits the token capacity.
+        self.decode_only_moe_row_bound = decode_only_dispatched_row_bound(
+            max_decode_tokens=self.max_decode_only_token_count,
+            tp_size=tp_size,
+            sequence_parallel=getattr(model_config, "sequence_parallel", False),
+            tp_ep_size=get_pg_size(self.expert_tensor_and_model_parallel_group),
         )
 
         # Allocate per-step dispatcher buffers upfront so update_metadata never

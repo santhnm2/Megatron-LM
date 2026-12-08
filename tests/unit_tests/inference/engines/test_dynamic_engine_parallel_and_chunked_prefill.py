@@ -84,7 +84,7 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
             tensor_model_parallel_size=test_config.tensor_model_parallel_size,
             pipeline_model_parallel_size=test_config.pipeline_model_parallel_size,
             expert_model_parallel_size=test_config.expert_model_parallel_size,
-            expert_tensor_parallel_size=1,
+            expert_tensor_parallel_size=test_config.expert_tensor_parallel_size or 1,
         )
         return super()._build_test_env(test_config)
 
@@ -793,6 +793,186 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
             assert all(request.status == Status.COMPLETED for request in finished.values())
         else:
             assert dummy_steps > 0 and not finished
+
+    # ---- FlashInfer MXFP8 token capacity: rows reaching the expert kernel ----- #
+
+    @staticmethod
+    def _record_routed_mxfp8_rows(monkeypatch):
+        """Count, on the device, what every FlashInfer routed MXFP8 expert call processes.
+
+        Device ops rather than host reads, so CUDA-graph replays update the counters too; the
+        bounded-or-full choice is the one each call (or captured graph) actually made. On a
+        bounded call the wrapper also runs the full-row kernel and compares the rows below the
+        all-gather-v's valid count, which are the only rows the reduce-scatter-v reads back.
+
+        Returns (counts, max_diff): counts = [bounded calls, full calls, largest valid row count
+        on a bounded call, routed rows at or past the capacity on a bounded call].
+        """
+        from megatron.core.transformer.moe import experts
+        from megatron.core.transformer.moe.token_dispatcher_inference import (
+            InferenceAllGatherDispatcherBase,
+        )
+
+        original = experts.flashinfer_routed_mxfp8_moe
+        device = torch.cuda.current_device()
+        counts = torch.zeros(4, dtype=torch.int64, device=device)
+        max_diff = torch.zeros(1, dtype=torch.float32, device=device)
+
+        def recorded(hidden_states, routing_map, probabilities, *args, **kwargs):
+            capacity = kwargs.get("token_capacity")
+            if capacity is None or not kwargs.get("use_bounded_rows", False):
+                counts[1] += 1
+                return original(hidden_states, routing_map, probabilities, *args, **kwargs)
+            valid = InferenceAllGatherDispatcherBase._valid_tokens().to(torch.int64)
+            rows = torch.arange(routing_map.shape[0], device=routing_map.device)
+            routed = (routing_map >= 0).any(dim=1)
+            counts[0] += 1
+            torch.maximum(counts[2:3], valid, out=counts[2:3])
+            counts[3] += (routed & (rows >= capacity)).sum()
+            full_kwargs = dict(kwargs, use_bounded_rows=False, out=None)
+            full = original(hidden_states, routing_map, probabilities, *args, **full_kwargs)
+            bounded = original(hidden_states, routing_map, probabilities, *args, **kwargs)
+            read_back = (rows < valid)[: full.shape[0]]
+            diff = (bounded[: full.shape[0]].float() - full.float()).abs().amax(dim=1)
+            torch.maximum(max_diff, (diff * read_back).max().reshape(1), out=max_diff)
+            return bounded
+
+        monkeypatch.setattr(experts, "flashinfer_routed_mxfp8_moe", recorded)
+        return counts, max_diff
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @pytest.mark.parametrize(
+        ("tp", "etp", "ep", "num_cuda_graphs", "idle_dp_rank"),
+        [
+            (2, 1, 4, 4, False),
+            (2, 1, 4, None, False),
+            (2, 1, 4, 4, True),
+            (4, 1, 4, 4, False),
+            (2, 2, 2, 4, False),
+            (1, 1, 4, 4, False),
+        ],
+        ids=[
+            "tp2sp-ep4-graphs",
+            "tp2sp-ep4-eager",
+            "tp2sp-ep4-graphs-idle_rank",
+            "tp4sp-ep4-graphs",
+            "tp2sp-etp2-ep2-graphs",
+            "tp1-ep4-graphs",
+        ],
+    )
+    @torch.inference_mode()
+    def test_flashinfer_mxfp8_token_capacity_bounds_dispatched_rows(
+        self, monkeypatch, tp, etp, ep, num_cuda_graphs, idle_dp_rank
+    ):
+        """With the capacity at the decode-only row bound, bounded decode steps engage under
+        attention TP + SP and never drop a routed row.
+
+        The capacity equals the TP-aware bound (every ETP x EP rank feeds its sequence-parallel
+        share of max_requests x (k + 1) tokens), so with TP > ETP the old EP-only ceiling
+        (max_requests x (k + 1) x EP) exceeds it and bounded rows would never engage. Checked
+        on the expert kernel, graphed and eager, MTP forwards and idle EP ranks included:
+        bounded calls happen, the all-gather-v never holds more rows than the capacity, no
+        routed row lies past it, and the rows each rank reads back equal the full-row kernel's
+        (padding past the prefix never reaches an output).
+        """
+        from transformer_engine.pytorch.fp8 import check_mxfp8_support
+
+        from megatron.core.inference.moe.flashinfer_mxfp8 import HAVE_FLASHINFER_ROUTED_MXFP8
+        from tests.unit_tests.inference.engines.test_dynamic_engine import DynamicEngineTestConfig
+
+        skip_if_mamba_sequence_packing_not_available("hybrid")
+        world_size = int(os.environ.get("WORLD_SIZE", "1"))
+        if world_size != 4:
+            pytest.skip("Test requires exactly 4 GPUs")
+        if not check_mxfp8_support()[0] or not HAVE_FLASHINFER_ROUTED_MXFP8:
+            pytest.skip("Needs MXFP8 support and the FlashInfer routed MXFP8 MoE kernel")
+
+        Utils.initialize_distributed()  # binds this rank's device before the counters exist
+        max_requests, k = 8, 2
+        capacity = etp * ep * (max_requests * (k + 1) // tp)
+        counts, max_diff = self._record_routed_mxfp8_rows(monkeypatch)
+        test_config = DynamicEngineTestConfig(
+            num_requests=6,
+            min_prompt_length=8,
+            max_prompt_length=24,
+            num_tokens_to_generate=10,
+            model_provider="hybrid",
+            transformer_impl="inference_optimized",
+            use_moe_layer_spec=True,
+            # The TRT-LLM routing kernel needs a multiple of 4 experts.
+            num_moe_experts=4,
+            # MoE in the MTP head, so the commit pass and draft depths gather rows too.
+            mtp_layer_pattern="*E",
+            mtp_use_repeated_layer=True,
+            num_speculative_tokens=k,
+            tensor_model_parallel_size=tp,
+            sequence_parallel=tp > 1,
+            expert_model_parallel_size=ep,
+            expert_tensor_parallel_size=etp,
+            inference_moe_token_dispatcher_type="nvls",
+            moe_router_dtype="fp32",
+            fp8=True,
+            fp8_recipe="mxfp8",
+            inference_grouped_gemm_backend="flashinfer",
+            inference_flashinfer_mxfp8_token_capacity=capacity,
+            num_cuda_graphs=num_cuda_graphs,
+            force_build_cuda_graphs=num_cuda_graphs is not None,
+            context_max_requests=max_requests,
+            materialize_only_last_token_logits=False,
+            offset_sampling_seed_by_dp_rank=False,
+            top_k=1,
+        )
+        env = self._build_test_env(test_config)
+        engine, context = env.engine, env.engine.context
+        assert context.decode_only_moe_row_bound == capacity
+        if tp > etp:
+            # The EP-only ceiling over-counts by TP / ETP, so it would never engage here.
+            assert max_requests * (k + 1) * ep > capacity
+
+        serving = not idle_dp_rank or parallel_state.get_data_parallel_rank() == 0
+        if serving:
+            for request in env.requests:
+                engine.add_request(
+                    request_id=request.request_id,
+                    prompt=request.prompt_tokens,
+                    sampling_params=request.sampling_params,
+                )
+        ep_group = parallel_state.get_expert_model_parallel_group()
+        finished, dummy_steps = {}, 0
+        for _ in range(400):
+            local_work = context.get_active_request_count() + len(engine.waiting_request_ids)
+            work = torch.tensor([local_work], device="cuda")
+            torch.distributed.all_reduce(work, group=ep_group)
+            if work.item() == 0:
+                break
+            if local_work:
+                for request in engine.step_modern()["finished_requests"]:
+                    finished[request.request_id] = request
+            else:
+                engine.controller.dummy_forward()
+                dummy_steps += 1
+        else:
+            pytest.fail("requests did not finish")
+
+        if serving:
+            assert sorted(finished) == [r.request_id for r in env.requests]
+            assert all(r.status == Status.COMPLETED for r in finished.values())
+        else:
+            assert dummy_steps > 0 and not finished
+        bounded_calls, full_calls, max_valid, routed_past_capacity = counts.tolist()
+        print(
+            f"[capacity rows] rank {torch.distributed.get_rank()} capacity {capacity}: bounded "
+            f"{bounded_calls} full {full_calls} max_valid_bounded {max_valid} routed_past "
+            f"{routed_past_capacity} max_diff {max_diff.item()} dummy_steps {dummy_steps}"
+        )
+        assert bounded_calls > 0, "bounded decode rows never engaged"
+        assert full_calls > 0, "prefill steps should keep the full rows"
+        assert max_valid <= capacity
+        assert routed_past_capacity == 0
+        assert max_diff.item() == 0.0
 
     # ---- Shared-prompt driver: the only way to force real prefix-cache HITS ---- #
     #

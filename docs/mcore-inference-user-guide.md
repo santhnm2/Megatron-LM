@@ -546,8 +546,9 @@ On SM10x GPUs, BF16 and MXFP8 experts support the activation `(L * tanh(relu(x) 
 and `add_bias_linear=False`. 
 
 Requires FlashInfer >= 0.7.2, with `ActivationType.ClampedRelu2` and
-`clamped_relu2_limit` support. This path does not support
-`inference_flashinfer_mxfp8_token_capacity` or `batch_invariant_mode`.
+`clamped_relu2_limit` support. This path does not support `batch_invariant_mode`.
+MXFP8 experts use FlashInfer's TRT-LLM routed MoE, which honors
+`inference_flashinfer_mxfp8_token_capacity`.
 
 ### Reading Results
 

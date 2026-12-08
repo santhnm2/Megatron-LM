@@ -620,6 +620,19 @@ class DynamicInferenceEngine(
             mtp_warmup_depths = range(controller.num_mtp_depths) if mtp_pass_depth else [None]
             mtp_seen_batch_sizes = set()
             mtp_commit_seen_batch_sizes = set()
+            # MTP draft graphs are keyed by request count alone and also replay on graphed
+            # mixed steps, so a draft graph captured with bounded FlashInfer MXFP8 rows must
+            # not share its count with a mixed or prefill bucket. Those buckets are warmed up
+            # before every decode-only one, so they capture any shared count first.
+            mtp_non_decode_batch_sizes = {
+                (
+                    round_up_to_nearest_multiple(dims.req_count, tp_size)
+                    if sp_enabled
+                    else dims.req_count
+                )
+                for dims in context.cuda_graph_batch_dimensions_list
+                if dims.prefill_req_count > 0
+            }
 
         tbar = enumerate(context.cuda_graph_batch_dimensions_list)
         if HAVE_TQDM:
@@ -663,6 +676,13 @@ class DynamicInferenceEngine(
                     # pylint: disable-next=possibly-used-before-assignment
                     if n > 0 and n not in mtp_seen_batch_sizes:
                         mtp_seen_batch_sizes.add(n)
+                        assert not (
+                            InferenceMode.use_bounded_mxfp8_rows()
+                            and n in mtp_non_decode_batch_sizes
+                        ), (
+                            f"MTP draft graphs for {n} requests would bake bounded MoE rows "
+                            "into a graph that mixed steps replay"
+                        )
                         device = torch.cuda.current_device()
                         batch_dim = n // tp_size if sp_enabled else n
                         # Cache-free MTP graph, replayed only when the MTP KV cache is off; with

@@ -773,6 +773,28 @@ class CUDAGraphBatchDimensionBuilder:
         return cuda_graph_batch_dimensions_list, cuda_graph_token_counts
 
     @staticmethod
+    def max_decode_only_token_count(
+        cuda_graph_batch_dimensions_list: List[InferenceBatchDimensions],
+        max_requests: int,
+        num_speculative_tokens: int,
+    ) -> int:
+        """Largest padded token count a decode-only step can run with.
+
+        An eager decode-only step pads its requests to at most ``max_requests``, each with
+        ``num_speculative_tokens + 1`` tokens (without speculation the token count is also
+        capped by ``max_requests``). A graphed one runs a decode-only bucket, which can be
+        larger: batch-invariant mode aligns bucket token counts up.
+        """
+        return max(
+            [max_requests * (num_speculative_tokens + 1)]
+            + [
+                dims.token_count
+                for dims in cuda_graph_batch_dimensions_list
+                if dims.prefill_req_count == 0
+            ]
+        )
+
+    @staticmethod
     def match_graph_config(
         real_batch_dim: InferenceBatchDimensions,
         cuda_graph_batch_dimensions_list: List[InferenceBatchDimensions],

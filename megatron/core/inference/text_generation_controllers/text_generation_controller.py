@@ -966,16 +966,13 @@ class TextGenerationController(MTPControllerMixin):
         """
         context = self.inference_wrapped_model.inference_context
         token_capacity = self.model_config.inference_flashinfer_mxfp8_token_capacity
-        decode_token_upper_bound = (
-            context.max_requests
-            * (self.num_speculative_tokens + 1)
-            * self.model_config.expert_model_parallel_size
-        )
-        # The bound covers the tokens of all EP ranks, so every EP rank must be decoding.
+        # The bound covers the gathered rows of all EP ranks (see
+        # `decode_only_dispatched_row_bound`), so every EP rank must be decoding. MTP forwards
+        # of this step reuse the decision.
         InferenceMode.set_bounded_mxfp8_rows(
-            context.is_ep_decode_only()
-            and token_capacity is not None
-            and decode_token_upper_bound <= token_capacity
+            token_capacity is not None
+            and context.is_ep_decode_only()
+            and context.decode_only_moe_row_bound <= token_capacity
         )
         if context.config.materialize_only_last_token_logits:
             logits_seq_len = context.num_last_token_logits

@@ -55,10 +55,14 @@ def test_nemotron_dispatch_requires_refit(monkeypatch):
     for ep_size in (8, 32):
         config.expert_model_parallel_size = ep_size
         assert not supports_flashinfer_nemotron(config)
+    config.tensor_model_parallel_size = 2
+    config.expert_tensor_parallel_size = 1
     api.SUPPORTED_LOCAL_EXPERT_COUNTS = (16, 64, 128)
     for ep_size in (4, 8, 32):
         config.expert_model_parallel_size = ep_size
         assert supports_flashinfer_nemotron(config)
+    config.expert_tensor_parallel_size = 2
+    assert not supports_flashinfer_nemotron(config)
 
 
 @pytest.mark.skipif(

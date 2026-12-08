@@ -205,7 +205,8 @@ the benchmark. Use the same command for prefill and decode.
 source /lustre/fsw/portfolios/nemotron/users/helenn/nemotron-wide-ep-20261207/activate.sh
 ```
 
-With TP1, NVLS and the FlashInfer grouped GEMM backend, the release provides
+Set `--expert-tensor-parallel-size 1` when using model TP greater than one.
+With ETP1, NVLS and the FlashInfer grouped GEMM backend, the release provides
 precompiled MXFP8 experts for EP4, EP8 and EP32. Each model has objects for
 256, 512, 1024, 2048 and 4096 padded tokens per rank (gathered capacity divided
 by EP). Other supported capacities compile on first use. Set

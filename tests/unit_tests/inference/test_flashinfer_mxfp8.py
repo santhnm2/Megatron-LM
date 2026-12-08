@@ -332,7 +332,6 @@ def test_flashinfer_clamped_relu2_config_accepts_supported_precisions(fp8, laten
             {"fp8": None, "fp8_param": False, "activation_func": F.relu},
             "only non-gated squared-ReLU",
         ),
-        ({"inference_flashinfer_mxfp8_token_capacity": 1024}, "unclamped routed backend"),
         ({"batch_invariant_mode": True}, "does not support batch_invariant_mode"),
         ({"add_bias_linear": True}, "requires add_bias_linear=False"),
         ({"activation_func_tanh_clamp_scale": float("nan")}, "finite clamp scale"),
@@ -349,6 +348,16 @@ def test_flashinfer_clamped_relu2_rejects_unsupported_options(overrides, message
     kwargs.update(overrides)
     with pytest.raises(ValueError, match=message):
         _make_bounded_mxfp8_config(**kwargs)
+
+
+def test_flashinfer_clamped_relu2_accepts_token_capacity():
+    """The routed MXFP8 path bounds the active rows before it packs the ClampedRelu2 routing,
+    so the token capacity applies to clamped experts as to unclamped ones."""
+    config = _make_bounded_mxfp8_config(
+        activation_func_tanh_clamp_scale=16.0, inference_flashinfer_mxfp8_token_capacity=1024
+    )
+    assert config.inference_flashinfer_mxfp8_token_capacity == 1024
+    assert config.activation_func_tanh_clamp_scale == 16.0
 
 
 @pytest.mark.parametrize("mxfp8", [False, True])

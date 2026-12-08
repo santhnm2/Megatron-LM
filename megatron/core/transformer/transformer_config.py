@@ -2754,11 +2754,6 @@ class TransformerConfig(ModelParallelConfig):
                     raise ValueError(
                         "FlashInfer ClampedRelu2 does not support batch_invariant_mode."
                     )
-                if self.inference_flashinfer_mxfp8_token_capacity is not None:
-                    raise ValueError(
-                        "inference_flashinfer_mxfp8_token_capacity is supported only by the "
-                        "unclamped routed backend; bounded ClampedRelu2 is not supported."
-                    )
 
             if mxfp8_enabled:
                 if not self.fp8_param:

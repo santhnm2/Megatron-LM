@@ -1211,11 +1211,17 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         )
         # Rows the NVLS dispatcher gathers on a decode-only step, across all EP ranks; the
         # controller bounds the FlashInfer MXFP8 rows only when this fits the token capacity.
-        self.decode_only_moe_row_bound = decode_only_dispatched_row_bound(
-            max_decode_tokens=self.max_decode_only_token_count,
-            tp_size=tp_size,
-            sequence_parallel=getattr(model_config, "sequence_parallel", False),
-            tp_ep_size=get_pg_size(self.expert_tensor_and_model_parallel_group),
+        # A context with no request slots (max_requests == 0) never runs a decode step, so it
+        # has no bound and the controller keeps the full rows.
+        self.decode_only_moe_row_bound = (
+            decode_only_dispatched_row_bound(
+                max_decode_tokens=self.max_decode_only_token_count,
+                tp_size=tp_size,
+                sequence_parallel=getattr(model_config, "sequence_parallel", False),
+                tp_ep_size=get_pg_size(self.expert_tensor_and_model_parallel_group),
+            )
+            if self.max_requests > 0
+            else None
         )
         # The same bound for each decode-only CUDA graph. With the token capacity every
         # rank of the tp_ep group replays the same decode-only bucket (see

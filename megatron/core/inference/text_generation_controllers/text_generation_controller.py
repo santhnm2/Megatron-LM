@@ -1836,12 +1836,19 @@ class TextGenerationController(MTPControllerMixin):
 
         Collective order matches the real steps of the same mode: legacy steps run
         ``init -> forward -> MTP``, async-scheduling steps ``MTP -> init -> forward``.
+
+        Returns once the step's work is queued and its bookkeeping H2D has landed, without
+        waiting for its forwards. The H2D waits behind the previous step's work, so the host runs
+        at most one step ahead of its GPU, and the pinned bookkeeping buffers are free to
+        restage for the next step.
         """
         context = self.inference_wrapped_model.inference_context
         async_sched = context.config.async_sched_mode == AsyncScheduleMode.ASYNC
         if async_sched:
             self._run_dummy_async_sched_mtp()
-        input_ids, position_ids, _ = self._dynamic_step_context_init(is_dummy_forward=True)
+        input_ids, position_ids, bookkeeping_done_event = self._dynamic_step_context_init(
+            is_dummy_forward=True, record_bookkeeping_done_event=True
+        )
 
         if context.config.async_sched_mode == AsyncScheduleMode.LEGACY:
             self._run_dummy_legacy_step(input_ids, position_ids)
@@ -1851,6 +1858,7 @@ class TextGenerationController(MTPControllerMixin):
             raise AssertionError(
                 f"Unexpected async scheduling mode: {context.config.async_sched_mode}"
             )
+        self._synchronize_async_sched_event(bookkeeping_done_event)
 
         # Clear temporary dummy state while preserving reusable prefix state and counters.
         context.reset(preserve_prefix_cache=True, preserve_counters=True)
@@ -2343,8 +2351,8 @@ class TextGenerationController(MTPControllerMixin):
         sampled_mtp_tokens_cpu = None
         if sampled_mtp_tokens_gpu is not None:
             sampled_mtp_tokens_cpu = self._async_sched_sampled_mtp_tokens_cpu_buffer[
-                :, : sampled_tokens_gpu.numel()
-            ]
+                : sampled_mtp_tokens_gpu.numel()
+            ].view(sampled_mtp_tokens_gpu.shape)
         accepted_tokens_cpu = None
         if accepted_tokens_gpu is not None:
             accepted_tokens_cpu = self._async_sched_accepted_tokens_cpu_buffer[
@@ -3695,9 +3703,9 @@ class TextGenerationController(MTPControllerMixin):
         # peer's forward waits on this rank's MoE collectives: join it.
         if result.no_op and self._moe_dispatch_spans_ranks():
             nvtx_range_push("EP-dummy-forward")
+            # Returns without waiting for its forwards; the host stays at most one step ahead
+            # (see `dummy_forward`).
             self.dummy_forward()
-            # Wait for the dummy forward, as the engine loop did before stepping idle ranks.
-            torch.cuda.current_stream().synchronize()
             nvtx_range_pop("EP-dummy-forward")
         return result
 

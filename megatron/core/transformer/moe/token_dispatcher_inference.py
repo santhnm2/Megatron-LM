@@ -78,13 +78,15 @@ def decode_only_dispatched_row_bound(
     * Decode-only ``T``. ``max_decode_tokens`` bounds ``T`` on every forward of a decode-only
       step (see ``DynamicInferenceContext.max_decode_only_token_count``): the padded main
       forward (CUDA-graph bucket or eager padding, idle EP ranks' dummy step included) and
-      the MTP commit pass and draft depths of the same step, whose rows are a TP-rounded
-      request count times at most ``num_speculative_tokens``.
+      the MTP forwards of the same step: the fixed-shape fused commit + draft-0 forward,
+      whose rows are a TP-rounded request count times ``num_speculative_tokens + 1``, and
+      the draft depths (a TP-rounded request count). ``max_requests`` is a TP multiple, so
+      these never exceed ``max_requests * (num_speculative_tokens + 1)`` either.
     * Per CUDA graph. With the token capacity every rank the dispatcher gathers from replays
       the same decode-only bucket, so passing that bucket's token count (the largest among
-      buckets sharing its MTP request count, whose MTP graphs it replays) bounds the rows of
-      every forward of a step that replays it
-      (``DynamicInferenceContext.decode_only_graph_moe_row_bounds``).
+      buckets sharing its MTP request count, whose MTP graphs it replays, and at least the
+      fused forward's rows for that request count) bounds the rows of every forward of a
+      step that replays it (``DynamicInferenceContext.decode_only_graph_moe_row_bounds``).
 
     So the gathered rows never exceed ``tp_ep_size * n_max``. For example, attention TP8 with
     sequence parallelism, ETP1, EP32, 128 requests and 2 speculative tokens give

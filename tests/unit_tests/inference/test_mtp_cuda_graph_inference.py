@@ -122,8 +122,9 @@ def _assert_mtp_cuda_graphs_were_replayed(model, expect_replayed):
     MTP runners are stored in the CudaGraphManager's lookup table
     rather than the global inference record.  A runner with
     `fwd_graph_recorded=True` confirms the graph was captured and
-    replayed. Both families count: the cache-free ("mtp", ...) graphs, and
-    the KV-aware ("mtp_kv", ...) graphs used when the MTP KV cache is on.
+    replayed. Every family counts: the cache-free ("mtp", ...) graphs, and
+    the KV-aware ("mtp_kv", ...) and fused commit + draft-0 ("mtp_commit_d0", ...)
+    graphs used when the MTP KV cache is on.
     """
     unwrapped = unwrap_model(model)
     manager = getattr(unwrapped, '_mtp_cudagraph_manager', None)
@@ -132,7 +133,9 @@ def _assert_mtp_cuda_graphs_were_replayed(model, expect_replayed):
         return
     table = manager.custom_cudagraphs_lookup_table
     mtp_runners = [
-        v for k, v in table.items() if isinstance(k, tuple) and k[0] in ('mtp', 'mtp_kv')
+        v
+        for k, v in table.items()
+        if isinstance(k, tuple) and k[0] in ('mtp', 'mtp_kv', 'mtp_commit_d0')
     ]
     if expect_replayed:
         assert (

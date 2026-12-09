@@ -925,10 +925,10 @@ def _step_rows_per_rank(bucket, *, tp, sp, k, idle):
     """Rows one rank feeds the NVLS all-gather-v on a graphed decode-only step of `bucket`.
 
     The main forward feeds the bucket's tokens (its sequence-parallel share); the MTP forwards
-    refresh the metadata to `max(padded_count * k, T)` rows on a serving rank and
-    `padded_count * k` on an idle rank's dummy (`_mtp_refresh_nvls_metadata`), where
-    `padded_count` is the bucket's TP-rounded request count; the draft depths feed
-    `padded_count` rows.
+    refresh the metadata to `max(padded_count * (k + 1), T)` rows on a serving rank and
+    `padded_count * (k + 1)` on an idle rank's dummy (`_mtp_refresh_nvls_metadata`), where
+    `padded_count` is the bucket's TP-rounded request count (the fused commit + draft-0
+    forward's rows); the draft depths feed `padded_count` rows.
     """
     shard = tp if sp and tp > 1 else 1
     tokens = bucket.token_count
@@ -936,7 +936,8 @@ def _step_rows_per_rank(bucket, *, tp, sp, k, idle):
     rows = tokens // shard
     if k > 0:
         padded_count = -(-bucket.req_count // shard) * shard
-        commit_rows = padded_count * k if idle else max(padded_count * k, tokens)
+        fused_rows = padded_count * (k + 1)
+        commit_rows = fused_rows if idle else max(fused_rows, tokens)
         rows = max(rows, -(-commit_rows // shard), padded_count // shard)
     return rows
 
@@ -984,7 +985,7 @@ def test_decode_only_graph_row_bound_covers_every_ep_batch_mix(
     graph_bounds = {
         dims: row_bound(tokens)
         for dims, tokens in CUDAGraphBatchDimensionBuilder.decode_only_graph_token_counts(
-            bucket_list, tp_size=tp, sequence_parallel=sp
+            bucket_list, tp_size=tp, sequence_parallel=sp, num_speculative_tokens=k
         ).items()
     }
     global_bound = row_bound(
@@ -1100,13 +1101,15 @@ def test_decode_only_graph_row_bound_production_shapes(tp, sp, ep, num_requests,
         num_speculative_tokens=k,
     )
     tokens = CUDAGraphBatchDimensionBuilder.decode_only_graph_token_counts(
-        graphs, tp_size=tp, sequence_parallel=sp
+        graphs, tp_size=tp, sequence_parallel=sp, num_speculative_tokens=k
     )[bucket]
     bound = decode_only_dispatched_row_bound(
         max_decode_tokens=tokens, tp_size=tp, sequence_parallel=sp, tp_ep_size=ep
     )
     shard = tp if sp else 1
-    assert bound == ep * bucket.token_count // shard
+    # The bucket's tokens, or the fused MTP forward's rows over its TP-rounded request count.
+    fused_rows = -(-bucket.req_count // shard) * shard * (k + 1)
+    assert bound == ep * max(bucket.token_count, fused_rows) // shard
     if expected is None:
         # The smallest bucket that holds one request: at most a TP-multiple of requests.
         assert bucket.req_count <= max(tp, 8)

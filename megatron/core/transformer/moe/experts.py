@@ -108,8 +108,10 @@ from megatron.core.inference.moe.flashinfer_mxfp8 import (
     attach_routed_mxfp8_writeback,
     flashinfer_cutlass_mxfp8_moe,
     flashinfer_routed_mxfp8_moe,
+    log_routed_moe_token_policy,
     prepare_routed_mxfp8_weights,
     require_flashinfer_routed_mxfp8,
+    select_routed_mxfp8_active_rows,
 )
 from megatron.core.inference.moe.flashinfer_nvfp4 import (
     flashinfer_routed_nvfp4_moe,
@@ -1854,6 +1856,7 @@ class InferenceGroupedMLP(TEGroupedMLP):
                     out=out,
                     token_capacity=self._flashinfer_mxfp8_token_capacity,
                     use_bounded_rows=InferenceMode.use_bounded_mxfp8_rows(),
+                    bounded_rows=InferenceMode.bounded_mxfp8_row_count(),
                     activation_clamp_limit=self._flashinfer_clamp_limit,
                 )
             return output, None
@@ -1869,12 +1872,31 @@ class InferenceGroupedMLP(TEGroupedMLP):
                 out=(NVLSAllGatherVDispatcher._get_rsv_tensor() if self._nvls_dispatcher else None),
                 token_capacity=self._flashinfer_mxfp8_token_capacity,
                 use_bounded_rows=InferenceMode.use_bounded_mxfp8_rows(),
+                bounded_rows=InferenceMode.bounded_mxfp8_row_count(),
             )
             return output, None
+        # BF16 experts in an MXFP8 or NVFP4 model (e.g. an MTP block kept in BF16) take the
+        # step's bounded row prefix too: the bound covers every forward's gathered rows, whatever
+        # the expert precision. The bounded output goes straight into the reduce-scatter-v
+        # buffer, which reads back only the rows below the all-gather-v's valid count.
+        full_rows = hidden_states.shape[0]
+        active_rows, policy = select_routed_mxfp8_active_rows(
+            full_rows,
+            token_capacity=self._flashinfer_mxfp8_token_capacity,
+            use_bounded_rows=InferenceMode.use_bounded_mxfp8_rows(),
+            bounded_rows=InferenceMode.bounded_mxfp8_row_count(),
+        )
+        rsv = NVLSAllGatherVDispatcher._get_rsv_tensor() if self._nvls_dispatcher else None
+        bounded = active_rows < full_rows and rsv is not None and rsv.shape[0] >= full_rows
+        rows = active_rows if bounded else full_rows
+        if bounded:
+            log_routed_moe_token_policy(
+                policy, active_rows, full_rows, self._flashinfer_mxfp8_token_capacity
+            )
         output = fused_moe.cutlass_fused_moe(
-            hidden_states,
-            routing_map.int(),
-            probs,
+            hidden_states[:rows],
+            routing_map[:rows].int(),
+            probs[:rows],
             self._fc1_weight,
             self._fc2_weight,
             hidden_states.dtype,
@@ -1888,10 +1910,13 @@ class InferenceGroupedMLP(TEGroupedMLP):
             ep_size=self.ep_group.size(),
             ep_rank=self.ep_group.rank(),
             # FlashInfer's BF16 CUTLASS kernel requires a BF16 output, while the
-            # NVLS reduce-scatter buffer is FP32. Let the kernel return BF16;
-            # token_combine() copies it into the symmetric FP32 buffer.
+            # NVLS reduce-scatter buffer is FP32. Let the kernel return BF16; a bounded
+            # prefix is copied into the buffer here, a full output by token_combine().
             output=None,
         )[0]
+        if bounded:
+            rsv[:rows].copy_(output)
+            return rsv, None
         return output, None
 
     def _batch_invariant_kwargs(self) -> Optional[EPInvariantCombineArgs]:

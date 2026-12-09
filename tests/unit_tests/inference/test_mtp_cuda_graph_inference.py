@@ -332,7 +332,8 @@ class TestMTPCudaGraphInference:
         manager and `cache_key=...` for O(1) runner lookup.
         """
         if use_graph:
-            return {"cache_key": ("mtp", batch_size, mtp_depth)}
+            # The trailing None: no bounded FlashInfer MoE rows (`_mtp_draft_graph_key`).
+            return {"cache_key": ("mtp", batch_size, mtp_depth, None)}
         return {"eager": True}
 
     # ---- Test 1: graph output matches eager (no additional padding) ------- #

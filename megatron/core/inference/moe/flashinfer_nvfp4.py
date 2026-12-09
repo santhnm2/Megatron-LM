@@ -358,13 +358,15 @@ def flashinfer_routed_nvfp4_moe(
     out: torch.Tensor | None = None,
     token_capacity: int | None = None,
     use_bounded_rows: bool = False,
+    bounded_rows: int | None = None,
 ) -> torch.Tensor:
     """Run the FlashInfer per-token NVFP4 squared-ReLU or SwiGLU MoE.
 
     Rows whose routing entries are -1 contribute zero output, so a graph-stable
     dispatcher buffer may be passed in full. When token_capacity is set and the
-    controller marks the current graph safe, only that fixed prefix is quantized
-    and processed, as for routed MXFP8; rows past it are left untouched in out.
+    controller marks the current graph safe, only a fixed prefix (``bounded_rows``,
+    else ``token_capacity``) is quantized and processed, as for routed MXFP8; rows
+    past it are left untouched in out.
     """
     require_flashinfer_routed_nvfp4()
     expected_activation = ActivationType.Swiglu if weights.gated else ActivationType.Relu2
@@ -384,7 +386,10 @@ def flashinfer_routed_nvfp4_moe(
         )
 
     active_rows, _ = select_routed_mxfp8_active_rows(
-        hidden_states.shape[0], token_capacity=token_capacity, use_bounded_rows=use_bounded_rows
+        hidden_states.shape[0],
+        token_capacity=token_capacity,
+        use_bounded_rows=use_bounded_rows,
+        bounded_rows=bounded_rows,
     )
     hidden_states = hidden_states[:active_rows]
     routing_map = routing_map[:active_rows]

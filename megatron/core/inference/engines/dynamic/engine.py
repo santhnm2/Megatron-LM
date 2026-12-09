@@ -627,21 +627,11 @@ class DynamicInferenceEngine(
             sp_enabled = model_config.sequence_parallel and tp_size > 1
             mtp_pass_depth = not unwrapped.mtp.mtp_use_repeated_layer
             mtp_warmup_depths = range(controller.num_mtp_depths) if mtp_pass_depth else [None]
-            mtp_seen_batch_sizes = set()
+            # Draft graphs are keyed by request count and the step's bounded FlashInfer MoE row
+            # count (`_mtp_draft_graph_key`): a decode-only bucket sharing its request count
+            # with a mixed bucket captures its own bounded variant.
+            mtp_seen_draft_keys = set()
             mtp_commit_seen_batch_sizes = set()
-            # MTP draft graphs are keyed by request count alone and also replay on graphed
-            # mixed steps, so a draft graph captured with bounded FlashInfer MXFP8 rows must
-            # not share its count with a mixed or prefill bucket. Those buckets are warmed up
-            # before every decode-only one, so they capture any shared count first.
-            mtp_non_decode_batch_sizes = {
-                (
-                    round_up_to_nearest_multiple(dims.req_count, tp_size)
-                    if sp_enabled
-                    else dims.req_count
-                )
-                for dims in context.cuda_graph_batch_dimensions_list
-                if dims.prefill_req_count > 0
-            }
 
         tbar = enumerate(context.cuda_graph_batch_dimensions_list)
         if HAVE_TQDM:
@@ -683,15 +673,10 @@ class DynamicInferenceEngine(
                     if sp_enabled:
                         n = round_up_to_nearest_multiple(n, tp_size)
                     # pylint: disable-next=possibly-used-before-assignment
-                    if n > 0 and n not in mtp_seen_batch_sizes:
-                        mtp_seen_batch_sizes.add(n)
-                        assert not (
-                            InferenceMode.use_bounded_mxfp8_rows()
-                            and n in mtp_non_decode_batch_sizes
-                        ), (
-                            f"MTP draft graphs for {n} requests would bake bounded MoE rows "
-                            "into a graph that mixed steps replay"
-                        )
+                    draft_key = (n, controller._mtp_draft_graph_key("", n, None)[-1])
+                    # pylint: disable-next=possibly-used-before-assignment
+                    if n > 0 and draft_key not in mtp_seen_draft_keys:
+                        mtp_seen_draft_keys.add(draft_key)
                         device = torch.cuda.current_device()
                         batch_dim = n // tp_size if sp_enabled else n
                         # Cache-free MTP graph, replayed only when the MTP KV cache is off; with
@@ -712,12 +697,12 @@ class DynamicInferenceEngine(
                                         (1, n), device=device, dtype=torch.int64
                                     ),
                                     depth=depth,
-                                    cache_key=("mtp", n, depth),
+                                    cache_key=controller._mtp_draft_graph_key("mtp", n, depth),
                                 )
 
                         # KV-aware MTP graph: when the MTP KV cache is enabled, capture a graph
                         # that includes the draft-attention KV append+attend under a distinct
-                        # ("mtp_kv", n, depth) key, replayed by the real spec-decode path and the
+                        # ("mtp_kv", n, depth, rows) key, replayed by the real spec-decode path and the
                         # EP dummy path (which stages the same dummy-block metadata).
                         # Uses synthetic scratch metadata (all dummy_block_idx / position 0); graph
                         # replay overwrites it from gpu_view each step, so only shapes/bounds count.
@@ -739,7 +724,7 @@ class DynamicInferenceEngine(
                                     ),
                                     depth=depth,
                                     mtp_inference_context=context,
-                                    cache_key=("mtp_kv", n, depth),
+                                    cache_key=controller._mtp_draft_graph_key("mtp_kv", n, depth),
                                 )
                                 context.mtp_metadata.advance_decode_step()
                             context.mtp_metadata.end_forward()
@@ -778,8 +763,12 @@ class DynamicInferenceEngine(
             )
             prev_pool_reserved, prev_pool_alloc = pool_reserved, pool_alloc
 
-        if mtp_warmup_enabled and mtp_seen_batch_sizes:
-            logger.info("> MTP CUDA graph warmup: %d batch size(s)", len(mtp_seen_batch_sizes))
+        if mtp_warmup_enabled and mtp_seen_draft_keys:
+            logger.info(
+                "> MTP CUDA graph warmup: %d batch size(s), %d draft graph key(s)",
+                len({key[0] for key in mtp_seen_draft_keys}),
+                len(mtp_seen_draft_keys),
+            )
 
         # Warmup ran the speculative verify path on dummy decode requests without the end of a
         # real step, so dummy drafts that happened to match their sampled token are still marked

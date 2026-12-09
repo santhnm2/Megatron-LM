@@ -26,6 +26,7 @@ from torch import Tensor
 
 from megatron.core.inference.communication_utils import broadcast_from_last_pipeline_stage
 from megatron.core.inference.text_generation_controllers.mtp_utils_triton import HAVE_TRITON
+from megatron.core.inference.utils import InferenceMode
 from megatron.core.tensor_parallel.mappings import (
     gather_from_sequence_parallel_region,
     scatter_to_sequence_parallel_region,
@@ -645,6 +646,24 @@ class MTPControllerMixin:
             self._mtp_commit_token_ids_buf[:, :rows],
             self._mtp_commit_position_ids_buf[:, :rows],
         )
+
+    @staticmethod
+    def _mtp_draft_graph_key(prefix: str, padded_count: int, depth: Optional[int]) -> tuple:
+        """CUDA-graph key of an MTP draft-depth forward.
+
+        The step's bounded FlashInfer MoE row count (None for full rows) is part of the key: a
+        draft graph bakes the row count of the step it was captured on, and graphed mixed steps
+        replay draft graphs of the same request count as decode-only buckets. Keying by the
+        count gives a decode-only bucket its own bounded graph without ever letting a mixed
+        step replay it. Every rank of a step holds the same count (it follows the EP-synced
+        bucket), so all of them replay graphs with the same key.
+        """
+        row_count = (
+            InferenceMode.bounded_mxfp8_row_count()
+            if InferenceMode.use_bounded_mxfp8_rows()
+            else None
+        )
+        return (prefix, padded_count, depth, row_count)
 
     def _mtp_commit_graph_supported(self) -> bool:
         """Whether the commit pass can be CUDA-graphed at all for this model.
@@ -1420,7 +1439,7 @@ class MTPControllerMixin:
                     depth=mtp_depth,
                     eager=not context.using_cuda_graph_this_step(),
                     cache_key=(
-                        (mtp_graph_key_prefix, padded_count, mtp_depth)
+                        self._mtp_draft_graph_key(mtp_graph_key_prefix, padded_count, mtp_depth)
                         if context.using_cuda_graph_this_step()
                         else None
                     ),
@@ -1576,7 +1595,7 @@ class MTPControllerMixin:
                         depth=mtp_depth,
                         eager=mtp_forward_eager,
                         cache_key=(
-                            (mtp_graph_key_prefix, padded_count, mtp_depth)
+                            self._mtp_draft_graph_key(mtp_graph_key_prefix, padded_count, mtp_depth)
                             if not mtp_forward_eager
                             else None
                         ),

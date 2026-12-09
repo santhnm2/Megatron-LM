@@ -1143,6 +1143,15 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             model_config.inference_flashinfer_mxfp8_token_capacity is not None
         )
         self._ep_decode_only = False
+        # The bound also covers the expert-TP peers the all-gather-v spans. Without a
+        # communicator over the whole tp_ep group, sync over it with NCCL when it is larger
+        # than the EP group: an EP group need not reach every data-parallel replica of it.
+        self._decode_only_sync_group = (
+            self.expert_tensor_and_model_parallel_group
+            if get_pg_size(self.expert_tensor_and_model_parallel_group)
+            > get_pg_size(self.expert_model_parallel_group)
+            else self.expert_model_parallel_group
+        )
 
         # We only allow non-decode cuda graphs for the nvls dispatcher
         force_disable_non_decode_cuda_graphs = (
@@ -1208,6 +1217,23 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             sequence_parallel=getattr(model_config, "sequence_parallel", False),
             tp_ep_size=get_pg_size(self.expert_tensor_and_model_parallel_group),
         )
+        # The same bound for each decode-only CUDA graph. With the token capacity every
+        # rank of the tp_ep group replays the same decode-only bucket (see
+        # `_sync_decode_only_batch_dims`), so a step's gathered rows are bounded by its
+        # bucket's token count rather than the largest one.
+        self.decode_only_graph_moe_row_bounds = {
+            dims: decode_only_dispatched_row_bound(
+                max_decode_tokens=token_count,
+                tp_size=tp_size,
+                sequence_parallel=getattr(model_config, "sequence_parallel", False),
+                tp_ep_size=get_pg_size(self.expert_tensor_and_model_parallel_group),
+            )
+            for dims, token_count in CUDAGraphBatchDimensionBuilder.decode_only_graph_token_counts(
+                self.cuda_graph_batch_dimensions_list,
+                tp_size=tp_size,
+                sequence_parallel=getattr(model_config, "sequence_parallel", False),
+            ).items()
+        }
 
         # Allocate per-step dispatcher buffers upfront so update_metadata never
         # triggers an allocation inside a captured CUDA graph.
@@ -2357,6 +2383,59 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         """Return whether every expert-parallel rank runs a decode-only step."""
         return self._ep_decode_only and self.is_decode_only()
 
+    def _sync_decode_only_batch_dims(
+        self, local_batch_dims: InferenceBatchDimensions
+    ) -> Optional[InferenceBatchDimensions]:
+        """All-reduce-max this step's batch dimensions over the ranks the MoE gathers from.
+
+        Returns None if any rank has a prefill request, else decode-only dimensions with the
+        largest token and request counts. They are the same on every rank, so matching a graph
+        with them selects the same bucket everywhere. The idle EP ranks' dummy step takes part.
+        """
+        group = self._decode_only_sync_group
+        if get_pg_size(group) <= 1:
+            return local_batch_dims if local_batch_dims.prefill_req_count == 0 else None
+        local_vals = (
+            local_batch_dims.token_count,
+            local_batch_dims.decode_req_count,
+            int(local_batch_dims.prefill_req_count > 0),
+        )
+        if self._ep_zmq_communicator is not None and group is self.expert_model_parallel_group:
+            # CPU-only reduction over the EP group: no NCCL kernel on the compute stream.
+            max_tokens, max_decode_requests, any_non_decode = (
+                self._ep_zmq_communicator.sync_all_reduce_max(*local_vals)
+            )
+        else:
+            sync_tensor = torch.tensor(
+                local_vals, dtype=torch.int32, device=torch.cuda.current_device()
+            )
+            torch.distributed.all_reduce(
+                sync_tensor, op=torch.distributed.ReduceOp.MAX, group=group
+            )
+            max_tokens, max_decode_requests, any_non_decode = sync_tensor.tolist()
+        if any_non_decode:
+            return None
+        return InferenceBatchDimensions(
+            token_count=max_tokens, prefill_req_count=0, decode_req_count=max_decode_requests
+        )
+
+    def decode_only_step_moe_row_bound(self) -> Optional[int]:
+        """Upper bound on the rows the NVLS dispatcher gathers on this step, if decode-only.
+
+        None unless every rank the MoE gathers from runs a decode-only step (only known with
+        the token capacity, which syncs it). A graphed step returns its bucket's bound: every
+        such rank replays that bucket, and the step's MTP forwards gather at most as many rows
+        (see `decode_only_dispatched_row_bound`). An eager step returns the bound over all
+        decode-only steps, since each rank pads its own batch.
+        """
+        if not self.is_ep_decode_only():
+            return None
+        if self._using_cuda_graph_this_step:
+            return self.decode_only_graph_moe_row_bounds.get(
+                self.padded_batch_dimensions, self.decode_only_moe_row_bound
+            )
+        return self.decode_only_moe_row_bound
+
     def using_cuda_graph_this_step(self) -> bool:
         """Returns True if cuda graphs are being used for this step."""
         return self._using_cuda_graph_this_step
@@ -3279,8 +3358,15 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         self.batch_dimensions = batch_dimensions
 
+        # With the token capacity, sync the decode-only flag and, on decode-only steps, match
+        # every rank's graph to the largest batch: each rank then replays the same bucket, so
+        # the rows its graphs gather are bounded by that bucket (`decode_only_step_moe_row_bound`).
+        synced_decode_dims = None
+        if self._sync_ep_decode_only:
+            synced_decode_dims = self._sync_decode_only_batch_dims(batch_dimensions)
+            self._ep_decode_only = synced_decode_dims is not None
         best_graph = CUDAGraphBatchDimensionBuilder.match_graph_config(
-            batch_dimensions,
+            synced_decode_dims if synced_decode_dims is not None else batch_dimensions,
             self.cuda_graph_batch_dimensions_list,
             strict=self.is_hybrid_model,
             ep_group=self.expert_model_parallel_group,
@@ -3288,20 +3374,11 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             ep_zmq_communicator=self._ep_zmq_communicator,
             num_speculative_tokens=self.num_speculative_tokens,
         )
-        if self._sync_ep_decode_only:
-            self._ep_decode_only = (
-                InferenceBatchDimensions.adjust_batch_dims_for_expert_parallelism(
-                    batch_dimensions,
-                    ep_group=self.expert_model_parallel_group,
-                    ep_zmq_communicator=self._ep_zmq_communicator,
-                )
-                is not None
-            )
+        if self._sync_ep_decode_only and not self._ep_decode_only and best_graph is not None:
             # Decode graphs may have been captured with the token bound, so a decode-only
             # rank must not replay one while another EP rank is prefilling.
-            if not self._ep_decode_only and best_graph is not None:
-                if best_graph.prefill_req_count == 0:
-                    best_graph = None
+            if best_graph.prefill_req_count == 0:
+                best_graph = None
         self._using_cuda_graph_this_step = best_graph is not None
 
         if construct_graph_dimensions is not None:

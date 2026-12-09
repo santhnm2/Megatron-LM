@@ -217,6 +217,113 @@ def test_flashinfer_clamped_relu2_replays(precision, ep_rank):
     torch.testing.assert_close(captured, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("precision", ["bf16", "mxfp8"])
+def test_flashinfer_bounded_rows_replay_and_match_full_rows(precision, monkeypatch):
+    """A per-graph bounded row prefix replays bit-exactly and equals the full-row kernel's rows.
+
+    The NVLS dispatcher hands the experts its whole buffer; a decode-only CUDA graph processes
+    only its own bound's prefix (`InferenceMode.set_bounded_mxfp8_rows(True, rows)`), for the
+    routed MXFP8 kernel and for BF16 CUTLASS experts, writing into the reduce-scatter-v buffer.
+    Top-k=1 avoids the fused finalize's atomic top-k reduction.
+    """
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("ClampedRelu2 requires SM10x")
+    fi = pytest.importorskip("flashinfer.fused_moe")
+    from flashinfer.fused_moe import ActivationType
+
+    if not hasattr(ActivationType, "ClampedRelu2") or "clamped_relu2_limit" not in (
+        inspect.signature(fi.cutlass_fused_moe).parameters
+    ):
+        pytest.skip("requires FlashInfer #5696")
+
+    from megatron.core.inference.moe.flashinfer_mxfp8 import prepare_routed_mxfp8_weights
+    from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
+    from megatron.core.inference.utils import InferenceMode
+    from megatron.core.transformer.moe import experts
+    from megatron.core.transformer.moe.experts import InferenceGroupedMLP
+
+    seeded()
+    rows, prefix, hidden, local_experts, clamp_scale = 256, 40, 512, 2, 0.5
+    x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
+    execution_weights = []
+    for _ in range(2):
+        weights = (torch.randn(local_experts, hidden, hidden, device="cuda") / hidden**0.5).to(
+            torch.bfloat16
+        )
+        if precision == "mxfp8":
+            parts = [MXFP8Tensor.from_bf16(w, backend="triton") for w in weights]
+            weights = prepare_routed_mxfp8_weights(
+                MXFP8Tensor(
+                    data=torch.stack([w.data for w in parts]),
+                    scale=torch.stack([w.scale for w in parts]),
+                    backend="triton",
+                    dtype=torch.bfloat16,
+                )
+            )
+        execution_weights.append(weights)
+    module = SimpleNamespace(
+        _uses_mxfp8_weights=precision == "mxfp8",
+        _nvfp4_weights=None,
+        _fc1_weight=execution_weights[0],
+        _fc2_weight=execution_weights[1],
+        _flashinfer_activation_type=ActivationType.ClampedRelu2,
+        _activation_clamp_scale=clamp_scale,
+        _flashinfer_clamp_limit=torch.full(
+            (local_experts if precision == "mxfp8" else 1,),
+            clamp_scale,
+            device="cuda",
+            dtype=torch.float32,
+        ),
+        num_local_experts=local_experts,
+        _flashinfer_mxfp8_token_capacity=rows // 2,
+        _nvls_dispatcher=True,
+        ep_group=SimpleNamespace(size=lambda: 2, rank=lambda: 0),
+    )
+    # Real rows route to this rank's experts and the other rank's; rows past them are
+    # dispatcher padding (-1), as the NVLS all-gather-v leaves them.
+    routing = (torch.arange(rows, device="cuda", dtype=torch.int32) % 4).view(rows, 1)
+    routing[prefix - 3 :] = -1
+    probabilities = torch.ones(rows, 1, device="cuda", dtype=torch.float32)
+    rsv = torch.zeros(rows, hidden, device="cuda", dtype=torch.float32)
+    monkeypatch.setattr(
+        experts.NVLSAllGatherVDispatcher, "_get_rsv_tensor", classmethod(lambda cls: rsv)
+    )
+
+    def run(bounded_rows):
+        InferenceMode.set_bounded_mxfp8_rows(bounded_rows is not None, bounded_rows)
+        out = InferenceGroupedMLP._flashinfer_forward(module, x, routing, probabilities)[0]
+        return out[:prefix].float().clone()
+
+    try:
+        full = run(None)
+        bounded = run(prefix)
+        assert torch.count_nonzero(full) > 0
+        assert torch.equal(bounded, full), "the bounded prefix must equal the full-row kernel"
+        assert_replays_bit_exact(
+            run, (prefix,), backward=False, what=f"flashinfer_bounded_rows_{precision}"
+        )
+
+        graph = torch.cuda.CUDAGraph()
+        warmup = torch.cuda.Stream()
+        warmup.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(warmup):
+            run(prefix)
+        torch.cuda.current_stream().wait_stream(warmup)
+        with torch.cuda.graph(graph):
+            captured = run(prefix)
+
+        def replay():
+            graph.replay()
+            return captured.clone()
+
+        assert_replays_bit_exact(
+            replay, (), backward=False, what=f"flashinfer_bounded_rows_graph_{precision}"
+        )
+        assert torch.equal(replay(), full)
+    finally:
+        InferenceMode.unset_active()
+
+
 # --- KV-cache tensor ops ---------------------------------------------------------------------
 
 

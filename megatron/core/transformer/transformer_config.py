@@ -1734,14 +1734,21 @@ class TransformerConfig(ModelParallelConfig):
     """Optional fixed token-row capacity for FlashInfer routed MXFP8 and per-token
     NVFP4 MoE (inference_moe_nvfp4_recipe).
 
-    Decode-only dynamic-inference graphs use this fixed prefix when their
-    host-known EP-wide token ceiling fits. The ceiling is the rows the NVLS
-    dispatcher gathers over the ETP x EP ranks: each rank contributes its
-    share of the largest padded decode-only batch (max_requests x
-    (num_speculative_tokens + 1), or a larger decode CUDA-graph bucket),
-    divided by the attention TP size under sequence parallelism. Prefill,
-    mixed, static-inference, and oversized decode graphs retain the full
-    dispatcher buffer. Requires the NVLS inference dispatcher and EP > 1.
+    Decode-only dynamic-inference steps process a bounded row prefix when their
+    host-known bound on the rows the NVLS dispatcher gathers over the ETP x EP
+    ranks fits the capacity: each rank contributes its share of the padded
+    decode-only batch, divided by the attention TP size under sequence
+    parallelism. With the capacity set, every ETP x EP rank replays the same
+    decode-only CUDA graph (the one for the largest batch among them), and each
+    graph processes its own bucket's bound, so small batches process few rows.
+    Eager decode-only steps process the capacity rows when the bound over all
+    decode-only steps (max_requests x (num_speculative_tokens + 1), or a larger
+    decode CUDA-graph bucket) fits it. Setting the capacity to at least that
+    bound therefore enables both; a smaller capacity bounds only the graphs
+    whose own bound fits. Prefill, mixed, static-inference, and oversized decode
+    steps retain the full dispatcher buffer. BF16 FlashInfer experts in the same
+    model (such as an MTP block kept in BF16) use the same prefix. Requires the
+    NVLS inference dispatcher and EP > 1.
     """
 
     inference_moe_nvfp4_recipe: Optional[Literal['per_token']] = None

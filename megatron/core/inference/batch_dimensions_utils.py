@@ -10,7 +10,7 @@ and matching CUDA graph batch dimensions.
 
 import math
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -793,6 +793,34 @@ class CUDAGraphBatchDimensionBuilder:
                 if dims.prefill_req_count == 0
             ]
         )
+
+    @staticmethod
+    def decode_only_graph_token_counts(
+        cuda_graph_batch_dimensions_list: List[InferenceBatchDimensions],
+        tp_size: int,
+        sequence_parallel: bool,
+    ) -> Dict[InferenceBatchDimensions, int]:
+        """Largest padded token count of any step that replays a decode-only bucket's graphs.
+
+        A graphed decode-only step runs its bucket's main graph, keyed by the bucket, and the
+        MTP commit and draft graphs, keyed by the bucket's request count (rounded up to a TP
+        multiple under sequence parallelism). Graphs keyed by that count are captured once,
+        for the first bucket that has it, and replayed for every bucket that shares it, so a
+        bucket's value is the largest token count among the decode-only buckets sharing its
+        MTP request count. (Normally no two decode-only buckets share one.)
+        """
+        shard = tp_size if sequence_parallel and tp_size > 1 else 1
+        decode_buckets = [
+            dims for dims in cuda_graph_batch_dimensions_list if dims.prefill_req_count == 0
+        ]
+        group_tokens: Dict[int, int] = {}
+        for dims in decode_buckets:
+            n = round_up_to_nearest_multiple(dims.req_count, shard)
+            group_tokens[n] = max(group_tokens.get(n, 0), dims.token_count)
+        return {
+            dims: group_tokens[round_up_to_nearest_multiple(dims.req_count, shard)]
+            for dims in decode_buckets
+        }
 
     @staticmethod
     def match_graph_config(

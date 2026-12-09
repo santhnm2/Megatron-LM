@@ -1765,6 +1765,7 @@ class DynamicEngineTestConfig:
     inference_grouped_gemm_backend: str = "vllm"
     inference_moe_nvfp4_recipe: Optional[str] = None
     inference_flashinfer_mxfp8_token_capacity: Optional[int] = None
+    keep_mtp_in_bf16: bool = False
     normalization: str = "LayerNorm"
     inference_moe_token_dispatcher_type: str = "nccl"
     moe_enable_routing_replay: bool = False
@@ -2255,6 +2256,7 @@ class DynamicInferenceEngineTestBase:
                 num_layers=4,
                 mtp_num_layers=test_config.mtp_num_layers,
                 mtp_use_repeated_layer=test_config.mtp_use_repeated_layer,
+                keep_mtp_in_bf16=test_config.keep_mtp_in_bf16,
                 moe_pad_experts_for_cuda_graph_inference=(
                     test_config.moe_pad_experts_for_cuda_graph_inference
                 ),
@@ -2434,6 +2436,7 @@ class DynamicInferenceEngineTestBase:
                 ),  # 1 Mamba layer, 1 attention layer, 1 MLP layer
                 mtp_num_layers=test_config.mtp_num_layers,
                 mtp_use_repeated_layer=test_config.mtp_use_repeated_layer,
+                keep_mtp_in_bf16=test_config.keep_mtp_in_bf16,
                 moe_pad_experts_for_cuda_graph_inference=(
                     test_config.moe_pad_experts_for_cuda_graph_inference
                 ),

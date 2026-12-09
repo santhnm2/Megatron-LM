@@ -967,13 +967,16 @@ class TextGenerationController(MTPControllerMixin):
         context = self.inference_wrapped_model.inference_context
         token_capacity = self.model_config.inference_flashinfer_mxfp8_token_capacity
         # The bound covers the gathered rows of all EP ranks (see
-        # `decode_only_dispatched_row_bound`), so every EP rank must be decoding. MTP forwards
-        # of this step reuse the decision.
-        InferenceMode.set_bounded_mxfp8_rows(
-            token_capacity is not None
-            and context.is_ep_decode_only()
-            and context.decode_only_moe_row_bound <= token_capacity
-        )
+        # `decode_only_dispatched_row_bound`), so every EP rank must be decoding. A graphed
+        # step processes its bucket's bound, which its graphs bake in; an eager one keeps the
+        # configured capacity. MTP forwards of this step reuse the decision.
+        row_bound = context.decode_only_step_moe_row_bound() if token_capacity is not None else None
+        if row_bound is not None and row_bound <= token_capacity:
+            InferenceMode.set_bounded_mxfp8_rows(
+                True, row_bound if context.using_cuda_graph_this_step() else None
+            )
+        else:
+            InferenceMode.set_bounded_mxfp8_rows(False)
         if context.config.materialize_only_last_token_logits:
             logits_seq_len = context.num_last_token_logits
         else:

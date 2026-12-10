@@ -81,15 +81,18 @@ def _get_decode_only_log_state(
         Tuple[str, Optional[bool]]: Current step label, including the previous
             step when it differs, and whether to use decode coloring.
     """
-    if mode == AsyncScheduleMode.LEGACY:
-        is_decode_only = bool(decode_only)
-        return ("decode" if is_decode_only else "non-decode"), is_decode_only
-
     current_decode_only = (
         decode_only.launched if decode_only.launched is not None else decode_only.consumed
     )
     if current_decode_only is None:
+        # No forward was consumed or launched, in either mode: e.g. a rank without
+        # local work that joins its expert-parallel peers with a dummy forward.
         return "idle", None
+
+    if mode == AsyncScheduleMode.LEGACY:
+        # A legacy step consumes the forward it launches, so the two states must agree.
+        is_decode_only = bool(decode_only)
+        return ("decode" if is_decode_only else "non-decode"), is_decode_only
 
     step_type = "decode" if current_decode_only else "non-decode"
     if (

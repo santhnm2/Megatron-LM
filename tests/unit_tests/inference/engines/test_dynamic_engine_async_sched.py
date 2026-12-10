@@ -451,11 +451,27 @@ def test_async_bookkeep_uses_consumed_chunked_prefill_request_id(track_paused_re
         (AsyncScheduleMode.ASYNC, DecodeOnly(consumed=False, launched=None), ("non-decode", False)),
         (AsyncScheduleMode.ASYNC, DecodeOnly(consumed=True, launched=None), ("decode", True)),
         (AsyncScheduleMode.ASYNC, DecodeOnly(consumed=None, launched=None), ("idle", None)),
+        # A legacy step that ran no forward (e.g. an idle expert-parallel rank).
+        (AsyncScheduleMode.LEGACY, DecodeOnly(consumed=None, launched=None), ("idle", None)),
     ],
 )
 def test_get_decode_only_log_state(mode, decode_only, expected):
     """Console logging reports transitions and colors the latest available phase."""
     assert _get_decode_only_log_state(mode, decode_only) == expected
+
+
+@pytest.mark.parametrize(
+    "decode_only",
+    [
+        DecodeOnly(consumed=False, launched=True),
+        DecodeOnly(consumed=None, launched=True),
+        DecodeOnly(consumed=False, launched=None),
+    ],
+)
+def test_get_decode_only_log_state_rejects_ambiguous_legacy_step(decode_only):
+    """A legacy step that ran a forward must have consumed exactly what it launched."""
+    with pytest.raises(ValueError, match="Decode-only state is ambiguous"):
+        _get_decode_only_log_state(AsyncScheduleMode.LEGACY, decode_only)
 
 
 # Only list a pair when the harness below observes its production call/state

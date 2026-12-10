@@ -2,6 +2,7 @@
 
 import contextlib
 import functools
+import logging
 import math
 import os
 import random
@@ -20,6 +21,7 @@ from megatron.core.inference.config import (
 from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
 from megatron.core.inference.contexts.mtp_metadata import MTPMetadata
 from megatron.core.inference.engines import DynamicInferenceEngine
+from megatron.core.inference.engines.dynamic import loop as loop_module
 from megatron.core.inference.inference_request import DynamicInferenceRequest, Status
 from megatron.core.inference.model_inference_wrappers.gpt.gpt_inference_wrapper import (
     GPTInferenceWrapper,
@@ -921,6 +923,93 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
         assert any(
             "idle" in combo and len(combo) > 1 for combo in combos
         ), f"no step had an idle rank next to an active one: {combos}"
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @pytest.mark.parametrize("async_sched_mode", list(AsyncScheduleMode))
+    @torch.inference_mode()
+    def test_idle_expert_parallel_rank_logs_every_step(self, async_sched_mode, caplog):
+        """An expert-parallel rank without requests steps and logs alongside a serving peer.
+
+        The serving loop steps every rank of an expert-parallel group while any of them has
+        work; a rank without local work runs no forward of its own and joins its peers'
+        collectives with a dummy forward. With console logging on every step, each such step
+        must be logged as idle in both scheduling modes rather than raise.
+        """
+        from tests.unit_tests.inference.engines.test_dynamic_engine import DynamicEngineTestConfig
+
+        if int(os.environ.get("WORLD_SIZE", "1")) < 2:
+            pytest.skip("Test requires at least 2 GPUs")
+        if torch.cuda.get_device_capability()[0] < 10:
+            pytest.skip("MXFP8 parameter storage requires Blackwell")
+
+        num_tokens_to_generate = 4
+        test_config = DynamicEngineTestConfig(
+            num_requests=4,
+            min_prompt_length=8,
+            max_prompt_length=16,
+            num_tokens_to_generate=num_tokens_to_generate,
+            context_max_requests=8,
+            num_cuda_graphs=4,
+            force_build_cuda_graphs=True,
+            offset_sampling_seed_by_dp_rank=False,
+            async_sched_mode=async_sched_mode,
+            # Inference-optimized GPT MoE with MXFP8 experts over the NVLS dispatcher.
+            model_provider="gpt",
+            use_moe_layer_spec=True,
+            moe_grouped_gemm=True,
+            hidden_size=128,
+            expert_model_parallel_size=2,
+            transformer_impl="inference_optimized",
+            inference_moe_token_dispatcher_type="nvls",
+            moe_router_dtype="fp32",
+            fp8=True,
+            fp8_recipe="mxfp8",
+        )
+        env = self._build_test_env(test_config)
+        engine, context = env.engine, env.engine.context
+        engine.logging_step_interval = 1
+        experts = [
+            module
+            for module in engine.controller.inference_wrapped_model.model.modules()
+            if type(module).__name__ == "InferenceGroupedMLP"
+        ]
+        assert experts and all(module._uses_mxfp8_weights for module in experts)
+
+        serving = parallel_state.get_expert_model_parallel_rank() == 0
+        if serving:
+            for request in env.requests:
+                request.sampling_params.termination_id = -1
+                engine._add_request(request)
+        tp_ep_group = parallel_state.get_expert_tensor_and_model_parallel_group()
+        finished, steps = {}, 0
+        with caplog.at_level(logging.INFO, logger=loop_module.logger.name):
+            for _ in range(200):
+                local_work = context.get_active_request_count() + len(engine.waiting_request_ids)
+                work = torch.tensor([local_work], device="cuda")
+                torch.distributed.all_reduce(work, group=tp_ep_group)
+                if work.item() == 0:
+                    break
+                for request in engine.step_modern()["finished_requests"]:
+                    finished[request.request_id] = request
+                steps += 1
+            else:
+                pytest.fail("requests did not finish")
+
+        # Decode-only step lines are wrapped in a color escape, so match the prefix anywhere.
+        step_logs = [r.getMessage() for r in caplog.records if "* rank" in r.getMessage()]
+        assert len(step_logs) == steps
+        idle_logs = [message for message in step_logs if "[idle + " in message]
+        if serving:
+            assert sorted(finished) == [r.request_id for r in env.requests]
+            for request in finished.values():
+                assert request.status == Status.COMPLETED
+                assert len(request.generated_tokens) == num_tokens_to_generate
+        else:
+            assert not finished
+            assert len(idle_logs) == steps > 0
 
     @pytest.mark.internal
     @pytest.mark.skipif(

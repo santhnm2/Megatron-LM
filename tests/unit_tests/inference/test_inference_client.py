@@ -7,6 +7,7 @@ import msgpack
 import pytest
 import zmq
 
+from megatron.core.inference.disaggregation.handoff_wire_protocol import unpack_handoff_prompt
 from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_client import (
     InferenceClient,
@@ -186,7 +187,8 @@ async def test_add_request_with_kv_handoff_returns_future():
     assert metadata[1] == 0
     assert metadata[2]["streaming"] is False
     assert metadata[3] == {"agent": "prefill"}
-    assert msgpack.unpackb(prompt_frame, raw=False) == [1, 2, 3]
+    # Raw int64 token bytes, rebuilt on the decode engine without a Python int per token.
+    assert unpack_handoff_prompt(prompt_frame).tolist() == [1, 2, 3]
     assert msgpack.unpackb(blocks_frame, raw=False) == [10, 11]
     future.cancel()
 

@@ -941,7 +941,7 @@ class InferenceStateHandoffMixin:
     def add_request_with_kv_handoff(
         self,
         request_id: int,
-        prompt: list,
+        prompt: list | torch.Tensor,
         sampling_params: "SamplingParams",
         kv_meta: dict,
         src_block_ids: list,
@@ -1033,7 +1033,11 @@ class InferenceStateHandoffMixin:
 
         mtp_draft_q = self._import_handoff_mtp_draft_q(request_id, kv_meta, resume_tokens)
 
-        prompt_tensor = torch.tensor(prompt, dtype=torch.int64)
+        prompt_tensor = (
+            prompt.to(dtype=torch.int64)
+            if isinstance(prompt, torch.Tensor)
+            else torch.tensor(prompt, dtype=torch.int64)
+        )
         hashes = compute_block_hashes_batched(
             prompt_tensor, self.context.block_size_tokens, cache_salt=block_hash_salt
         )

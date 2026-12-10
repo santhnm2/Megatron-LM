@@ -33,6 +33,10 @@ from megatron.core.inference.disaggregation.engine import (
 from megatron.core.inference.disaggregation.handoff_completion_tracker import (
     HandoffCompletionTracker,
 )
+from megatron.core.inference.disaggregation.handoff_wire_protocol import (
+    pack_handoff_prompt,
+    unpack_handoff_prompt,
+)
 from megatron.core.inference.disaggregation.inference_state_handoff import (
     InferenceStateHandoffMixin,
 )
@@ -1878,6 +1882,33 @@ def test_imported_prompt_stays_a_cpu_int64_tensor_through_admission(handoff_loop
     assert received == [pending.prompt]
     assert received[0] is pending.prompt
     assert engine.get_request(5).generated_tokens == [99]
+
+
+def test_raw_bytes_prompt_imports_like_a_token_list(handoff_loop):
+    """A prompt received as raw int64 bytes (a CPU tensor) is hashed, sized and admitted exactly
+    like the same prompt sent as a msgpack token list."""
+    prompt = list(range(1, 13))
+    imports = []
+    for received in (prompt, unpack_handoff_prompt(pack_handoff_prompt(prompt))):
+        engine = _HandoffHarness(handoff_loop)
+        engine.add_request_with_kv_handoff(
+            5,
+            received,
+            SamplingParams(num_tokens_to_generate=2),
+            {"resume_tokens": [99]},
+            [100, 101, 102],
+        )
+        _drain_loop(handoff_loop)
+        imports.append((engine, engine._pending_kv_imports[0]))
+    (_, from_list), (engine, from_bytes) = imports
+    assert from_bytes.hashes == from_list.hashes
+    assert from_bytes.local_blocks == from_list.local_blocks
+    assert from_bytes.prompt.tolist() == prompt and from_bytes.prompt.dtype == torch.int64
+    with mock.patch(
+        "megatron.core.inference.disaggregation.inference_state_handoff.admit_prefilled_decode"
+    ):
+        engine._finalize_kv_handoff_import(from_bytes)
+    assert engine.get_request(5).prompt_tokens.tolist() == prompt
 
 
 def test_released_continuation_block_keeps_a_later_imports_kv(handoff_loop):

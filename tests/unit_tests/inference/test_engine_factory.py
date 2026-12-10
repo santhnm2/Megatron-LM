@@ -15,6 +15,10 @@ from megatron.core.inference.disaggregation.engine import (
     DisaggDynamicInferenceEngine,
     StateHandoffDynamicInferenceEngine,
 )
+from megatron.core.inference.disaggregation.handoff_wire_protocol import (
+    pack_handoff_prompt,
+    unpack_handoff_prompt,
+)
 from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_request import Status
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
@@ -69,7 +73,7 @@ def test_prefill_reply_registers_external_ownership_or_sends_compact_native_meta
         expected = {
             "request_id": 7,
             "disaggregated_params": handoff,
-            "prompt_frame": msgpack.packb(serialized["prompt_tokens"], use_bin_type=True),
+            "prompt_frame": pack_handoff_prompt(request.prompt_tokens),
             "offload_frame": msgpack.packb(request.offload_params, use_bin_type=True),
         }
     else:
@@ -78,6 +82,10 @@ def test_prefill_reply_registers_external_ownership_or_sends_compact_native_meta
     reply = calls[-1].args[0]
     assert msgpack.unpackb(reply[0]) == [Headers.ENGINE_REPLY.value, [[7, False]]]
     assert msgpack.unpackb(reply[1]) == expected
+    if native:
+        # The decode hop carries the canonical tokens as raw int64 bytes.
+        prompt_frame = msgpack.unpackb(reply[1])["prompt_frame"]
+        assert unpack_handoff_prompt(prompt_frame).tolist() == serialized["prompt_tokens"]
 
 
 class _DisaggEngine(_DynamicEngine):

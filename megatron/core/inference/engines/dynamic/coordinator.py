@@ -19,6 +19,7 @@ from megatron.core.inference.data_parallel_inference_coordinator import (
     CoordinatorState,
     DataParallelInferenceCoordinator,
 )
+from megatron.core.inference.disaggregation.handoff_wire_protocol import unpack_handoff_prompt
 from megatron.core.inference.headers import Headers, UnknownHeaderError
 from megatron.core.inference.inference_request import (
     PREFIX_EXPANDED_TOKEN_COUNT_FIELD,
@@ -921,7 +922,8 @@ class CoordinatorMixin:
                 request_id, sampling_params, kv_meta = data[1:]
                 nvtx_range_push("add_request_with_kv_handoff")
                 try:
-                    prompt = msgpack.unpackb(message[1], raw=False)
+                    # Raw int64 token bytes -> CPU tensor, without a Python int per token.
+                    prompt = unpack_handoff_prompt(message[1])
                     src_block_ids = msgpack.unpackb(message[2], raw=False)
                     offload_params = (
                         msgpack.unpackb(message[3], raw=False) if len(message) > 3 else None

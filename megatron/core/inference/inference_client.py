@@ -10,6 +10,7 @@ import torch
 
 from megatron.core.inference.async_stream import AsyncStream
 from megatron.core.inference.config import routes_on_prefix
+from megatron.core.inference.disaggregation.handoff_wire_protocol import pack_handoff_prompt
 from megatron.core.inference.inference_request import (
     DynamicInferenceRequest,
     compute_routing_block_hashes,
@@ -349,7 +350,8 @@ class InferenceClient:
     ) -> tuple[int, list]:
         """Allocate an ID and build a decode request carrying remote KV metadata.
 
-        Framed as [metadata, prompt, src_block_ids].
+        Framed as [metadata, prompt, src_block_ids]; the prompt travels as raw int64
+        token bytes (see ``pack_handoff_prompt``).
 
         Nothing whose size follows the sequence length belongs in the metadata
         frame, since that frame is the only one the coordinator decodes.
@@ -370,7 +372,9 @@ class InferenceClient:
                 ],
                 use_bin_type=True,
             ),
-            self._pack_prompt(prompt),
+            # Raw int64 token bytes: the decode engine rebuilds the prompt tensor with one copy
+            # instead of unpacking a Python int per token on its arrival path.
+            pack_handoff_prompt(prompt),
             msgpack.packb(list(src_block_ids), use_bin_type=True),
         ]
         return request_id, frames

@@ -28,6 +28,7 @@ from megatron.core.inference.disaggregation.handoff_ownership import (
     HandoffClaimStatus,
     HandoffOwnership,
 )
+from megatron.core.inference.disaggregation.handoff_wire_protocol import unpack_handoff_prompt
 from megatron.core.inference.engines.async_zmq_communicator import AsyncZMQCommunicator
 from megatron.core.inference.engines.dynamic.coordinator import _engine_reply_frames
 from megatron.core.inference.engines.dynamic_engine import (
@@ -242,7 +243,7 @@ def test_kv_handoff_round_trip_keeps_prompt_in_its_own_frame(native_disaggregati
     assert len(metadata) == 4, "only constant-size fields belong in the metadata frame"
     assert metadata[1] == request_id
     assert metadata[3] == kv_meta
-    assert msgpack.unpackb(frames[1], raw=False) == prompt_tokens
+    assert unpack_handoff_prompt(frames[1]).tolist() == prompt_tokens
     assert msgpack.unpackb(frames[2], raw=False) == src_block_ids
 
     # --- coordinator side: route it ---
@@ -287,7 +288,7 @@ def test_kv_handoff_round_trip_keeps_prompt_in_its_own_frame(native_disaggregati
     assert coordinator._pending_counts[0] == 1
 
     # --- engine side: the bodies are decoded here, for the first time ---
-    assert msgpack.unpackb(out_frames[1], raw=False) == prompt_tokens
+    assert unpack_handoff_prompt(out_frames[1]).tolist() == prompt_tokens
     assert msgpack.unpackb(out_frames[2], raw=False) == src_block_ids
 
 

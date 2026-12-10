@@ -12,6 +12,7 @@ explicitly by the launcher.
 from __future__ import annotations
 
 import base64
+import ctypes
 import functools
 import importlib.metadata as importlib_metadata
 import logging
@@ -56,6 +57,7 @@ try:
 
     _HAVE_NIXL = True
 except ImportError:
+    _nixl_api = None  # type: ignore[assignment]
     nixl_agent = None  # type: ignore[assignment]
     nixl_agent_config = None  # type: ignore[assignment]
     _NIXL_VARIANT = None
@@ -71,7 +73,7 @@ _POLL_TIMEOUT_S = 30.0
 def _contiguous_block_runs(
     src_block_ids: List[int], dst_block_ids: List[int]
 ) -> List[tuple[int, int, int]]:
-    """Group block pairs into (src_start, dst_start, count) runs that are consecutive on both sides."""
+    """Group block pairs into (src_start, dst_start, count) runs consecutive on both sides."""
     runs: List[List[int]] = []
     for src_b, dst_b in zip(src_block_ids, dst_block_ids):
         src_b, dst_b = int(src_b), int(dst_b)
@@ -149,6 +151,64 @@ def _validate_ucx_transport_config(memory_buffer: torch.Tensor) -> None:
         "buffers. Remove the override to let UCX select transports automatically, or "
         "include a CUDA transport such as cuda_copy or cuda_ipc."
     )
+
+
+# UCX releases before 1.22 call cuEventQuery on the never-initialized event of a
+# pending cuda_ipc/cuda_copy flush descriptor when they arm a worker
+# (openucx/ucx#11499). NIXL's progress thread arms the worker while this rank
+# posts and polls transfers, so under concurrent pulls those releases crash the
+# process with SIGSEGV inside ucp_worker_arm.
+_MIN_UCX_VERSION = (1, 22)
+
+
+def _loaded_ucx_versions() -> List[Tuple[str, Tuple[int, int, int]]]:
+    """Return (path, version) for every libucp mapped into this process.
+
+    Copies bundled with the active NIXL package are returned alone when present,
+    since those are the ones its UCX backend uses.
+    """
+    try:
+        with open("/proc/self/maps", encoding="utf-8") as maps:
+            paths = sorted(
+                {
+                    line.split()[-1]
+                    for line in maps
+                    if os.path.basename(line.split()[-1]).startswith("libucp")
+                }
+            )
+    except OSError:
+        return []
+    if _nixl_api is not None:
+        site_dir = os.path.dirname(os.path.dirname(os.path.realpath(_nixl_api.__file__)))
+        bundled = [path for path in paths if path.startswith(site_dir + os.sep)]
+        paths = bundled or paths
+    versions = []
+    for path in paths:
+        try:
+            get_version = ctypes.CDLL(path).ucp_get_version
+        except (OSError, AttributeError):
+            continue
+        parts = [ctypes.c_uint() for _ in range(3)]
+        get_version(*(ctypes.byref(part) for part in parts))
+        versions.append((path, tuple(part.value for part in parts)))
+    return versions
+
+
+def _validate_ucx_runtime_version(versions: List[Tuple[str, Tuple[int, int, int]]]) -> None:
+    """Reject a UCX runtime whose worker arming races NIXL's progress thread."""
+    if not versions:
+        logger.warning("Could not determine the UCX version used by NIXL")
+        return
+    for path, version in versions:
+        if version[:2] < _MIN_UCX_VERSION:
+            found = ".".join(str(v) for v in version)
+            required = ".".join(str(v) for v in _MIN_UCX_VERSION)
+            raise RuntimeError(
+                f"NIXL loaded UCX {found} from {path}. UCX releases before {required} can "
+                "crash NIXL's progress thread with a segmentation fault during concurrent "
+                "transfers (openucx/ucx#11499). Install a NIXL build that bundles or links "
+                f"UCX >= {required} (for example `pip install 'nixl-cu13>=1.4'`)."
+            )
 
 
 def _validate_nixl_cuda_support(agent: Any, memory_buffer: torch.Tensor) -> None:
@@ -253,6 +313,8 @@ class _NixlAgentContext:
         agent_config = nixl_agent_config(enable_prog_thread=True)
         self.agent_name = agent_name
         self.agent = nixl_agent(agent_name, agent_config)
+        # The UCX backend library is loaded once the agent exists.
+        _validate_ucx_runtime_version(_loaded_ucx_versions())
         self.known_peers: Dict[str, Any] = {}
         self.ref_count = 0
         # Exported metadata snapshots the agent's registrations, and peers load

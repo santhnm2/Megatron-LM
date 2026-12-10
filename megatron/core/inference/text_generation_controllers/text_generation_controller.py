@@ -2,6 +2,7 @@
 
 import asyncio
 import concurrent
+import contextlib
 import copy
 import functools
 import logging
@@ -182,6 +183,23 @@ class _AsyncScheduleSampleResult:
     accepted_counts_cpu_ready_event: Optional[torch.cuda.Event]
     sample_cpu_ready_event: Optional[torch.cuda.Event]
     routing_record: Optional[_AsyncScheduleRoutingRecord] = None
+
+
+@dataclass(frozen=True)
+class _AsyncScheduleAppendedRows:
+    """Requests admitted as trailing rows of the successor forward during prepare.
+
+    They are not part of the pending forward: they take no sample from it and are
+    not resolved against it. Their first inputs (the token sampled by the engine that
+    ran their prefill, plus any MTP drafts) were staged on the CPU at admission.
+
+    Attributes:
+        count: Number of trailing request rows.
+        input_ids_cpu: Their staged input IDs, ``[count, num_speculative_tokens + 1]``.
+    """
+
+    count: int
+    input_ids_cpu: Tensor
 
 
 @dataclass(frozen=True)
@@ -2900,23 +2918,69 @@ class TextGenerationController(MTPControllerMixin):
 
         return log_probs, top_n_logprobs or None
 
-    def _run_async_sched_prepare(self) -> Tuple[Tensor, Tensor]:
+    def _run_async_sched_prepare(
+        self, admit_requests: Optional[Callable[[], int]] = None
+    ) -> Tuple[Tensor, Tensor, Optional[_AsyncScheduleAppendedRows]]:
         """Prepare decode requests and return live GPU forward-input views.
 
         The returned views have their final shape and stable backing storage,
         but their contents are populated later. Sampling updates the input-ID
         view, and deferred bookkeeping publication updates the position-ID view.
 
+        Args:
+            admit_requests (Optional[Callable[[], int]]): Engine callback that
+                admits ready decode requests (completed disaggregated KV imports)
+                as trailing rows of the successor forward. Such a request's first
+                inputs are already known (its prefill engine sampled them), so it
+                needs nothing from the pending forward.
+
         Returns:
-            Tuple[Tensor, Tensor]: Live GPU input-ID and position-ID views for
-                the speculative forward.
+            Tuple[Tensor, Tensor, Optional[_AsyncScheduleAppendedRows]]: Live GPU
+                input-ID and position-ID views for the speculative forward, and the
+                rows `admit_requests` appended, if any.
         """
         context = self.inference_wrapped_model.inference_context
         context.prepare_requests()
+        appended = None
+        if admit_requests is not None:
+            rows_before = context.total_request_count
+            tokens_before = context.active_token_count
+            admit_requests()
+            appended_count = context.total_request_count - rows_before
+            if appended_count > 0:
+                tokens_per_request = self.num_speculative_tokens + 1
+                assert context.active_token_count - tokens_before == (
+                    appended_count * tokens_per_request
+                ), "Admitted decode requests must each add one decode query."
+                appended = _AsyncScheduleAppendedRows(
+                    count=appended_count,
+                    input_ids_cpu=context.token_to_input_ids[
+                        tokens_before : context.active_token_count
+                    ]
+                    .view(appended_count, tokens_per_request)
+                    .clone(),
+                )
         input_ids, position_ids, _ = self._dynamic_step_context_init(
             transfer_bookkeeping_to_gpu=False
         )
-        return input_ids, position_ids
+        return input_ids, position_ids, appended
+
+    @contextlib.contextmanager
+    def _excluding_appended_rows(self, appended_count: int):
+        """Scope work on the pending forward's request rows only.
+
+        Rows that `_run_async_sched_prepare` appended for the successor forward are
+        trailing rows; hiding them from the active request count limits sampling,
+        scoring and resolution to the rows the pending forward computed. An exception
+        is fatal to the engine, so the count is not restored on that path.
+
+        Args:
+            appended_count (int): Number of trailing rows to exclude.
+        """
+        context = self.inference_wrapped_model.inference_context
+        context.total_request_count -= appended_count
+        yield
+        context.total_request_count += appended_count
 
     def _run_async_sched_publish_bookkeeping(self) -> Optional[torch.cuda.Event]:
         """Publish prepared bookkeeping without overwriting GPU input token IDs.
@@ -3055,6 +3119,7 @@ class TextGenerationController(MTPControllerMixin):
         *,
         finalize_requests=None,
         log_probs_transfer=None,
+        appended_count: int = 0,
     ) -> _AsyncScheduleRequestResult:
         """Resolve request state and compact speculative forward logits.
 
@@ -3064,6 +3129,9 @@ class TextGenerationController(MTPControllerMixin):
                 current output and before preparing unverified successor tokens.
             finalize_requests: Engine callback assembling finished results before release.
             log_probs_transfer: Pending selected and top-n score transfer.
+            appended_count (int): Trailing rows admitted into the successor forward
+                (see `_run_async_sched_prepare`). The pending output covers only the
+                rows before them; they stay active and join row resolution.
 
         Returns:
             _AsyncScheduleRequestResult: Sampled tokens, resolved request row
@@ -3079,9 +3147,11 @@ class TextGenerationController(MTPControllerMixin):
             if sample_result.accepted_tokens_cpu_view is not None
             else None
         )
-        active_request_ids, finished_request_ids, active_request_mask = (
-            self._build_async_sched_request_state(sampled_tokens_cpu, resolved_sequence_lengths)
-        )
+        # The consumed output covers the rows before any appended ones.
+        with self._excluding_appended_rows(appended_count):
+            active_request_ids, finished_request_ids, active_request_mask = (
+                self._build_async_sched_request_state(sampled_tokens_cpu, resolved_sequence_lengths)
+            )
         range_pop()
 
         # Publish consumed routing while the successor forward remains in flight.
@@ -3110,7 +3180,11 @@ class TextGenerationController(MTPControllerMixin):
             result, sample_result, log_probs_transfer, finalize_requests
         )
 
-        # Resolve CPU request lifecycle state.
+        # Resolve CPU request lifecycle state, appended rows included (always active).
+        if appended_count > 0:
+            active_request_mask = torch.cat(
+                [active_request_mask, active_request_mask.new_ones(appended_count)]
+            )
         range_push("resolve_requests")
         resolved_finished_request_ids, survivor_idxs = context.resolve_requests(active_request_mask)
         range_pop()
@@ -3359,12 +3433,14 @@ class TextGenerationController(MTPControllerMixin):
         return result
 
     async def _run_async_sched_step_overlap(
-        self, *, finalize_requests=None
+        self, *, finalize_requests=None, admit_requests=None
     ) -> DynamicBatchControllerStepResult:
         """Run ``prepare -> sample -> forward -> resolve`` with one token per request.
 
         Args:
             finalize_requests: Engine callback assembling finished results before release.
+            admit_requests: Engine callback admitting ready decode requests as trailing
+                rows of the successor forward (see `_run_async_sched_prepare`).
 
         Returns:
             DynamicBatchControllerStepResult: Completed sampled-step result.
@@ -3383,8 +3459,11 @@ class TextGenerationController(MTPControllerMixin):
             # -------------------------------------------------------------------------
             # Prepare CPU state and live GPU views without publishing bookkeeping yet.
             range_push("prepare_requests")
-            input_ids_gpu_view, position_ids_gpu_view = self._run_async_sched_prepare()
+            input_ids_gpu_view, position_ids_gpu_view, appended = self._run_async_sched_prepare(
+                admit_requests
+            )
             range_pop()
+            appended_count = appended.count if appended is not None else 0
             launched_decode_only = context.is_decode_only()
             decode_only = DecodeOnly(consumed=consumed_decode_only, launched=launched_decode_only)
             assert (
@@ -3395,15 +3474,20 @@ class TextGenerationController(MTPControllerMixin):
             # Sample
             # -------------------------------------------------------------------------
             # Prepare has advanced the live lengths; sample using the positions
-            # of the pending logits, not those of the successor forward.
-            sample_result = self._run_async_sched_sample(
-                sequence_lengths=resolved_sequence_lengths - 1
-            )
+            # of the pending logits, not those of the successor forward. Rows appended
+            # by admission are not part of the pending forward.
+            with self._excluding_appended_rows(appended_count):
+                sample_result = self._run_async_sched_sample(
+                    sequence_lengths=resolved_sequence_lengths - 1
+                )
 
             # Populate the next forward's input-ID view directly from GPU samples.
-            context.copy_async_sched_sample_to_forward(sample_result.sampled_tokens_gpu)
+            context.copy_async_sched_sample_to_forward(
+                sample_result.sampled_tokens_gpu, appended_request_count=appended_count
+            )
 
-            log_probs_gpu_result = self._run_async_sched_log_probs(sample_result)
+            with self._excluding_appended_rows(appended_count):
+                log_probs_gpu_result = self._run_async_sched_log_probs(sample_result)
             log_probs_transfer = self._copy_async_sched_log_probs_to_cpu(log_probs_gpu_result)
 
             # -------------------------------------------------------------------------
@@ -3431,12 +3515,15 @@ class TextGenerationController(MTPControllerMixin):
                 resolved_sequence_lengths,
                 finalize_requests=finalize_requests,
                 log_probs_transfer=log_probs_transfer,
+                appended_count=appended_count,
             )
 
-            # Commit CPU input IDs in the resolved survivor order.
-            context.commit_sampled_tokens(
-                resolve_result.sampled_tokens_cpu[resolve_result.survivor_idxs]
-            )
+            # Commit CPU input IDs in the resolved survivor order. Appended rows keep
+            # the inputs staged at admission.
+            committed_tokens = resolve_result.sampled_tokens_cpu
+            if appended is not None:
+                committed_tokens = torch.cat([committed_tokens, appended.input_ids_cpu[:, 0]])
+            context.commit_sampled_tokens(committed_tokens[resolve_result.survivor_idxs])
 
         self._finalize_async_sched_log_probs(resolve_result, sample_result, log_probs_transfer)
         log_probs, top_n_logprobs = resolve_result.log_probs_result
@@ -3454,12 +3541,19 @@ class TextGenerationController(MTPControllerMixin):
         return result
 
     async def _run_async_sched_step_overlap_mtp(
-        self, *, finalize_requests=None
+        self, *, finalize_requests=None, admit_requests=None
     ) -> DynamicBatchControllerStepResult:
         """Run ``sample/MTP -> prepare -> forward -> resolve`` with MTP.
 
+        Requests admitted during prepare join the successor forward as trailing rows
+        with the sampled token and MTP drafts their prefill engine produced. Sampling,
+        verification and drafting of the pending forward have already run, so only the
+        input-ID population, resolution and commit distinguish them.
+
         Args:
             finalize_requests: Engine callback assembling finished results before release.
+            admit_requests: Engine callback admitting ready decode requests as trailing
+                rows of the successor forward (see `_run_async_sched_prepare`).
 
         Returns:
             DynamicBatchControllerStepResult: Completed sampled-step result.
@@ -3486,17 +3580,23 @@ class TextGenerationController(MTPControllerMixin):
             # -------------------------------------------------------------------------
             # Prepare CPU state and live GPU views using the verified sequence lengths.
             range_push("prepare_requests")
-            input_ids_gpu_view, position_ids_gpu_view = self._run_async_sched_prepare()
+            input_ids_gpu_view, position_ids_gpu_view, appended = self._run_async_sched_prepare(
+                admit_requests
+            )
             range_pop()
+            appended_count = appended.count if appended is not None else 0
             launched_decode_only = context.is_decode_only()
             decode_only = DecodeOnly(consumed=consumed_decode_only, launched=launched_decode_only)
             assert (
                 consumed_decode_only and launched_decode_only
             ), "Async MTP overlap requires decode-only consumed and launched work."
 
-            # Populate the next forward with the sampled base and draft tokens.
+            # Populate the next forward with the sampled base and draft tokens, and the
+            # appended rows with their staged inputs.
             context.copy_async_sched_sample_to_forward(
-                sample_result.sampled_tokens_gpu, sample_result.sampled_mtp_tokens_gpu
+                sample_result.sampled_tokens_gpu,
+                sample_result.sampled_mtp_tokens_gpu,
+                appended_request_count=appended_count,
             )
 
             # -------------------------------------------------------------------------
@@ -3523,17 +3623,26 @@ class TextGenerationController(MTPControllerMixin):
                 resolved_sequence_lengths,
                 finalize_requests=finalize_requests,
                 log_probs_transfer=log_probs_transfer,
+                appended_count=appended_count,
             )
 
-            # Commit CPU input IDs in the resolved survivor order.
+            # Commit CPU input IDs in the resolved survivor order. Appended rows keep
+            # the inputs staged at admission.
             survivor_idxs = resolve_result.survivor_idxs
-            sampled_mtp_tokens_cpu = (
-                sample_result.sampled_mtp_tokens_cpu_view[:, survivor_idxs]
-                if sample_result.sampled_mtp_tokens_cpu_view is not None
-                else None
-            )
+            committed_tokens = resolve_result.sampled_tokens_cpu
+            committed_mtp_tokens = sample_result.sampled_mtp_tokens_cpu_view
+            if appended is not None:
+                committed_tokens = torch.cat([committed_tokens, appended.input_ids_cpu[:, 0]])
+                committed_mtp_tokens = torch.cat(
+                    [committed_mtp_tokens, appended.input_ids_cpu[:, 1:].transpose(0, 1)], dim=1
+                )
             context.commit_sampled_tokens(
-                resolve_result.sampled_tokens_cpu[survivor_idxs], sampled_mtp_tokens_cpu
+                committed_tokens[survivor_idxs],
+                (
+                    committed_mtp_tokens[:, survivor_idxs]
+                    if committed_mtp_tokens is not None
+                    else None
+                ),
             )
 
         self._finalize_async_sched_log_probs(resolve_result, sample_result, log_probs_transfer)
@@ -3730,6 +3839,7 @@ class TextGenerationController(MTPControllerMixin):
         run_async_overlap: bool = True,
         schedule_waiting_requests: Optional[Callable[[], None]] = None,
         finalize_requests: Optional[Callable[..., None]] = None,
+        admit_requests: Optional[Callable[[], int]] = None,
     ) -> DynamicBatchControllerStepResult:
         """Forward step the model and update the inference context.
 
@@ -3740,6 +3850,9 @@ class TextGenerationController(MTPControllerMixin):
             schedule_waiting_requests (Optional[Callable[[], None]]): Engine callback
                 used by the no-overlap path to admit eligible prefill requests.
             finalize_requests: Engine callback assembling finished results before release.
+            admit_requests (Optional[Callable[[], int]]): Engine callback used by the
+                overlap path to admit ready decode requests (completed disaggregated
+                KV imports) into the successor forward.
 
         Returns:
             DynamicBatchControllerStepResult: One controller-step result.
@@ -3749,6 +3862,7 @@ class TextGenerationController(MTPControllerMixin):
             run_async_overlap=run_async_overlap,
             schedule_waiting_requests=schedule_waiting_requests,
             finalize_requests=finalize_requests,
+            admit_requests=admit_requests,
         )
         # The step ran no forward: this rank has no active request and admitted none,
         # either because it has no work or because, e.g., pending KV handoffs hold every
@@ -3769,6 +3883,7 @@ class TextGenerationController(MTPControllerMixin):
         run_async_overlap: bool = True,
         schedule_waiting_requests: Optional[Callable[[], None]] = None,
         finalize_requests: Optional[Callable[..., None]] = None,
+        admit_requests: Optional[Callable[[], int]] = None,
     ) -> DynamicBatchControllerStepResult:
         """Dispatch one step to the legacy or async-scheduling path.
 
@@ -3804,8 +3919,12 @@ class TextGenerationController(MTPControllerMixin):
                 finalize_requests=finalize_requests,
             )
         if self.num_speculative_tokens > 0:
-            return await self._run_async_sched_step_overlap_mtp(finalize_requests=finalize_requests)
-        return await self._run_async_sched_step_overlap(finalize_requests=finalize_requests)
+            return await self._run_async_sched_step_overlap_mtp(
+                finalize_requests=finalize_requests, admit_requests=admit_requests
+            )
+        return await self._run_async_sched_step_overlap(
+            finalize_requests=finalize_requests, admit_requests=admit_requests
+        )
 
     @torch.inference_mode()
     def generate_output_tokens_dynamic_batch(

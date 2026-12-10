@@ -1095,6 +1095,56 @@ class TestDynamicContext:
         )
 
     @pytest.mark.internal
+    @rounder_override(8)
+    @pytest.mark.parametrize("num_speculative_tokens", [0, 2])
+    def test_copy_async_sched_sample_to_forward_copies_appended_rows_from_staging(
+        self, num_speculative_tokens
+    ):
+        """Rows admitted after the pending forward take their staged CPU inputs; the sampled
+        rows before them take the GPU samples, and only the padding after them is cleared."""
+        ctx = self._get_dynamic_context(
+            params_dtype=torch.float32,
+            num_layers=2,
+            kv_channels=8,
+            num_attention_heads=2,
+            max_sequence_length=32,
+            buffer_size_gb=0.01,
+            block_size_tokens=4,
+            max_tokens=32,
+            max_requests=8,
+            num_speculative_tokens=num_speculative_tokens,
+        )
+        tokens_per_request = num_speculative_tokens + 1
+        # Two sampled rows plus one appended row.
+        ctx.total_request_count = 3
+        ctx.paused_request_count = 0
+        ctx.num_prefill_requests = 0
+        token_count = 3 * tokens_per_request
+        ctx.active_token_count = token_count
+        ctx.padded_active_token_count = 12
+        device = ctx.gpu_view.token_to_input_ids.device
+        ctx.gpu_view.token_to_input_ids[:12] = torch.full(
+            (12,), 777, dtype=torch.int64, device=device
+        )
+        staged = torch.arange(500, 500 + tokens_per_request, dtype=torch.int64)
+        ctx.token_to_input_ids[2 * tokens_per_request : token_count] = staged
+        sampled_tokens_cuda = torch.tensor([90, 91], dtype=torch.int64, device=device)
+        sampled_mtp_tokens_cuda = (
+            torch.tensor([[100, 101], [110, 111]], device=device)
+            if num_speculative_tokens > 0
+            else None
+        )
+
+        ctx.copy_async_sched_sample_to_forward(
+            sampled_tokens_cuda, sampled_mtp_tokens_cuda, appended_request_count=1
+        )
+        torch.cuda.synchronize()
+
+        sampled = [90, 91] if num_speculative_tokens == 0 else [90, 100, 110, 91, 101, 111]
+        assert ctx.gpu_view.token_to_input_ids[:token_count].tolist() == sampled + staged.tolist()
+        assert ctx.gpu_view.token_to_input_ids[token_count:12].tolist() == [0] * (12 - token_count)
+
+    @pytest.mark.internal
     @rounder_override(64)
     @pytest.mark.parametrize("is_hybrid_model", [False, True])
     def test_reset(self, is_hybrid_model: bool):

@@ -227,10 +227,14 @@ def test_async_sched_overlap_probe_routes_schedulable_chunk_to_no_overlap():
     assert not engine._should_run_async_sched_overlap()
 
 
-def test_ready_handoff_uses_safe_no_overlap_admission_point():
-    """A completed import cannot join the batch before pending logits are consumed."""
+def test_ready_handoff_joins_the_overlap_step_when_a_forward_is_pending():
+    """A completed import joins the overlapped successor forward; without a pending forward
+    (an idle decode engine) it is admitted by the no-overlap step."""
 
-    engine = _make_engine(engine_cls=DisaggDynamicInferenceEngine)
+    engine = _make_engine(
+        engine_cls=DisaggDynamicInferenceEngine,
+        controller__async_sched_forward=AsyncScheduleForwardState(is_valid=False),
+    )
     engine._initialize_disaggregation_state()
     engine.waiting_request_ids = deque()
     engine._pending_kv_imports.append(
@@ -238,12 +242,62 @@ def test_ready_handoff_uses_safe_no_overlap_admission_point():
     )
     engine._handoff_completion_notifications[7] = (False, True)
 
+    assert engine.has_admittable_kv_import
     assert not engine._should_run_async_sched_overlap()
 
-    # Keep overlap enabled while the active batch is full; the normal lifecycle
-    # boundary will select no-overlap once capacity becomes available.
-    engine.context.total_request_count = engine.context.max_requests
+    engine.controller._async_sched_forward.is_valid = True
     assert engine._should_run_async_sched_overlap()
+
+    # Overlap also continues while the active batch is full and the import must wait.
+    engine.controller._async_sched_forward.is_valid = False
+    engine.context.total_request_count = engine.context.max_requests
+    assert not engine.has_admittable_kv_import
+    assert engine._should_run_async_sched_overlap()
+
+
+@pytest.mark.parametrize("run_async_overlap", [True, False])
+def test_async_forward_passes_import_admission_only_to_overlap_steps(run_async_overlap):
+    """An overlap step with a ready import receives the admission callback, and the
+    per-interval step counters record which ordering ran."""
+    engine = DisaggDynamicInferenceEngine.__new__(DisaggDynamicInferenceEngine)
+    engine.state = EngineState.RUNNING
+    engine.logging_step_interval = 0
+    engine.metrics_writer = None
+    engine.schedule_waiting_requests = mock.Mock()
+    engine._should_run_async_sched_overlap = mock.Mock(return_value=run_async_overlap)
+    engine._admit_pending_kv_imports = mock.Mock(return_value=2)
+    engine.context = SimpleNamespace(
+        config=SimpleNamespace(async_sched_mode=AsyncScheduleMode.ASYNC),
+        step_count=4,
+        prefix_cache_lru_clock=7,
+        active_token_count=2,
+        num_prefill_requests=0,
+        chunked_prefill_request_id=-1,
+        dynamo_helper=None,
+    )
+
+    async def step(**kwargs):
+        admit = kwargs["admit_requests"]
+        assert (admit is not None) == run_async_overlap
+        if admit is not None:
+            assert admit() == 2
+        return DynamicBatchControllerStepResult(
+            decode_only=DecodeOnly(consumed=True, launched=True), output={}
+        )
+
+    engine.controller = SimpleNamespace(async_generate_output_tokens_dynamic_batch=step)
+    with mock.patch.object(
+        DisaggDynamicInferenceEngine,
+        "has_admittable_kv_import",
+        new_callable=mock.PropertyMock,
+        return_value=True,
+    ):
+        asyncio.run(engine.async_forward())
+
+    assert engine._async_overlap_steps == int(run_async_overlap)
+    assert engine._async_no_overlap_steps == int(not run_async_overlap)
+    assert engine._async_no_overlap_import_steps == int(not run_async_overlap)
+    assert engine._async_overlap_import_admissions == (2 if run_async_overlap else 0)
 
 
 @pytest.mark.parametrize(
@@ -373,6 +427,7 @@ def test_async_forward_routes_one_controller_iteration(
                 None if run_async_overlap else engine.schedule_waiting_requests
             ),
             finalize_requests=finalize_requests,
+            admit_requests=None,
         )
     engine.context.is_decode_only.assert_not_called()
 

@@ -764,7 +764,10 @@ class RequestIntakeMixin:
         # lifecycle bookkeeping before preparing the next batch.
         if not self.context.can_prepare_requests():
             return False
-        if self.has_admittable_kv_import:
+        # A completed KV import joins the overlapped successor forward as a trailing row
+        # (the controller's `admit_requests` callback). That needs a pending forward; an
+        # engine without one (e.g. an idle decode engine) admits through no-overlap.
+        if self.has_admittable_kv_import and not self.controller._async_sched_forward.is_valid:
             return False
         if not self.waiting_request_ids:
             return True

@@ -3803,7 +3803,10 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         return done_event
 
     def copy_async_sched_sample_to_forward(
-        self, sampled_tokens_cuda: Tensor, sampled_mtp_tokens_cuda: Optional[Tensor] = None
+        self,
+        sampled_tokens_cuda: Tensor,
+        sampled_mtp_tokens_cuda: Optional[Tensor] = None,
+        appended_request_count: int = 0,
     ) -> None:
         """Populate GPU input token IDs from sampled CUDA tokens for async scheduling.
 
@@ -3812,13 +3815,22 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         this direct GPU copy populates the live input-ID view without waiting
         for the sample's CPU copy.
 
+        Requests admitted after the pending forward (trailing rows, e.g. completed
+        disaggregated KV imports) take no sample: their input IDs were staged on the
+        CPU at admission and are copied from the pinned staging rows. The caller must
+        order this copy before the bookkeeping-publish event that guards the source.
+
         Args:
             sampled_tokens_cuda (Tensor): 1D CUDA tensor containing one sampled
-                token per active decode request.
+                token per sampled request.
             sampled_mtp_tokens_cuda (Optional[Tensor]): MTP draft tokens with shape
-                ``[num_speculative_tokens, active_request_count]``.
+                ``[num_speculative_tokens, sampled_request_count]``.
+            appended_request_count (int): Number of trailing active requests that
+                were admitted after the pending forward and are not sampled.
         """
-        active_request_count = self.total_request_count - self.paused_request_count
+        active_request_count = (
+            self.total_request_count - self.paused_request_count - appended_request_count
+        )
 
         if self.num_speculative_tokens > 0:
             expected_shape = (self.num_speculative_tokens, active_request_count)
@@ -3840,6 +3852,12 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         grouped_tokens[:, 0].copy_(sampled_tokens_cuda, non_blocking=True)
         if sampled_mtp_tokens_cuda is not None:
             grouped_tokens[:, 1:].copy_(sampled_mtp_tokens_cuda.transpose(0, 1), non_blocking=True)
+        if appended_request_count > 0:
+            appended_end = token_count + appended_request_count * tokens_per_request
+            self.gpu_view.token_to_input_ids[token_count:appended_end].copy_(
+                self.token_to_input_ids[token_count:appended_end], non_blocking=True
+            )
+            token_count = appended_end
         if token_count < self.padded_active_token_count:
             self.gpu_view.token_to_input_ids[token_count : self.padded_active_token_count].zero_()
 

@@ -40,6 +40,7 @@ from megatron.core.inference.text_generation_controllers.text_generation_control
     DecodeOnly,
     DynamicBatchControllerStepResult,
     TextGenerationController,
+    _AsyncScheduleAppendedRows,
     _AsyncScheduleRoutingBufferSlot,
     _AsyncScheduleRoutingRecord,
 )
@@ -838,12 +839,13 @@ def test_run_async_sched_prepare_stops_before_bookkeeping_h2d():
         or (input_ids, position_ids, None)
     )
 
-    returned_input_ids, returned_position_ids = controller._run_async_sched_prepare()
+    returned_input_ids, returned_position_ids, appended = controller._run_async_sched_prepare()
 
     context.prepare_requests.assert_called_once_with()
     controller._dynamic_step_context_init.assert_called_once_with(transfer_bookkeeping_to_gpu=False)
     assert torch.equal(returned_input_ids, input_ids)
     assert torch.equal(returned_position_ids, position_ids)
+    assert appended is None
     assert call_order == ["prepare", "context_init:False"]
 
 
@@ -1728,7 +1730,7 @@ def test_async_sched_step_overlap_order():
         side_effect=lambda event: call_order.append(f"wait:{event}")
     )
     controller._run_async_sched_prepare = mock.Mock(
-        side_effect=lambda: call_order.append("prepare") or (input_ids, position_ids)
+        side_effect=lambda _admit: call_order.append("prepare") or (input_ids, position_ids, None)
     )
     controller._run_async_sched_sample = mock.Mock(
         side_effect=lambda **_kwargs: call_order.append("sample")
@@ -1742,7 +1744,7 @@ def test_async_sched_step_overlap_order():
         )
     )
     context.copy_async_sched_sample_to_forward = mock.Mock(
-        side_effect=lambda _: call_order.append("copy_input")
+        side_effect=lambda *_, **_kwargs: call_order.append("copy_input")
     )
     log_probs_gpu_result = object()
     log_probs_transfer = SimpleNamespace(cpu_ready_event="log_probs")
@@ -1850,7 +1852,7 @@ def test_async_sched_step_wires_sampling_through_resolution(
     input_ids_gpu_view = torch.empty(3, dtype=torch.int64)
     position_ids_gpu_view = torch.empty(3, dtype=torch.int64)
     controller._run_async_sched_prepare = mock.Mock(
-        return_value=(input_ids_gpu_view, position_ids_gpu_view)
+        return_value=(input_ids_gpu_view, position_ids_gpu_view, None)
     )
     controller._run_async_sched_publish_bookkeeping = mock.Mock(return_value=None)
     controller._synchronize_async_sched_event = mock.Mock()
@@ -1875,6 +1877,183 @@ def test_async_sched_step_wires_sampling_through_resolution(
     assert context.resolve_requests.call_args.args[0].tolist() == expected_mask
     assert context.async_sched_step_count == 1
     assert context.async_sched_compaction_step_count == expected_compaction_count
+
+
+def test_run_async_sched_prepare_stages_admitted_rows_before_context_init():
+    """Requests admitted during prepare are appended after the prepared rows, before the
+    successor's attention state is built, and their staged inputs are snapshotted."""
+    context = _make_async_sched_context(total_request_count=2)
+    controller = _make_async_sched_controller(context)
+    controller.num_speculative_tokens = 2
+    context.active_token_count = 6
+    context.token_to_input_ids = torch.zeros(16, dtype=torch.int64)
+    call_order = []
+
+    def admit():
+        call_order.append("admit")
+        # Two imports, each with its prefill-sampled token and two MTP drafts.
+        context.token_to_input_ids[6:12] = torch.tensor([40, 41, 42, 50, 51, 52])
+        context.total_request_count += 2
+        context.active_token_count += 6
+        return 2
+
+    context.prepare_requests = mock.Mock(side_effect=lambda: call_order.append("prepare"))
+    controller._dynamic_step_context_init = mock.Mock(
+        side_effect=lambda **_kwargs: call_order.append("context_init")
+        or (torch.empty(12), torch.empty(12), None)
+    )
+
+    _, _, appended = controller._run_async_sched_prepare(admit)
+
+    assert call_order == ["prepare", "admit", "context_init"]
+    assert appended.count == 2
+    assert appended.input_ids_cpu.tolist() == [[40, 41, 42], [50, 51, 52]]
+    # A snapshot: the commit after resolution reorders the staging rows.
+    context.token_to_input_ids.zero_()
+    assert appended.input_ids_cpu.tolist() == [[40, 41, 42], [50, 51, 52]]
+
+
+def test_run_async_sched_prepare_without_admission_appends_nothing():
+    context = _make_async_sched_context(total_request_count=2)
+    controller = _make_async_sched_controller(context)
+    controller._dynamic_step_context_init = mock.Mock(return_value=(None, None, None))
+
+    assert controller._run_async_sched_prepare(lambda: 0)[2] is None
+
+
+def test_async_sched_overlap_step_admits_trailing_rows_without_sampling_them():
+    """An admitted request rides the successor forward: the pending forward's two rows are
+    sampled and resolved, the appended row is not sampled, stays active through resolution,
+    and keeps its staged input in the committed order."""
+    context = _make_async_sched_context(total_request_count=3)
+    context.total_request_count = 2
+    context.active_token_count = 2
+    context.get_active_sequence_lengths = mock.Mock(
+        side_effect=lambda: torch.full((context.total_request_count,), 3, dtype=torch.int32)
+    )
+    context.get_max_sequence_lengths = mock.Mock(
+        side_effect=lambda: torch.full((context.total_request_count,), 10, dtype=torch.int32)
+    )
+    # Row 0 samples its termination id and finishes; the appended row 2 fills its hole.
+    context.request_metadata["termination_id"] = torch.tensor([1, 99, 99])
+    context.resolve_requests.side_effect = lambda mask: (
+        context.request_ids[mask == 0].clone(),
+        torch.tensor([2, 1], dtype=torch.long),
+    )
+    controller = _make_async_sched_controller(context)
+    controller._all_logits_cuda = torch.zeros(1, 3, 5)
+    for row, token in enumerate([1, 2, 4]):
+        controller._all_logits_cuda[0, row, token] = 10.0
+    staged = torch.tensor([[42]])
+
+    def prepare(admit_requests):
+        assert admit_requests is admit
+        context.total_request_count += 1
+        context.active_token_count += 1
+        return (
+            torch.empty(3, dtype=torch.int64),
+            torch.empty(3, dtype=torch.int64),
+            _AsyncScheduleAppendedRows(count=1, input_ids_cpu=staged),
+        )
+
+    admit = mock.Mock()
+    controller._run_async_sched_prepare = mock.Mock(side_effect=prepare)
+    controller._run_async_sched_publish_bookkeeping = mock.Mock(return_value=None)
+    controller._synchronize_async_sched_event = mock.Mock()
+    controller._run_async_sched_forward = mock.Mock(
+        side_effect=lambda *_: controller._async_sched_forward.set_pending(None)
+    )
+
+    result = asyncio.run(controller._run_async_sched_step_overlap(admit_requests=admit)).output
+
+    # Only the pending forward's rows are sampled and reported.
+    assert controller._sampling.sample_kernel.call_args.args[1] == 2
+    assert result["sample"].tolist() == [1, 2]
+    assert result["active_request_ids"].tolist() == [10, 11]
+    assert result["finished_request_ids"].tolist() == [10]
+    copy = context.copy_async_sched_sample_to_forward
+    assert copy.call_args.args[0].tolist() == [1, 2]
+    assert copy.call_args.kwargs == {"appended_request_count": 1}
+    # The appended row joins resolution as active and keeps its staged input.
+    assert context.resolve_requests.call_args.args[0].tolist() == [0, 1, 1]
+    assert context.commit_sampled_tokens.call_args.args[0].tolist() == [42, 2]
+    assert context.total_request_count == 3
+
+
+def test_async_sched_mtp_overlap_step_admits_trailing_rows():
+    """With MTP, verification and drafting of the pending forward precede admission; the
+    appended row gets its staged token and drafts for the successor and commit."""
+    context = _make_async_sched_context(total_request_count=3)
+    context.total_request_count = 2
+    controller = _make_async_sched_controller(context)
+    controller.num_speculative_tokens = 2
+    controller._async_sched_forward = AsyncScheduleForwardState(
+        is_valid=True, cuda_graph_request_count=7
+    )
+    sampled_tokens = torch.tensor([1, 4])
+    sampled_mtp_tokens = torch.tensor([[2, 5], [3, 6]])
+    sample_result = SimpleNamespace(
+        sampled_tokens_gpu=sampled_tokens,
+        sampled_tokens_cpu_view=sampled_tokens,
+        sampled_mtp_tokens_gpu=sampled_mtp_tokens,
+        sampled_mtp_tokens_cpu_view=sampled_mtp_tokens,
+        accepted_tokens_cpu_view=torch.tensor([9, 10]),
+        accepted_counts_cpu_view=torch.tensor([1, 1]),
+        sample_cpu_ready_event="sample",
+    )
+    resolve_result = SimpleNamespace(
+        sampled_tokens_cpu=sampled_tokens,
+        accepted_tokens_cpu=torch.tensor([9, 10]),
+        active_request_ids=context.request_ids[:2].long(),
+        finished_request_ids=torch.tensor([10], dtype=torch.int32),
+        survivor_idxs=torch.tensor([2, 1]),
+        newly_paused_request_ids=None,
+        evict_request_ids=None,
+        finished_handoff_block_ids={},
+        finished_handoff_ssm_slots={},
+        finished_handoff_decode_tokens={},
+        finished_routing_block_ids={},
+        log_probs_result=([[0.1], [0.2]], None),
+    )
+    call_order = []
+
+    def prepare(_admit_requests):
+        call_order.append("prepare")
+        context.total_request_count += 1
+        return (
+            torch.empty(9, dtype=torch.int64),
+            torch.empty(9, dtype=torch.int64),
+            _AsyncScheduleAppendedRows(count=1, input_ids_cpu=torch.tensor([[70, 71, 72]])),
+        )
+
+    controller._run_async_sched_sample_mtp = mock.Mock(
+        side_effect=lambda: call_order.append("sample_mtp") or sample_result
+    )
+    controller._run_async_sched_mtp_rewind = mock.Mock()
+    controller._run_async_sched_log_probs = mock.Mock(return_value=None)
+    controller._copy_async_sched_log_probs_to_cpu = mock.Mock(return_value=None)
+    controller._run_async_sched_prepare = mock.Mock(side_effect=prepare)
+    context.copy_async_sched_sample_to_forward = mock.Mock(
+        side_effect=lambda *_, **_kwargs: call_order.append("copy_input")
+    )
+    controller._run_async_sched_publish_bookkeeping = mock.Mock(return_value=None)
+    controller._run_async_sched_forward = mock.Mock(
+        side_effect=lambda *_: call_order.append("forward")
+    )
+    controller._synchronize_async_sched_event = mock.Mock()
+    controller._run_async_sched_resolve = mock.Mock(return_value=resolve_result)
+
+    result = asyncio.run(controller._run_async_sched_step_overlap_mtp(admit_requests=mock.Mock()))
+
+    assert call_order == ["sample_mtp", "prepare", "copy_input", "forward"]
+    copy_args = context.copy_async_sched_sample_to_forward.call_args
+    assert copy_args.args[0] is sampled_tokens and copy_args.args[1] is sampled_mtp_tokens
+    assert copy_args.kwargs == {"appended_request_count": 1}
+    assert controller._run_async_sched_resolve.call_args.kwargs["appended_count"] == 1
+    committed_tokens, committed_mtp_tokens = context.commit_sampled_tokens.call_args.args
+    assert committed_tokens.tolist() == [70, 4]
+    assert committed_mtp_tokens.tolist() == [[71, 5], [72, 6]]
+    assert result.output["sample"].tolist() == [1, 4]
 
 
 @pytest.mark.single_rank
@@ -1911,9 +2090,9 @@ def test_async_overlap_seed_uses_pending_logits_positions():
     )
     sampler.sample_kernel = mock.Mock(wraps=sampler.sample_kernel)
 
-    def prepare_successor():
+    def prepare_successor(_admit_requests):
         context.request_kv_length_offsets.add_(context.request_query_lengths)
-        return torch.empty(3, dtype=torch.int64), torch.empty(3, dtype=torch.int64)
+        return torch.empty(3, dtype=torch.int64), torch.empty(3, dtype=torch.int64), None
 
     controller._run_async_sched_prepare = mock.Mock(side_effect=prepare_successor)
     controller._run_async_sched_publish_bookkeeping = mock.Mock(return_value=None)
@@ -1933,7 +2112,7 @@ def test_async_sched_step_yields_after_resolution_outside_inference_mode():
     controller = _make_async_sched_controller(context)
     sampled_tokens = torch.tensor([1], dtype=torch.int64)
     controller._run_async_sched_prepare = mock.Mock(
-        return_value=(torch.empty(1, dtype=torch.int64), torch.empty(1, dtype=torch.int64))
+        return_value=(torch.empty(1, dtype=torch.int64), torch.empty(1, dtype=torch.int64), None)
     )
     controller._run_async_sched_sample = mock.Mock(
         return_value=SimpleNamespace(
@@ -2296,10 +2475,10 @@ def test_async_sched_mtp_overlap_step_order():
         or ([[0.1], [0.2], [0.3]], None)
     )
     controller._run_async_sched_prepare = mock.Mock(
-        side_effect=lambda: call_order.append("prepare") or (input_ids, position_ids)
+        side_effect=lambda _admit: call_order.append("prepare") or (input_ids, position_ids, None)
     )
     context.copy_async_sched_sample_to_forward = mock.Mock(
-        side_effect=lambda *_: call_order.append("copy_input")
+        side_effect=lambda *_, **_kwargs: call_order.append("copy_input")
     )
     controller._run_async_sched_publish_bookkeeping = mock.Mock(
         side_effect=lambda: call_order.append("publish") or "bookkeeping"

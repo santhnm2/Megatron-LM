@@ -9,7 +9,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from megatron.core.inference.config import PrefixCachingEvictionPolicy
+from megatron.core.inference.config import AsyncScheduleMode, PrefixCachingEvictionPolicy
 from megatron.core.inference.disaggregation.mtp_draft_handoff import (
     MTP_DRAFT_Q_KEY,
     MTP_DRAFT_SAMPLE_METHOD_KEY,
@@ -375,3 +375,150 @@ def test_imports_during_steady_decode_stay_on_the_fused_graph(transport_world):
             for request_id in (101, 102):
                 engine.release_handoff_blocks(request_id)
             assert_released(engine)
+
+
+def _decode_with_import_mid_overlap(engine, handoffs, prompts, transport_world, *, inline):
+    """Import 101 into an idle engine, decode it, then import 102 while a forward is pending.
+
+    `inline` admits 102 inside the overlapped step (the default ordering); otherwise the step
+    that admits it is forced to the no-overlap ordering, the admission point used before.
+    Returns each request's tokens, MTP step lengths and log-probs (decode rank only).
+    """
+    source = dist.get_rank() % 2 == 0
+    futures = {}
+    for request_id in (101, 102):
+        metadata, state = handoffs[request_id]
+        pending, future = complete_transfer(
+            engine,
+            metadata,
+            prompts[request_id],
+            sampling(24, return_log_probs=True, skip_prompt_log_probs=True),
+            transport_world,
+            request_id=request_id,
+        )
+        if source:
+            assert engine._poll_pending_kv_pushes() == 1
+            continue
+        assert_import_equal(engine, pending, state, len(prompts[request_id]))
+        futures[request_id] = future
+        if request_id == 101:
+            # No pending forward: the import is admitted directly; then steady decode.
+            admit_import(engine)
+            for _ in range(2):
+                engine.step_modern()
+            assert engine.controller._async_sched_forward.is_valid
+            continue
+        assert engine.controller._async_sched_forward.is_valid
+        assert engine._poll_pending_kv_imports() == 1
+        before = (
+            engine._async_overlap_steps,
+            engine._async_no_overlap_steps,
+            engine._async_overlap_import_admissions,
+        )
+        if inline:
+            engine.step_modern()
+        else:
+            with mock.patch.object(engine, "_should_run_async_sched_overlap", return_value=False):
+                engine.step_modern()
+        after = (
+            engine._async_overlap_steps,
+            engine._async_no_overlap_steps,
+            engine._async_overlap_import_admissions,
+        )
+        assert [b - a for a, b in zip(before, after)] == ([1, 0, 1] if inline else [0, 1, 0])
+        assert not engine._pending_kv_imports
+        active = engine.context.request_ids[: engine.context.total_request_count].tolist()
+        assert sorted(active) == [101, 102]
+    if source:
+        dist.barrier(group=transport_world)
+        for request_id in (101, 102):
+            engine.release_handoff_blocks(request_id)
+        assert_released(engine)
+        return None
+    results = {}
+    for request_id, future in futures.items():
+        result = run_to_completion(engine, future)
+        results[request_id] = (
+            list(result.generated_tokens),
+            list(result.acceptance_step_lengths),
+            list(result.generated_log_probs or []),
+        )
+    assert_released(engine)
+    dist.barrier(group=transport_world)
+    return results
+
+
+@pytest.mark.parametrize(
+    "depth, mtp_kv, graphs",
+    [
+        pytest.param(0, False, False, id="no-mtp"),
+        pytest.param(2, False, False, id="mtp-depth-two"),
+        pytest.param(2, True, False, id="mtp-kv-depth-two"),
+        pytest.param(2, True, True, id="mtp-kv-fused-graph"),
+    ],
+)
+@torch.inference_mode()
+def test_import_joins_the_async_overlap_step(transport_world, depth, mtp_kv, graphs):
+    """Under async scheduling, an import that completes while the decode engine has a forward
+    pending joins the overlapped step as a trailing row of the successor forward.
+
+    Both requests' outputs match a collocated run, and match bitwise (tokens, MTP acceptance
+    step lengths, log-probs) a run that admits the same import through the no-overlap step:
+    the successor forward has the same rows in the same order either way.
+    """
+    config = disagg_config(
+        num_speculative_tokens=depth,
+        mtp_use_repeated_layer=mtp_kv,
+        async_sched_mode=AsyncScheduleMode.ASYNC,
+        **(dict(num_cuda_graphs=4, force_build_cuda_graphs=True) if graphs else {}),
+    )
+    reference_config = replace(config, async_sched_mode=AsyncScheduleMode.LEGACY)
+    prompts = {101: prompt(31), 102: [5 + (index * 11) % 79 for index in range(27)]}
+    weights, expected_101 = collocated_reference(reference_config, prompts[101], sampling(24))
+    with real_engine(
+        replace(reference_config, num_cuda_graphs=None, force_build_cuda_graphs=False),
+        weights=weights,
+    ) as reference:
+        expected_102 = list(
+            run_to_completion(
+                reference, reference.add_request(102, prompts[102], sampling(24))
+            ).generated_tokens
+        )
+    expected = {101: expected_101, 102: expected_102}
+    source = dist.get_rank() % 2 == 0
+    with real_engine(
+        config, role="prefill" if source else "decode", backend="nccl", weights=weights
+    ) as engine:
+        assert engine.context.enable_mtp_kv_cache == mtp_kv
+        runs = {}
+        for inline in (True, False):
+            handoffs = {}
+            if source:
+                for request_id in (101, 102):
+                    request = run_to_completion(
+                        engine,
+                        engine.add_request(
+                            request_id,
+                            prompts[request_id],
+                            sampling(
+                                1,
+                                do_kv_handoff=True,
+                                return_log_probs=True,
+                                skip_prompt_log_probs=True,
+                            ),
+                        ),
+                    )
+                    handoffs[request_id] = snapshot_source(engine, request, request_id)
+            peer = exchange(handoffs if source else None, transport_world)
+            if not source:
+                handoffs = peer
+            runs[inline] = _decode_with_import_mid_overlap(
+                engine, handoffs, prompts, transport_world, inline=inline
+            )
+        if not source:
+            for request_id in (101, 102):
+                tokens, lengths, _ = runs[True][request_id]
+                assert tokens == expected[request_id], request_id
+                if depth:
+                    assert lengths[0] == 1 and sum(lengths) == len(tokens)
+            assert runs[True] == runs[False]

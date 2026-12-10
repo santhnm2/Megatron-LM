@@ -135,6 +135,8 @@ class EngineLoopMixin:
     _async_overlap_steps: int = 0
     _async_no_overlap_steps: int = 0
     _async_no_overlap_import_steps: int = 0
+    # Completed KV imports admitted into overlapped steps since the previous logged step.
+    _async_overlap_import_admissions: int = 0
 
     async def wait_until(self, state: EngineState):
         """Wait until the engine reaches the given state.
@@ -153,6 +155,12 @@ class EngineLoopMixin:
         """Helper function to notify condition variable when a new request is added."""
         async with self._cond:
             self._cond.notify_all()
+
+    def _admit_kv_imports_into_overlap(self) -> int:
+        """Admit completed KV imports as trailing rows of the overlapped successor forward."""
+        admitted = self._admit_pending_kv_imports()
+        self._async_overlap_import_admissions += admitted
+        return admitted
 
     async def async_forward(self) -> Tuple[Optional[Dict], Dict, float]:
         """Uses `asyncio` for continuous generation.
@@ -193,6 +201,13 @@ class EngineLoopMixin:
                 "run_async_overlap": run_async_overlap,
                 "schedule_waiting_requests": (
                     None if run_async_overlap else self.schedule_waiting_requests
+                ),
+                # Completed KV imports join the overlapped successor forward instead of
+                # forcing a no-overlap step.
+                "admit_requests": (
+                    self._admit_kv_imports_into_overlap
+                    if run_async_overlap and self.has_admittable_kv_import
+                    else None
                 ),
             }
         else:
@@ -569,13 +584,16 @@ class EngineLoopMixin:
             output_str += self._staging_log_suffix()
             if self.context.config.async_sched_mode == AsyncScheduleMode.ASYNC:
                 output_str += (
-                    " ... async steps (interval): overlap %d, no-overlap %d (import %d)"
+                    " ... async steps (interval): overlap %d, no-overlap %d (import %d), "
+                    "imports admitted in overlap %d"
                     % (
                         self._async_overlap_steps,
                         self._async_no_overlap_steps,
                         self._async_no_overlap_import_steps,
+                        self._async_overlap_import_admissions,
                     )
                 )
+                self._async_overlap_import_admissions = 0
                 self._async_overlap_steps = 0
                 self._async_no_overlap_steps = 0
                 self._async_no_overlap_import_steps = 0

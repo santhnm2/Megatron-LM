@@ -77,6 +77,8 @@ BF16, F32 = torch.bfloat16, torch.float32
 # (local token rows, hidden size)
 NANO_SUPER_ULTRA_SHAPES = ((16384, 3072), (8192, 4096), (8192, 10240))
 MX_SHAPES = [*NANO_SUPER_ULTRA_SHAPES, (2048, 2048), (2048, 16384), (16384, 2048), (6144, 12288)]
+# Hidden sizes that are multiples of 32 but not of 1024; 2080 ends in a partial 128-column tile.
+MX_SHAPES += [(2048, 2080), (4096, 5632)]
 # Seams as (readers, updates): one reader, a shortcut add read twice, a single write read twice,
 # a shortcut add read once (a fused block into a lone layer).
 SEAMS = [(1, 1), (2, 2), (2, 1), (1, 2)]
@@ -518,6 +520,8 @@ BACKWARD_CASES = [
     (3, 1, 2, 16384, 2048, F, T, "auto", None),
     (1, 2, 2, 4096, 128, F, T, 32, None),
     (3, 1, 1, 3072, 128, F, T, 336, None),  # idle participant groups
+    (3, 1, 1, 2080, 1024, T, T, "auto", None),  # MXFP8 columns in a partial 128-column tile
+    (3, 2, 2, 5632, 2048, T, F, "auto", None),
 ]
 # fmt: on
 
@@ -667,6 +671,86 @@ def test_batch_invariant_inference_across_prefill(rows, outputs):
         assert bytes_equal(a.flatten(), b.flatten()[: a.numel()])
 
 
+def scale_grid(scales, rows, hidden):
+    """GEMM-swizzled rowwise E8M0 scales as a [128-padded rows, 4-padded blocks] byte grid."""
+    blocks = triton.cdiv(hidden, 128)
+    r = torch.arange(triton.cdiv(rows, 128) * 128, device=scales.device)[:, None]
+    c = torch.arange(blocks * 4, device=scales.device)[None, :]
+    index = ((r // 128) * blocks + c // 4) * 512 + (r % 32) * 16 + (r % 128 // 32) * 4 + c % 4
+    return scales.view(torch.uint8).view(-1)[index]
+
+
+def check_inference_reads(hidden, rows, streams, updates, dtype, outputs, batch_invariant):
+    """An inference launch writes the residual and reads of the same schedule launched over whole
+    128-row tiles with a tape, whose MXFP8 bytes are TE's encoding of the exactly emulated FP32
+    reader; scale padding (rows and columns) is zero."""
+    tiled = triton.cdiv(rows, 128) * 128
+    raw = inputs(streams, len(outputs), hidden, tiled, updates=updates, residual_dtype=dtype)
+    head = (raw[0][:rows], tuple(u[:rows] for u in raw[1]), *raw[2:])
+    cfg = configs.choose_forward_config(
+        32 if batch_invariant else rows, hidden, streams, len(outputs), outputs=outputs,
+        inference=True, updates=updates, bf16_residual=dtype == BF16,
+    )  # fmt: skip
+    opts = dict(outputs=outputs, inference=True, batch_invariant=batch_invariant)
+    current, _, reads = fwd(head, streams, **opts)
+    # A split schedule gives each reader its own CTA and saves no tape (training never splits);
+    # the tape launch computes both readers in one CTA with the same per-reader arithmetic.
+    full, saved, full_reads = forced_forward(
+        cfg._replace(SPLIT=False), raw, streams, outputs=outputs
+    )
+    assert bytes_equal(current, full[:rows])
+    expected, _ = reference(raw, streams)
+    torch.testing.assert_close(full, expected[0], rtol=2e-6 if dtype == F32 else 1 / 128, atol=2e-6)
+    groups = hidden // 32
+    for reader, (fmt, read, full_read) in enumerate(zip(outputs, reads, full_reads, strict=True)):
+        normalized = normalized_reader(saved, raw[0], reader)
+        quantized, plain = (read, None) if fmt == "mxfp8" else (None, read)
+        full_quantized, full_plain = (full_read, None) if fmt == "mxfp8" else (None, full_read)
+        if fmt == "both":
+            (quantized, plain), (full_quantized, full_plain) = read, full_read
+        if plain is not None:
+            assert bytes_equal(plain, full_plain[:rows])
+            assert bytes_equal(full_plain, normalized.to(BF16))
+        if quantized is None:
+            continue
+        te_operand = mxfp8_quantizer(columnwise=False)(normalized)
+        assert bytes_equal(full_quantized._rowwise_data, te_operand._rowwise_data)
+        assert bytes_equal(quantized._rowwise_data, full_quantized._rowwise_data[:rows])
+        grid = scale_grid(quantized._rowwise_scale_inv, rows, hidden)
+        full_grid = scale_grid(full_quantized._rowwise_scale_inv, tiled, hidden)
+        te_grid = scale_grid(te_operand._rowwise_scale_inv, tiled, hidden)
+        assert torch.equal(full_grid[:, :groups], te_grid[:, :groups])
+        assert torch.equal(grid[:rows, :groups], full_grid[:rows, :groups])
+        assert not grid[rows:].any() and not grid[:, groups:].any()
+        assert not full_grid[:, groups:].any()
+
+
+# Hidden sizes that are multiples of 32 but not of 1024 (2080 and 8224 end in a partial 128-column
+# scale tile), and row counts crossing every inference schedule regime.
+ANY_HIDDEN = (2080, 5632, 8224)
+ANY_HIDDEN_ROWS = (1, 7, 33, 64, 128, 200, 1024, 4096)
+
+
+@QUALIFIED
+@torch.no_grad()
+@pytest.mark.parametrize("hidden", ANY_HIDDEN)
+@pytest.mark.parametrize(
+    "streams,updates,dtype,outputs",
+    [
+        (3, 1, F32, ("mxfp8",)),
+        (2, 2, BF16, ("bf16", "both")),
+        (6, 1, F32, ("mxfp8", "mxfp8")),
+        (3, 2, F32, ("both", "mxfp8")),
+    ],
+)
+@pytest.mark.parametrize("batch_invariant", [F, T])
+def test_inference_reads_at_any_hidden_match_te(
+    hidden, streams, updates, dtype, outputs, batch_invariant
+):
+    for rows in ANY_HIDDEN_ROWS:
+        check_inference_reads(hidden, rows, streams, updates, dtype, outputs, batch_invariant)
+
+
 @QUALIFIED
 @torch.no_grad()
 @pytest.mark.parametrize("fmt", ["bf16", "mxfp8", "mxfp8_bf16"])
@@ -805,6 +889,14 @@ def test_config_tables():
             replicas = min(8, 128 // triton.next_power_of_2(m)) if m <= 64 else 1
             assert cfg.SPLIT == (replicas > 1 and n == 2)
             assert cfg.PARTS * (1 + cfg.SPLIT) <= replicas
+    # Every hidden size that is a multiple of 32 gets a schedule its tiling fits: column
+    # replicas split H at 32-column groups and each cluster CTA owns whole WIDTH tiles.
+    for h, m, (n, u), mxfp8 in itertools.product(
+        range(32, 16385, 32), (1, 16, 32, 33, 64, 96, 128), SEAMS, (F, T)
+    ):
+        cfg = choose(m, h, 3, n, outputs=formats(n, mxfp8), inference=True, updates=u)
+        assert h % (32 * cfg.PARTS) == 0
+        assert cfg.CLUSTER == 1 or (cfg.PARTS == 1 and h % (cfg.CLUSTER * cfg.WIDTH) == 0)
     for h, m, s, n in itertools.product(
         range(32, 16385, 32), (32, 1024, 65536), range(1, 7), (1, 2)
     ):

@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -36,67 +37,40 @@ def _mxfp8_weight():
     )
 
 
-def test_inference_mode_tracks_bounded_mxfp8_rows():
+def test_inference_mode_tracks_the_moe_row_bound():
     InferenceMode.set_active()
-    assert not InferenceMode.use_bounded_mxfp8_rows()
+    assert InferenceMode.moe_row_bound() is None
 
-    InferenceMode.set_bounded_mxfp8_rows(True)
-    assert InferenceMode.use_bounded_mxfp8_rows()
-    assert InferenceMode.bounded_mxfp8_row_count() is None
+    InferenceMode.set_moe_row_bound(96)
+    assert InferenceMode.moe_row_bound() == 96
+    InferenceMode.set_moe_row_bound(None)
+    assert InferenceMode.moe_row_bound() is None
+    with pytest.raises(ValueError, match="row_count"):
+        InferenceMode.set_moe_row_bound(0)
 
-    InferenceMode.set_bounded_mxfp8_rows(True, 96)
-    assert InferenceMode.bounded_mxfp8_row_count() == 96
-    # Disabling drops the row count with the flag.
-    InferenceMode.set_bounded_mxfp8_rows(False, 96)
-    assert InferenceMode.bounded_mxfp8_row_count() is None
-
-    InferenceMode.set_bounded_mxfp8_rows(True, 96)
+    InferenceMode.set_moe_row_bound(96)
     InferenceMode.unset_active()
-    assert not InferenceMode.use_bounded_mxfp8_rows()
-    assert InferenceMode.bounded_mxfp8_row_count() is None
+    assert InferenceMode.moe_row_bound() is None
 
 
 @pytest.mark.parametrize(
-    ("token_capacity", "use_bounded_rows", "expected"),
+    ("bounded_rows", "expected"),
     [
-        (None, False, (65536, "full")),
-        (1024, False, (65536, "full")),
-        (1024, True, (1024, "bounded-decode")),
-        (131072, True, (65536, "bounded-decode")),
+        (None, (65536, "full")),  # no bound: the full dispatcher buffer
+        (12, (12, "bounded")),  # a decode graph's own bound
+        (1024, (1024, "bounded")),
+        (131072, (65536, "bounded")),  # a bound past the buffer keeps the buffer
     ],
 )
-def test_flashinfer_mxfp8_active_row_policy(token_capacity, use_bounded_rows, expected):
-    assert (
-        select_routed_mxfp8_active_rows(
-            65536, token_capacity=token_capacity, use_bounded_rows=use_bounded_rows
-        )
-        == expected
-    )
+def test_flashinfer_mxfp8_active_row_policy(bounded_rows, expected):
+    assert select_routed_mxfp8_active_rows(65536, bounded_rows) == expected
 
 
-@pytest.mark.parametrize(
-    ("use_bounded_rows", "bounded_rows", "expected"),
-    [
-        (True, 12, (12, "bounded-decode")),  # a graph's own bound, below the capacity
-        (True, 1024, (1024, "bounded-decode")),
-        (False, 12, (65536, "full")),  # prefill and mixed steps ignore it
-    ],
-)
-def test_flashinfer_mxfp8_active_row_policy_per_graph(use_bounded_rows, bounded_rows, expected):
-    assert (
-        select_routed_mxfp8_active_rows(
-            65536, token_capacity=1024, use_bounded_rows=use_bounded_rows, bounded_rows=bounded_rows
-        )
-        == expected
-    )
-
-
-def test_flashinfer_mxfp8_active_row_policy_rejects_rows_past_capacity():
-    # The controller enables a graph's bound only when it fits the capacity.
+def test_flashinfer_mxfp8_active_row_policy_rejects_nonpositive_rows():
     with pytest.raises(ValueError, match="bounded_rows"):
-        select_routed_mxfp8_active_rows(
-            65536, token_capacity=1024, use_bounded_rows=True, bounded_rows=1025
-        )
+        select_routed_mxfp8_active_rows(65536, 0)
+    with pytest.raises(ValueError, match="full_rows"):
+        select_routed_mxfp8_active_rows(0, None)
 
 
 @pytest.mark.parametrize("local_expert_offset", [0, 2])
@@ -279,7 +253,6 @@ def _make_bounded_mxfp8_config(**overrides):
         expert_tensor_parallel_size=1,
         inference_grouped_gemm_backend="flashinfer",
         inference_moe_token_dispatcher_type="nvls",
-        inference_flashinfer_mxfp8_token_capacity=1024,
         fp8="hybrid",
         fp8_recipe="mxfp8",
         fp8_param=True,
@@ -353,7 +326,6 @@ def test_flashinfer_clamped_relu2_config_accepts_supported_precisions(fp8, laten
         moe_ffn_hidden_size=192 if latent and not fp8 else 128,
         fp8=fp8,
         fp8_param=fp8 is not None,
-        inference_flashinfer_mxfp8_token_capacity=None,
         activation_func_tanh_clamp_scale=16.0,
     )
     assert config.activation_func_tanh_clamp_scale == 16.0
@@ -376,22 +348,10 @@ def test_flashinfer_clamped_relu2_config_accepts_supported_precisions(fp8, laten
     ],
 )
 def test_flashinfer_clamped_relu2_rejects_unsupported_options(overrides, message):
-    kwargs = dict(
-        activation_func_tanh_clamp_scale=16.0, inference_flashinfer_mxfp8_token_capacity=None
-    )
+    kwargs = dict(activation_func_tanh_clamp_scale=16.0)
     kwargs.update(overrides)
     with pytest.raises(ValueError, match=message):
         _make_bounded_mxfp8_config(**kwargs)
-
-
-def test_flashinfer_clamped_relu2_accepts_token_capacity():
-    """The routed MXFP8 path bounds the active rows before it packs the ClampedRelu2 routing,
-    so the token capacity applies to clamped experts as to unclamped ones."""
-    config = _make_bounded_mxfp8_config(
-        activation_func_tanh_clamp_scale=16.0, inference_flashinfer_mxfp8_token_capacity=1024
-    )
-    assert config.inference_flashinfer_mxfp8_token_capacity == 1024
-    assert config.activation_func_tanh_clamp_scale == 16.0
 
 
 @pytest.mark.parametrize("mxfp8", [False, True])
@@ -421,7 +381,6 @@ def test_flashinfer_bf16_config_rejects_batch_invariant_mode():
         _make_bounded_mxfp8_config(
             fp8=None,
             fp8_param=False,
-            inference_flashinfer_mxfp8_token_capacity=None,
             batch_invariant_mode=True,
             params_dtype=torch.bfloat16,
             attention_backend=AttnBackend.flash,
@@ -431,21 +390,14 @@ def test_flashinfer_bf16_config_rejects_batch_invariant_mode():
 
 
 def test_bf16_config_ignores_inactive_mxfp8_recipe_gates():
-    config = _make_bounded_mxfp8_config(
-        fp8=None,
-        fp8_param=False,
-        activation_func=F.gelu,
-        inference_flashinfer_mxfp8_token_capacity=None,
-    )
+    config = _make_bounded_mxfp8_config(fp8=None, fp8_param=False, activation_func=F.gelu)
 
     assert config.fp8 is None
 
 
 def test_vllm_backend_accepts_mxfp8_config_for_per_layer_dispatch():
     config = _make_bounded_mxfp8_config(
-        inference_grouped_gemm_backend="vllm",
-        inference_flashinfer_mxfp8_token_capacity=None,
-        expert_model_parallel_size=1,
+        inference_grouped_gemm_backend="vllm", expert_model_parallel_size=1
     )
 
     assert config.inference_grouped_gemm_backend.value == "vllm"
@@ -498,18 +450,9 @@ def test_flashinfer_mxfp8_config_rejects_unsupported_activation(activation_func)
         _make_bounded_mxfp8_config(activation_func=activation_func)
 
 
-@pytest.mark.parametrize(
-    ("overrides", "match"),
-    [
-        ({"fp8_param": False}, "fp8_param must be enabled"),
-        ({"fp8": None, "fp8_param": False}, "requires.*FP8 enabled"),
-        ({"inference_moe_token_dispatcher_type": "nccl"}, "requires.*nvls"),
-        ({"expert_model_parallel_size": 1}, "requires.*expert_model_parallel_size > 1"),
-    ],
-)
-def test_bounded_flashinfer_mxfp8_config_rejects_invalid_configuration(overrides, match):
-    with pytest.raises(ValueError, match=match):
-        _make_bounded_mxfp8_config(**overrides)
+def test_flashinfer_mxfp8_config_requires_fp8_param():
+    with pytest.raises(ValueError, match="fp8_param must be enabled"):
+        _make_bounded_mxfp8_config(fp8_param=False)
 
 
 def test_missing_routed_mxfp8_capability_has_precise_error(monkeypatch):
@@ -634,7 +577,7 @@ def test_flashinfer_routed_mxfp8_is_batch_invariant(local_expert_offset):
         assert torch.count_nonzero(output_alone).item() == 0
 
 
-def _bf16_grouped_mlp(activation_type, clamp_scale, token_capacity):
+def _bf16_grouped_mlp(activation_type, clamp_scale):
     """Stand-in for an InferenceGroupedMLP with BF16 FlashInfer experts behind NVLS."""
     grouped_mlp = SimpleNamespace(
         _uses_mxfp8_weights=False,
@@ -645,7 +588,6 @@ def _bf16_grouped_mlp(activation_type, clamp_scale, token_capacity):
         _activation_clamp_scale=clamp_scale,
         _flashinfer_clamp_limit=torch.tensor([16.0], dtype=torch.float32),
         _nvls_dispatcher=True,
-        _flashinfer_mxfp8_token_capacity=token_capacity,
         ep_group=SimpleNamespace(size=lambda: 2, rank=lambda: 0),
     )
     return grouped_mlp
@@ -672,7 +614,7 @@ def test_bf16_flashinfer_nvls_uses_dispatcher_copy_fallback(monkeypatch, clamp_s
         experts, "fused_moe", SimpleNamespace(cutlass_fused_moe=cutlass_fused_moe), raising=False
     )
 
-    grouped_mlp = _bf16_grouped_mlp(clamped_relu2, clamp_scale, token_capacity=None)
+    grouped_mlp = _bf16_grouped_mlp(clamped_relu2, clamp_scale)
     output, bias = experts.InferenceGroupedMLP._flashinfer_forward(
         grouped_mlp,
         torch.empty(4, 8, dtype=torch.bfloat16),
@@ -690,14 +632,10 @@ def test_bf16_flashinfer_nvls_uses_dispatcher_copy_fallback(monkeypatch, clamp_s
     assert "swiglu_limit" not in captured
 
 
-@pytest.mark.parametrize(
-    ("bounded", "row_count", "expected_rows"), [(True, 3, 3), (True, None, 4), (False, 3, 6)]
-)
-def test_bf16_flashinfer_nvls_takes_the_bounded_rows(
-    monkeypatch, bounded, row_count, expected_rows
-):
+@pytest.mark.parametrize(("row_count", "expected_rows"), [(3, 3), (6, 6), (9, 6), (None, 6)])
+def test_bf16_flashinfer_nvls_takes_the_bounded_rows(monkeypatch, row_count, expected_rows):
     """BF16 experts (e.g. an MTP block kept in BF16) process the step's bounded prefix and write
-    it into the reduce-scatter-v buffer; prefill steps keep every row."""
+    it into the reduce-scatter-v buffer; an unbounded step keeps every row."""
     from megatron.core.transformer.moe import experts
 
     rows_seen = []
@@ -714,8 +652,8 @@ def test_bf16_flashinfer_nvls_takes_the_bounded_rows(
     monkeypatch.setattr(
         experts.NVLSAllGatherVDispatcher, "_get_rsv_tensor", classmethod(lambda cls: rsv)
     )
-    grouped_mlp = _bf16_grouped_mlp(object(), None, token_capacity=4)
-    InferenceMode.set_bounded_mxfp8_rows(bounded, row_count)
+    grouped_mlp = _bf16_grouped_mlp(object(), None)
+    InferenceMode.set_moe_row_bound(row_count)
     hidden = torch.arange(6 * 8, dtype=torch.bfloat16).reshape(6, 8)
     output, _ = experts.InferenceGroupedMLP._flashinfer_forward(
         grouped_mlp,
@@ -770,7 +708,7 @@ def test_flashinfer_nvls_clears_routing_before_metadata_fence(monkeypatch):
     assert base_cls._host_valid_tokens_estimate == 28
 
 
-# ---- Decode-only row bound for the token capacity ------------------------------------------ #
+# ---- FlashInfer MoE row bounds (DynamicInferenceContext._moe_row_bound) -------------------- #
 
 
 def _decode_graphs(kind, *, tp, max_requests, max_tokens, k, monkeypatch):
@@ -851,9 +789,7 @@ def test_decode_only_row_bound_covers_every_decode_step(tp, sp, etp, ep, k, grap
     the capacity from being needlessly refused.
     """
     from megatron.core.inference.batch_dimensions_utils import CUDAGraphBatchDimensionBuilder
-    from megatron.core.transformer.moe.token_dispatcher_inference import (
-        decode_only_dispatched_row_bound,
-    )
+    from megatron.core.transformer.moe.token_dispatcher_inference import dispatched_row_bound
 
     max_requests, max_tokens = 40, 512
     bucket_list = _decode_graphs(
@@ -864,8 +800,8 @@ def test_decode_only_row_bound_covers_every_decode_step(tp, sp, etp, ep, k, grap
         k=k,
         monkeypatch=monkeypatch,
     )
-    bound = decode_only_dispatched_row_bound(
-        max_decode_tokens=CUDAGraphBatchDimensionBuilder.max_decode_only_token_count(
+    bound = dispatched_row_bound(
+        max_tokens=CUDAGraphBatchDimensionBuilder.max_decode_only_token_count(
             bucket_list, max_requests=max_requests, num_speculative_tokens=k
         ),
         tp_size=tp,
@@ -900,12 +836,10 @@ def test_decode_only_row_bound_covers_every_decode_step(tp, sp, etp, ep, k, grap
     ],
 )
 def test_decode_only_row_bound_production_shapes(tp, sp, etp, ep, expected):
-    from megatron.core.transformer.moe.token_dispatcher_inference import (
-        decode_only_dispatched_row_bound,
-    )
+    from megatron.core.transformer.moe.token_dispatcher_inference import dispatched_row_bound
 
-    bound = decode_only_dispatched_row_bound(
-        max_decode_tokens=128 * 3, tp_size=tp, sequence_parallel=sp, tp_ep_size=etp * ep
+    bound = dispatched_row_bound(
+        max_tokens=128 * 3, tp_size=tp, sequence_parallel=sp, tp_ep_size=etp * ep
     )
     assert bound == expected
 
@@ -915,147 +849,311 @@ class _MaxOverRanks:
 
     def __init__(self, rank_values):
         self.rank_values = rank_values
+        self.calls = 0
 
     def sync_all_reduce_max(self, *local_vals):
+        self.calls += 1
         assert local_vals in self.rank_values
         return tuple(max(column) for column in zip(*self.rank_values))
 
 
-def _step_rows_per_rank(bucket, *, tp, sp, k, idle):
-    """Rows one rank feeds the NVLS all-gather-v on a graphed decode-only step of `bucket`.
+class _Recorder:
+    """First pass of a simulated step: records each rank's local values, returns them."""
 
-    The main forward feeds the bucket's tokens (its sequence-parallel share); the MTP forwards
-    refresh the metadata to `max(padded_count * (k + 1), T)` rows on a serving rank and
-    `padded_count * (k + 1)` on an idle rank's dummy (`_mtp_refresh_nvls_metadata`), where
-    `padded_count` is the bucket's TP-rounded request count (the fused commit + draft-0
-    forward's rows); the draft depths feed `padded_count` rows.
+    def __init__(self):
+        self.rank_values = []
+
+    def sync_all_reduce_max(self, *local_vals):
+        self.rank_values.append(local_vals)
+        return local_vals
+
+
+def _rank_context(*, tp, sp, tp_ep, k, graphs, max_requests, max_tokens, role, monkeypatch):
+    """One rank's DynamicInferenceContext, reduced to the state the MoE row bound reads.
+
+    Runs the context's own `_init_moe_row_bounds`, `_match_graph_and_moe_row_bound` and
+    `_sync_moe_row_bound_dims` (the agreement goes through `_ep_zmq_communicator`).
+    """
+    from megatron.core.inference.batch_dimensions_utils import CUDAGraphBatchDimensionBuilder
+    from megatron.core.inference.contexts import dynamic_context
+    from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
+
+    monkeypatch.setattr(dynamic_context, "get_pg_size", lambda group: group.size)
+    monkeypatch.setattr(
+        dynamic_context,
+        "parallel_state",
+        SimpleNamespace(
+            is_initialized=lambda: True, get_tensor_model_parallel_world_size=lambda: tp
+        ),
+    )
+
+    class RankContext:
+        _init_moe_row_bounds = DynamicInferenceContext._init_moe_row_bounds
+        _moe_rows_for_tokens = DynamicInferenceContext._moe_rows_for_tokens
+        _sync_moe_row_bound_dims = DynamicInferenceContext._sync_moe_row_bound_dims
+        _match_graph_and_moe_row_bound = DynamicInferenceContext._match_graph_and_moe_row_bound
+        _eager_padded_batch_dimensions = DynamicInferenceContext._eager_padded_batch_dimensions
+        round_up_tokens = DynamicInferenceContext.round_up_tokens
+        round_up_requests = DynamicInferenceContext.round_up_requests
+
+    ctx = RankContext()
+    # The agreement spans every rank the all-gather-v gathers from (the tp_ep group).
+    ctx.expert_model_parallel_group = SimpleNamespace(size=tp_ep)
+    ctx.expert_tensor_and_model_parallel_group = ctx.expert_model_parallel_group
+    ctx._moe_row_bound_sync_group = ctx.expert_model_parallel_group
+    ctx._ep_zmq_communicator = None
+    ctx.max_requests, ctx.max_tokens, ctx.num_speculative_tokens = max_requests, max_tokens, k
+    ctx.is_hybrid_model = True
+    ctx.cuda_graph_batch_dimensions_list = list(graphs)
+    ctx.max_decode_only_token_count = CUDAGraphBatchDimensionBuilder.max_decode_only_token_count(
+        graphs, max_requests=max_requests, num_speculative_tokens=k
+    )
+    ctx._moe_tight_decode_graphs = role != "prefill"
+    ctx._init_moe_row_bounds(tp_size=tp, sequence_parallel=sp, loose_decode_graphs=role != "decode")
+    return ctx
+
+
+def _run_step(contexts, rank_steps):
+    """Run one step's graph and row-bound choice on every rank, with the real agreement.
+
+    `rank_steps` holds each rank's (prefill requests, decode requests, active tokens). Returns,
+    per rank, (graph or None, row bound, padded batch dimensions).
+    """
+    from megatron.core.inference.batch_dimensions_utils import InferenceBatchDimensions
+
+    def local(ctx, step):
+        num_prefill, num_decode, tokens = step
+        ctx.num_prefill_requests, ctx.num_decode_requests = num_prefill, num_decode
+        ctx.active_token_count = tokens
+        ctx.total_request_count, ctx.paused_request_count = num_prefill + num_decode, 0
+        return InferenceBatchDimensions(
+            token_count=tokens, prefill_req_count=num_prefill, decode_req_count=num_decode
+        )
+
+    recorder = _Recorder()
+    for ctx, step in zip(contexts, rank_steps):
+        ctx._ep_zmq_communicator = recorder
+        ctx._match_graph_and_moe_row_bound(local(ctx, step))
+    communicator = _MaxOverRanks(recorder.rank_values or [()])
+    results = []
+    for ctx, step in zip(contexts, rank_steps):
+        ctx._ep_zmq_communicator = communicator
+        graph, bound = ctx._match_graph_and_moe_row_bound(local(ctx, step))
+        padded = graph if graph is not None else ctx._eager_padded_batch_dimensions(step[0] == 0)
+        results.append((graph, bound, padded))
+    return results, communicator.calls
+
+
+def _claimed_rows(step, graph, padded, *, tp, sp, k, slot):
+    """Rows one rank claims in the NVLS all-gather-v on any forward of a step (an upper bound).
+
+    The main forward claims its sequence-parallel share of the padded tokens; the MTP forwards
+    claim `max(n * (k + 1), T + seam)` before the scatter (`_mtp_refresh_nvls_metadata`), with n
+    the TP-rounded request count (the graph's, else the local one) and a seam row on a step with
+    a prefill request; the dispatcher clamps a claim to its per-rank slot.
     """
     shard = tp if sp and tp > 1 else 1
-    tokens = bucket.token_count
+    tokens = padded.token_count
     assert tokens % shard == 0, "the sequence-parallel scatter needs a TP-multiple token count"
     rows = tokens // shard
     if k > 0:
-        padded_count = -(-bucket.req_count // shard) * shard
-        fused_rows = padded_count * (k + 1)
-        commit_rows = fused_rows if idle else max(fused_rows, tokens)
-        rows = max(rows, -(-commit_rows // shard), padded_count // shard)
-    return rows
+        requests = graph.req_count if graph is not None else step[0] + step[1]
+        requests = -(-requests // shard) * shard
+        mtp_rows = max(requests * (k + 1), tokens + int(step[0] > 0))
+        rows = max(rows, -(-mtp_rows // shard))
+    return min(rows, slot)
 
 
-@pytest.mark.parametrize("graphs", ["decode", "decode_coarse", "mixed", "batch_invariant"])
-@pytest.mark.parametrize("k", [0, 1, 2])
-@pytest.mark.parametrize(("etp", "ep"), [(1, 4), (2, 8)])
-@pytest.mark.parametrize("sp", [False, True])
-@pytest.mark.parametrize("tp", [1, 2, 4, 8])
-def test_decode_only_graph_row_bound_covers_every_ep_batch_mix(
-    tp, sp, etp, ep, k, graphs, monkeypatch
+@pytest.mark.parametrize("role", [None, "prefill", "decode"])
+@pytest.mark.parametrize("graph_max", ["all", "half"])
+@pytest.mark.parametrize("graphs", ["eager", "decode", "mixed"])
+@pytest.mark.parametrize("k", [0, 2])
+@pytest.mark.parametrize(("etp", "ep"), [(1, 4), (2, 4)])
+@pytest.mark.parametrize(("tp", "sp"), [(1, False), (2, True), (4, True), (4, False)])
+def test_moe_row_bound_covers_every_rank_on_every_step(
+    tp, sp, etp, ep, k, graphs, graph_max, role, monkeypatch
 ):
-    """Each decode-only graph's own bound covers every step that replays it, and is tight.
+    """Every rank's MoE row bound covers what every gathering rank claims, on every step.
 
-    With the token capacity, the context syncs the largest batch over the ranks the MoE
-    gathers from and every rank matches its graph to it, idle ranks' one-request dummy step
-    included, so they replay the same bucket. For every largest batch 1..max_requests (each
-    bucket boundary included) and every other rank either at a smaller batch or idle, checked
-    through the context's own sync and the production matcher: all ranks select the same
-    bucket, and its bound covers what every rank gathers, main forward and MTP forwards.
+    The real context methods choose each rank's graph and bound, with the real agreement
+    between them, for decode-only steps of every largest batch (peers at one request, half,
+    or idle), and for steps where one rank prefills (or mixes) any token count up to max_tokens
+    while the others decode or idle: in graphs, eager below the largest graph, and eager above
+    it when the graphs stop below max_tokens. Each rank's claim follows the production
+    padding and MTP refresh, independently of the bound.
     """
-    from megatron.core.inference.batch_dimensions_utils import (
-        CUDAGraphBatchDimensionBuilder,
-        InferenceBatchDimensions,
-    )
-    from megatron.core.inference.contexts import dynamic_context
-    from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
-    from megatron.core.transformer.moe.token_dispatcher_inference import (
-        decode_only_dispatched_row_bound,
-    )
+    from megatron.core.inference.batch_dimensions_utils import CUDAGraphBatchDimensionBuilder
 
     max_requests, max_tokens = 40, 512
     tp_ep = etp * ep
-    bucket_list = _decode_graphs(
-        graphs,
-        tp=tp,
+    graph_list = []
+    if graphs != "eager":
+        graph_list, _ = CUDAGraphBatchDimensionBuilder.generate_cuda_graph_batch_dimensions_list(
+            tp_size=tp,
+            num_cuda_graphs=-1,
+            cuda_graph_max_tokens=max_tokens if graph_max == "all" else max_tokens // 2,
+            cuda_graph_mixed_prefill_request_count=16,
+            max_requests=max_requests,
+            max_tokens=max_tokens,
+            max_sequence_length=max_tokens,
+            use_cuda_graphs_for_non_decode_steps=graphs == "mixed",
+            num_speculative_tokens=k,
+        )
+    contexts = [
+        _rank_context(
+            tp=tp,
+            sp=sp,
+            tp_ep=tp_ep,
+            k=k,
+            graphs=graph_list,
+            max_requests=max_requests,
+            max_tokens=max_tokens,
+            role=role,
+            monkeypatch=monkeypatch,
+        )
+        for _ in range(tp_ep)
+    ]
+    slot = contexts[0].round_up_tokens(max_tokens, tp_size=tp) // tp
+    full_rows = slot * tp_ep
+    decode = lambda n: (0, n, n * (k + 1))
+    idle = decode(1)  # an idle EP rank's dummy step: one decode request
+
+    def check(rank_steps):
+        results, sync_calls = _run_step(contexts, rank_steps)
+        claims = [
+            _claimed_rows(step, graph, padded, tp=tp, sp=sp, k=k, slot=slot)
+            for step, (graph, _, padded) in zip(rank_steps, results)
+        ]
+        for graph, bound, _ in results:
+            assert sum(claims) <= (full_rows if bound is None else bound), (rank_steps, results)
+            if graph is not None:
+                # A graph replays the bound it was captured with.
+                assert bound == graph.moe_row_bound
+                assert graph in contexts[0].cuda_graph_batch_dimensions_list
+        return results, claims, sync_calls
+
+    tight = False
+    for largest in range(1, max_requests + 1):
+        steps = [decode(largest), decode(1), idle] + [decode(max(1, largest // 2))] * (tp_ep - 3)
+        results, claims, _ = check(steps)
+        if role != "prefill":
+            # Every rank replays the same decode graph, sized by the largest batch.
+            assert all(r[0] == results[0][0] for r in results)
+            tight |= results[0][0] is not None and sum(claims) == results[0][1]
+    if role != "prefill" and graph_list:
+        assert tight, "no decode-only step fills its graph's bound"
+
+    for tokens in sorted({1, 7, 64, 100, max_tokens // 2 - 1, max_tokens // 2 + 9, max_tokens}):
+        for others in (idle, decode(3), decode(max_requests - 1)):
+            check([(1, 0, tokens)] + [others] * (tp_ep - 1))
+            if tokens + 2 * (k + 1) <= max_tokens:
+                check([others] + [(1, 2, tokens + 2 * (k + 1))] * (tp_ep - 1))
+
+    loose = contexts[0]._moe_loose_row_bound
+    if graph_max == "all" and graphs == "mixed":
+        # The graphs cover every step: the loose bound is the full buffer.
+        assert loose is None
+    if role == "prefill" and loose is None:
+        # A prefill engine whose graphs cover every step bounds nothing and agrees on nothing.
+        _, _, sync_calls = check([(1, 0, max_tokens)] + [idle] * (tp_ep - 1))
+        assert sync_calls == 0
+        assert all(
+            dims.moe_row_bound is None for dims in contexts[0].cuda_graph_batch_dimensions_list
+        )
+
+
+@pytest.mark.parametrize("role", [None, "prefill", "decode"])
+def test_moe_row_bound_graph_variants(role, monkeypatch):
+    """Decode-only graphs get a tight variant unless on a PD prefill engine and a loose one
+    unless on a PD decode engine; other graphs are loose only."""
+    from megatron.core.inference.batch_dimensions_utils import CUDAGraphBatchDimensionBuilder
+
+    tp, k, max_requests, max_tokens = 2, 2, 40, 512
+    graph_list, _ = CUDAGraphBatchDimensionBuilder.generate_cuda_graph_batch_dimensions_list(
+        tp_size=tp,
+        num_cuda_graphs=-1,
+        cuda_graph_max_tokens=max_tokens // 2,
+        cuda_graph_mixed_prefill_request_count=16,
         max_requests=max_requests,
         max_tokens=max_tokens,
+        max_sequence_length=max_tokens,
+        use_cuda_graphs_for_non_decode_steps=True,
+        num_speculative_tokens=k,
+    )
+    ctx = _rank_context(
+        tp=tp,
+        sp=True,
+        tp_ep=4,
         k=k,
+        graphs=graph_list,
+        max_requests=max_requests,
+        max_tokens=max_tokens,
+        role=role,
         monkeypatch=monkeypatch,
     )
-    row_bound = lambda tokens: decode_only_dispatched_row_bound(
-        max_decode_tokens=tokens, tp_size=tp, sequence_parallel=sp, tp_ep_size=tp_ep
+    decode_graphs = [d for d in graph_list if d.prefill_req_count == 0]
+    other_graphs = [d for d in graph_list if d.prefill_req_count > 0]
+    loose = ctx._moe_loose_row_bound
+    # Largest graph 256 tokens + the MTP seam row, scattered over TP2, on 4 ranks.
+    assert loose == 4 * -(-(256 + 1) // 2)
+    captured = ctx.cuda_graph_batch_dimensions_list
+    assert len(captured) == len(set(captured))
+    assert sorted(d for d in ctx._moe_loose_graphs if d.prefill_req_count) == sorted(
+        replace(d, moe_row_bound=loose) for d in other_graphs
     )
-    graph_bounds = {
-        dims: row_bound(tokens)
-        for dims, tokens in CUDAGraphBatchDimensionBuilder.decode_only_graph_token_counts(
-            bucket_list, tp_size=tp, sequence_parallel=sp, num_speculative_tokens=k
-        ).items()
-    }
-    global_bound = row_bound(
-        CUDAGraphBatchDimensionBuilder.max_decode_only_token_count(
-            bucket_list, max_requests=max_requests, num_speculative_tokens=k
-        )
+    tight = {d for d in ctx._moe_tight_graphs}
+    loose_decode = {d for d in ctx._moe_loose_graphs if d.prefill_req_count == 0}
+    assert len(tight) == (0 if role == "prefill" else len(decode_graphs))
+    assert len(loose_decode) == (0 if role == "decode" else len(decode_graphs))
+    assert all(d.moe_row_bound < loose for d in tight)
+    assert all(d.moe_row_bound == loose for d in loose_decode)
+    assert set(captured) == tight | set(ctx._moe_loose_graphs)
+
+
+@pytest.mark.parametrize("role", [None, "prefill", "decode"])
+def test_moe_row_bound_production_disaggregated_shapes(role, monkeypatch):
+    """TP8 + SP, EP32, 512 requests, 2 speculative tokens, 8192 tokens with every prefill size
+    graphed: the largest graph covers every step, so nothing but decode-only graphs is bounded
+    (the PD prefill engine bounds nothing at all), and the largest decode graph takes 6144 rows
+    (4 data-parallel replicas x 1536 tokens)."""
+    from megatron.core.inference.batch_dimensions_utils import CUDAGraphBatchDimensionBuilder
+
+    tp, k, max_requests, max_tokens = 8, 2, 512, 8192
+    graph_list, _ = CUDAGraphBatchDimensionBuilder.generate_cuda_graph_batch_dimensions_list(
+        tp_size=tp,
+        num_cuda_graphs=-1,
+        cuda_graph_max_tokens=max_tokens,
+        cuda_graph_mixed_prefill_request_count=16,
+        max_requests=max_requests,
+        max_tokens=max_tokens,
+        max_sequence_length=max_tokens,
+        use_cuda_graphs_for_non_decode_steps=True,
+        num_speculative_tokens=k,
     )
-    assert graph_bounds and max(graph_bounds.values()) <= global_bound
-
-    # The context's sync, over a stand-in for the EP group of `tp_ep` ranks.
-    monkeypatch.setattr(dynamic_context, "get_pg_size", lambda group: tp_ep)
-    group = object()
-    sync_owner = SimpleNamespace(_decode_only_sync_group=group, expert_model_parallel_group=group)
-
-    def decode_dims(num_requests):
-        return InferenceBatchDimensions(
-            token_count=num_requests * (k + 1), prefill_req_count=0, decode_req_count=num_requests
-        )
-
-    # The idle rank's dummy step adds one decode request (`initialize_attention_state`).
-    idle_dims = decode_dims(1)
-    tight_buckets = set()
-    for largest in range(1, max_requests + 1):
-        # Rank 0 holds the largest batch, rank 1 a single request, rank 2 is idle and the rest
-        # hold a smaller batch: each rank's local bucket would differ without the sync.
-        local = [decode_dims(largest), decode_dims(1), idle_dims] + [
-            decode_dims(max(1, largest // 2))
-        ] * (tp_ep - 3)
-        values = [(d.token_count, d.decode_req_count, 0) for d in local]
-        sync_owner._ep_zmq_communicator = _MaxOverRanks(values)
-        buckets = []
-        for dims in local:
-            synced = DynamicInferenceContext._sync_decode_only_batch_dims(sync_owner, dims)
-            assert synced is not None
-            buckets.append(
-                CUDAGraphBatchDimensionBuilder.match_graph_config(
-                    synced,
-                    bucket_list,
-                    strict=True,
-                    match_ep_token_counts=False,
-                    num_speculative_tokens=k,
-                )
-            )
-        assert all(b == buckets[0] for b in buckets), "EP ranks selected different graphs"
-        bucket = buckets[0]
-        if bucket is None:
-            continue  # eager: every rank pads its own batch, under the global bound
-        assert bucket.prefill_req_count == 0 and bucket.req_count >= largest
-        rows = [_step_rows_per_rank(bucket, tp=tp, sp=sp, k=k, idle=False)] * (tp_ep - 1) + [
-            _step_rows_per_rank(bucket, tp=tp, sp=sp, k=k, idle=True)
-        ]
-        gathered = sum(rows)
-        assert gathered <= graph_bounds[bucket]
-        if gathered == graph_bounds[bucket]:
-            tight_buckets.add(bucket)
-    # Tight: a step that fills its bucket gathers exactly the bound.
-    assert tight_buckets
-
-    # A prefilling rank anywhere disables bounded rows for every rank.
-    sync_owner._ep_zmq_communicator = _MaxOverRanks([(9, 0, 1), (3 * (k + 1), 3, 0)])
-    mixed_dims = InferenceBatchDimensions(token_count=9, prefill_req_count=1, decode_req_count=0)
-    assert DynamicInferenceContext._sync_decode_only_batch_dims(sync_owner, mixed_dims) is None
-    assert DynamicInferenceContext._sync_decode_only_batch_dims(sync_owner, decode_dims(3)) is None
-
-    # Buckets sharing an MTP request count share MTP graphs, so they share a bound.
-    shard = tp if sp and tp > 1 else 1
-    for a in graph_bounds:
-        for b in graph_bounds:
-            if -(-a.req_count // shard) == -(-b.req_count // shard):
-                assert graph_bounds[a] == graph_bounds[b]
+    ctx = _rank_context(
+        tp=tp,
+        sp=True,
+        tp_ep=32,
+        k=k,
+        graphs=graph_list,
+        max_requests=max_requests,
+        max_tokens=max_tokens,
+        role=role,
+        monkeypatch=monkeypatch,
+    )
+    assert ctx._moe_loose_row_bound is None
+    assert ctx._moe_eager_decode_row_bound == 6144
+    bounds = [d.moe_row_bound for d in ctx.cuda_graph_batch_dimensions_list]
+    if role == "prefill":
+        assert not ctx._moe_row_bound_sync and set(bounds) == {None}
+    else:
+        assert ctx._moe_row_bound_sync
+        assert max(d.moe_row_bound for d in ctx._moe_tight_graphs) == 6144
+        assert all(d.moe_row_bound is None for d in ctx._moe_loose_graphs)
+        # PD decode engines keep one graph per bucket; aggregated ones add the loose decode graphs.
+        decode_graphs = sum(d.prefill_req_count == 0 for d in graph_list)
+        extra = 0 if role == "decode" else decode_graphs
+        assert len(ctx.cuda_graph_batch_dimensions_list) == len(graph_list) + extra
 
 
 @pytest.mark.parametrize(
@@ -1075,9 +1173,7 @@ def test_decode_only_graph_row_bound_production_shapes(tp, sp, ep, num_requests,
         CUDAGraphBatchDimensionBuilder,
         InferenceBatchDimensions,
     )
-    from megatron.core.transformer.moe.token_dispatcher_inference import (
-        decode_only_dispatched_row_bound,
-    )
+    from megatron.core.transformer.moe.token_dispatcher_inference import dispatched_row_bound
 
     k, max_requests, max_tokens = 2, 128, 8192
     graphs, _ = CUDAGraphBatchDimensionBuilder.generate_cuda_graph_batch_dimensions_list(
@@ -1103,9 +1199,7 @@ def test_decode_only_graph_row_bound_production_shapes(tp, sp, ep, num_requests,
     tokens = CUDAGraphBatchDimensionBuilder.decode_only_graph_token_counts(
         graphs, tp_size=tp, sequence_parallel=sp, num_speculative_tokens=k
     )[bucket]
-    bound = decode_only_dispatched_row_bound(
-        max_decode_tokens=tokens, tp_size=tp, sequence_parallel=sp, tp_ep_size=ep
-    )
+    bound = dispatched_row_bound(max_tokens=tokens, tp_size=tp, sequence_parallel=sp, tp_ep_size=ep)
     shard = tp if sp else 1
     # The bucket's tokens, or the fused MTP forward's rows over its TP-rounded request count.
     fused_rows = -(-bucket.req_count // shard) * shard * (k + 1)

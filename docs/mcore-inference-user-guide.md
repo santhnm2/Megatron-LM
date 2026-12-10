@@ -547,8 +547,10 @@ and `add_bias_linear=False`.
 
 Requires FlashInfer >= 0.7.2, with `ActivationType.ClampedRelu2` and
 `clamped_relu2_limit` support. This path does not support `batch_invariant_mode`.
-MXFP8 experts use FlashInfer's TRT-LLM routed MoE, which honors
-`inference_flashinfer_mxfp8_token_capacity`.
+MXFP8 experts use FlashInfer's TRT-LLM routed MoE. Under the NVLS dispatcher with EP > 1 it
+processes only a host-known prefix of the gathered rows, derived from the CUDA-graph
+configuration: a decode-only step that every EP rank runs takes the rows of the decode graph
+sized by the largest batch among them, and any other step the rows of the largest CUDA graph.
 
 ### Reading Results
 

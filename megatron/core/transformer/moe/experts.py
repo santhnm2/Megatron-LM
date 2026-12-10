@@ -1505,7 +1505,6 @@ class InferenceGroupedMLP(TEGroupedMLP):
         # violating FlashInfer's FP32 ABI. Keep this graph-stable tensor unregistered.
         self._flashinfer_clamp_limit = None
         self._nvls_dispatcher = config.inference_moe_token_dispatcher_type == 'nvls'
-        self._flashinfer_mxfp8_token_capacity = config.inference_flashinfer_mxfp8_token_capacity
 
     @torch.inference_mode(False)
     def _build_flashinfer_clamp_limit(self, device: torch.device) -> None:
@@ -1869,9 +1868,7 @@ class InferenceGroupedMLP(TEGroupedMLP):
                     local_expert_offset=self.ep_group.rank() * self.num_local_experts,
                     activation_type=self._flashinfer_activation_type.value,
                     out=out,
-                    token_capacity=self._flashinfer_mxfp8_token_capacity,
-                    use_bounded_rows=InferenceMode.use_bounded_mxfp8_rows(),
-                    bounded_rows=InferenceMode.bounded_mxfp8_row_count(),
+                    bounded_rows=InferenceMode.moe_row_bound(),
                     activation_clamp_limit=self._flashinfer_clamp_limit,
                 )
             return output, None
@@ -1885,9 +1882,7 @@ class InferenceGroupedMLP(TEGroupedMLP):
                 local_expert_offset=self.ep_group.rank() * self.num_local_experts,
                 activation_type=self._flashinfer_activation_type.value,
                 out=(NVLSAllGatherVDispatcher._get_rsv_tensor() if self._nvls_dispatcher else None),
-                token_capacity=self._flashinfer_mxfp8_token_capacity,
-                use_bounded_rows=InferenceMode.use_bounded_mxfp8_rows(),
-                bounded_rows=InferenceMode.bounded_mxfp8_row_count(),
+                bounded_rows=InferenceMode.moe_row_bound(),
             )
             return output, None
         # BF16 experts in an MXFP8 or NVFP4 model (e.g. an MTP block kept in BF16) take the
@@ -1896,18 +1891,13 @@ class InferenceGroupedMLP(TEGroupedMLP):
         # buffer, which reads back only the rows below the all-gather-v's valid count.
         full_rows = hidden_states.shape[0]
         active_rows, policy = select_routed_mxfp8_active_rows(
-            full_rows,
-            token_capacity=self._flashinfer_mxfp8_token_capacity,
-            use_bounded_rows=InferenceMode.use_bounded_mxfp8_rows(),
-            bounded_rows=InferenceMode.bounded_mxfp8_row_count(),
+            full_rows, InferenceMode.moe_row_bound()
         )
         rsv = NVLSAllGatherVDispatcher._get_rsv_tensor() if self._nvls_dispatcher else None
         bounded = active_rows < full_rows and rsv is not None and rsv.shape[0] >= full_rows
         rows = active_rows if bounded else full_rows
         if bounded:
-            log_routed_moe_token_policy(
-                policy, active_rows, full_rows, self._flashinfer_mxfp8_token_capacity
-            )
+            log_routed_moe_token_policy(policy, active_rows, full_rows)
         output = fused_moe.cutlass_fused_moe(
             hidden_states[:rows],
             routing_map[:rows].int(),

@@ -1071,10 +1071,10 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
                 request.status == Status.COMPLETED
             ), f"Request {request.request_id}: status={request.status}"
 
-    # ---- FlashInfer MXFP8 token capacity: rows reaching the expert kernel ----- #
+    # ---- FlashInfer MoE row bound: rows reaching the expert kernel ----------- #
 
     @staticmethod
-    def _record_bounded_moe_rows(monkeypatch, capacity):
+    def _record_bounded_moe_rows(monkeypatch, max_rows):
         """Count, on the device, what every FlashInfer expert call behind NVLS processes.
 
         Wraps the routed MXFP8 kernel and the BF16 CUTLASS kernel. Device ops rather than host
@@ -1086,7 +1086,7 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
         Returns (counts, hist, max_diff): counts = [bounded MXFP8 calls, full MXFP8 calls,
         largest valid row count on a bounded call, bounded calls whose valid rows exceed their
         bounded rows, routed rows at or past the bounded rows, bounded BF16 calls, full BF16
-        calls]; hist[r] = bounded calls that processed r rows.
+        calls]; hist[r] = bounded calls that processed r rows (r >= max_rows in hist[max_rows]).
         """
         from megatron.core.transformer.moe import experts
         from megatron.core.transformer.moe.token_dispatcher_inference import (
@@ -1095,7 +1095,7 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
 
         device = torch.cuda.current_device()
         counts = torch.zeros(7, dtype=torch.int64, device=device)
-        hist = torch.zeros(capacity + 1, dtype=torch.int64, device=device)
+        hist = torch.zeros(max_rows + 1, dtype=torch.int64, device=device)
         max_diff = torch.zeros(1, dtype=torch.float32, device=device)
 
         def check_bounded(active_rows, full_routing_map):
@@ -1105,7 +1105,7 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
             torch.maximum(counts[2:3], valid, out=counts[2:3])
             counts[3] += (valid > active_rows).to(torch.int64).sum()
             counts[4] += (routed & (rows >= active_rows)).sum()
-            hist[active_rows] += 1
+            hist[min(active_rows, max_rows)] += 1
             return rows < valid
 
         def compare(bounded, full, read_back):
@@ -1116,14 +1116,13 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
         original = experts.flashinfer_routed_mxfp8_moe
 
         def recorded(hidden_states, routing_map, probabilities, *args, **kwargs):
-            token_capacity = kwargs.get("token_capacity")
-            if token_capacity is None or not kwargs.get("use_bounded_rows", False):
+            if kwargs.get("bounded_rows") is None:
                 counts[1] += 1
                 return original(hidden_states, routing_map, probabilities, *args, **kwargs)
-            active_rows = min(kwargs.get("bounded_rows") or token_capacity, routing_map.shape[0])
+            active_rows = min(kwargs["bounded_rows"], routing_map.shape[0])
             counts[0] += 1
             read_back = check_bounded(active_rows, routing_map)
-            full_kwargs = dict(kwargs, use_bounded_rows=False, bounded_rows=None, out=None)
+            full_kwargs = dict(kwargs, bounded_rows=None, out=None)
             full = original(hidden_states, routing_map, probabilities, *args, **full_kwargs)
             bounded = original(hidden_states, routing_map, probabilities, *args, **kwargs)
             compare(bounded, full, read_back)
@@ -1160,18 +1159,29 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
         not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
     )
     @pytest.mark.parametrize(
-        ("tp", "etp", "ep", "num_cuda_graphs", "idle_dp_rank", "k", "keep_mtp_in_bf16"),
+        (
+            "tp",
+            "etp",
+            "ep",
+            "num_cuda_graphs",
+            "graph_max_tokens",
+            "idle_dp_rank",
+            "k",
+            "keep_mtp_in_bf16",
+        ),
         [
-            (1, 1, 4, 8, False, 2, False),
-            (2, 1, 4, 8, False, 2, False),
-            (2, 1, 4, None, False, 2, False),
-            (2, 1, 4, 8, True, 2, False),
-            (4, 1, 4, 8, False, 2, False),
-            (2, 2, 2, 8, False, 2, False),
-            (2, 1, 4, 8, False, 0, False),
-            (2, 1, 4, 8, False, 1, False),
-            (1, 1, 4, 8, False, 2, True),
-            (2, 1, 4, 8, True, 2, True),
+            (1, 1, 4, 8, 512, False, 2, False),
+            (2, 1, 4, 8, 512, False, 2, False),
+            (2, 1, 4, None, 512, False, 2, False),
+            (2, 1, 4, 8, 512, True, 2, False),
+            (4, 1, 4, 8, 512, False, 2, False),
+            (2, 2, 2, 8, 512, False, 2, False),
+            (2, 1, 4, 8, 512, False, 0, False),
+            (2, 1, 4, 8, 512, False, 1, False),
+            (1, 1, 4, 8, 512, False, 2, True),
+            (2, 1, 4, 8, 512, True, 2, True),
+            (2, 1, 4, 8, 64, False, 2, False),
+            (2, 1, 4, 8, 64, True, 2, False),
         ],
         ids=[
             "tp1-ep4-graphs",
@@ -1184,24 +1194,37 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
             "tp2sp-ep4-graphs-k1",
             "tp1-ep4-graphs-mtp_bf16",
             "tp2sp-ep4-graphs-idle_rank-mtp_bf16",
+            "tp2sp-ep4-small_graphs",
+            "tp2sp-ep4-small_graphs-idle_rank",
         ],
     )
     @torch.inference_mode()
-    def test_flashinfer_mxfp8_token_capacity_bounds_dispatched_rows(
-        self, monkeypatch, tp, etp, ep, num_cuda_graphs, idle_dp_rank, k, keep_mtp_in_bf16
+    def test_flashinfer_mxfp8_row_bound_covers_dispatched_rows(
+        self,
+        monkeypatch,
+        tp,
+        etp,
+        ep,
+        num_cuda_graphs,
+        graph_max_tokens,
+        idle_dp_rank,
+        k,
+        keep_mtp_in_bf16,
     ):
-        """Bounded decode steps process their own graph's bound and never drop a routed row.
+        """Every FlashInfer expert call processes its step's row bound and drops no routed row.
 
-        The capacity equals the bound over all decode-only steps (every ETP x EP rank feeds its
-        sequence-parallel share of max_requests x (k + 1) tokens). Graphed decode-only steps
-        then process their own bucket's bound, which every rank shares because they all
-        replay the bucket of the largest batch; eager ones process the capacity. Requests of
-        staggered lengths drain the batch through every size from max_requests to 1, so every
-        bucket boundary is crossed. Checked on the expert kernels (routed MXFP8, and BF16
-        CUTLASS for an MTP block kept in BF16), graphed and eager, MTP forwards and idle EP
-        ranks included: bounded calls happen, graphs use bounds below the capacity, the
-        all-gather-v never holds more rows than a call's bound, no routed row lies past it,
-        and the rows each rank reads back equal the full-row kernel's.
+        The bounds come from the CUDA-graph configuration alone. Graphed decode-only steps
+        process their own bucket's bound, which every rank shares because they all replay the
+        bucket of the largest batch; eager ones the bound over all decode-only steps (every
+        ETP x EP rank feeds its sequence-parallel share of max_requests x (k + 1) tokens). Other
+        steps process the largest graph's bound, or, when a rank's step exceeds the largest graph
+        (small_graphs: prefills above 64 tokens), run eager on every rank under that step's
+        bound. Requests of staggered lengths drain the batch through every size from
+        max_requests to 1, so every bucket boundary is crossed. Checked on the expert kernels
+        (routed MXFP8, and BF16 CUTLASS for an MTP block kept in BF16), graphed and eager, MTP
+        forwards and idle EP ranks included: the all-gather-v never holds more rows than a
+        call's bound, no routed row lies past it, and the rows each rank reads back equal the
+        full-row kernel's.
         """
         from transformer_engine.pytorch.fp8 import check_mxfp8_support
 
@@ -1217,8 +1240,8 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
 
         Utils.initialize_distributed()  # binds this rank's device before the counters exist
         max_requests, max_new_tokens = 8, 24
-        capacity = etp * ep * (max_requests * (k + 1) // tp)
-        counts, hist, max_diff = self._record_bounded_moe_rows(monkeypatch, capacity)
+        decode_bound = etp * ep * (max_requests * (k + 1) // tp)
+        counts, hist, max_diff = self._record_bounded_moe_rows(monkeypatch, 1 << 16)
         test_config = DynamicEngineTestConfig(
             num_requests=max_requests,
             min_prompt_length=8,
@@ -1243,8 +1266,8 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
             fp8=True,
             fp8_recipe="mxfp8",
             inference_grouped_gemm_backend="flashinfer",
-            inference_flashinfer_mxfp8_token_capacity=capacity,
             num_cuda_graphs=num_cuda_graphs,
+            cuda_graph_max_tokens=graph_max_tokens,
             force_build_cuda_graphs=num_cuda_graphs is not None,
             context_max_requests=max_requests,
             materialize_only_last_token_logits=False,
@@ -1256,11 +1279,17 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
         # Count the served steps only, not the CUDA-graph warmup (in place: graphs hold them).
         for counter in (counts, hist, max_diff):
             counter.zero_()
-        assert context.decode_only_moe_row_bound == capacity
-        graph_bounds = context.decode_only_graph_moe_row_bounds
+        assert context._moe_row_bound
+        assert context._moe_eager_decode_row_bound == decode_bound
+        graph_bounds = {dims.moe_row_bound for dims in context._moe_tight_graphs}
+        loose = context._moe_loose_row_bound
+        # The largest graph (or, eager, max_requests x (k + 1) tokens) plus the MTP seam row
+        # stays far below the 16384-token dispatcher buffer.
+        assert loose is not None
         if num_cuda_graphs is not None:
-            assert max(graph_bounds.values()) <= capacity
-            assert min(graph_bounds.values()) < capacity
+            assert max(graph_bounds) <= decode_bound
+            assert min(graph_bounds) < decode_bound
+            assert max(graph_bounds) <= loose
             if k > 0:
                 # Draft graphs and fused commit + draft-0 graphs carry the bounded row count
                 # they were captured with (the last element of their keys).
@@ -1271,7 +1300,7 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
                     if isinstance(key, tuple) and key[0] in ("mtp", "mtp_kv", "mtp_commit_d0")
                 }
                 assert draft_rows - {None}, "no MTP draft graph was captured with bounded rows"
-                assert draft_rows - {None} <= set(graph_bounds.values())
+                assert draft_rows - {None} <= graph_bounds | {loose}
 
         serving = not idle_dp_rank or parallel_state.get_data_parallel_rank() == 0
         if serving:
@@ -1311,23 +1340,25 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
         )
         rows_used = {r: n for r, n in enumerate(hist.tolist()) if n}
         print(
-            f"[capacity rows] rank {torch.distributed.get_rank()} capacity {capacity} graph bounds "
-            f"{sorted(set(graph_bounds.values()))}: bounded mxfp8 {bounded_mxfp8} bf16 "
+            f"[moe row bound] rank {torch.distributed.get_rank()} decode bound {decode_bound} "
+            f"loose {loose} graph bounds {sorted(graph_bounds)}: bounded mxfp8 {bounded_mxfp8} bf16 "
             f"{bounded_bf16} full mxfp8 {full_mxfp8} bf16 {full_bf16} rows_used {rows_used} "
             f"max_valid_bounded {max_valid} over_bound {over_bound} routed_past {routed_past} "
             f"max_diff {max_diff.item()} dummy_steps {dummy_steps}"
         )
-        assert bounded_mxfp8 > 0, "bounded decode rows never engaged"
-        assert full_mxfp8 > 0, "prefill steps should keep the full rows"
+        # Full-row calls remain only where a step's bound reaches the dispatcher buffer.
+        assert bounded_mxfp8 > 0, "bounded rows never engaged"
         assert over_bound == 0, "a bounded call gathered more rows than its bound"
         assert routed_past == 0
-        assert max_valid <= capacity
         assert max_diff.item() == 0.0
         if num_cuda_graphs is None:
-            assert set(rows_used) == {capacity}, "eager steps keep the configured capacity"
+            assert decode_bound in rows_used, "eager decode steps take the decode-only bound"
         else:
-            assert min(rows_used) < capacity, "graphed steps did not use their own bounds"
-            assert set(rows_used) <= set(graph_bounds.values()) | {capacity}
+            assert min(rows_used) < decode_bound, "graphed steps did not use their own bounds"
+            assert set(rows_used) & graph_bounds
+            if graph_max_tokens < 512 and serving:
+                # Prefills above the largest graph ran eager everywhere, under their own bound.
+                assert max(rows_used) > loose, "no step exceeded the largest graph"
         if keep_mtp_in_bf16:
             assert bounded_bf16 > 0, "the BF16 MTP experts never took the bounded rows"
 

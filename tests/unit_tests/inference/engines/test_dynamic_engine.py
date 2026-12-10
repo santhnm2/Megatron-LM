@@ -1784,7 +1784,6 @@ class DynamicEngineTestConfig:
     transformer_impl: str = "local"
     inference_grouped_gemm_backend: str = "vllm"
     inference_moe_nvfp4_recipe: Optional[str] = None
-    inference_flashinfer_mxfp8_token_capacity: Optional[int] = None
     keep_mtp_in_bf16: bool = False
     normalization: str = "LayerNorm"
     inference_moe_token_dispatcher_type: str = "nccl"
@@ -2520,9 +2519,6 @@ class DynamicInferenceEngineTestBase:
                 inference_grouped_gemm_backend=test_config.inference_grouped_gemm_backend,
                 inference_moe_token_dispatcher_type=(
                     test_config.inference_moe_token_dispatcher_type
-                ),
-                inference_flashinfer_mxfp8_token_capacity=(
-                    test_config.inference_flashinfer_mxfp8_token_capacity
                 ),
                 quant_recipe=quant_recipe,
                 moe_enable_routing_replay=test_config.moe_enable_routing_replay,

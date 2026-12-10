@@ -55,66 +55,61 @@ from megatron.core.typed_torch import apply_module
 from megatron.core.utils import get_pg_rank, get_pg_size
 
 
-def decode_only_dispatched_row_bound(
-    max_decode_tokens: int, tp_size: int, sequence_parallel: bool, tp_ep_size: int
+def dispatched_row_bound(
+    max_tokens: int, tp_size: int, sequence_parallel: bool, tp_ep_size: int
 ) -> int:
-    """Upper bound on the expert-kernel rows that can hold real tokens on a decode-only step.
+    """Upper bound on the rows the NVLS dispatcher gathers when no rank feeds more than
+    ``max_tokens`` tokens.
 
-    A bounded FlashInfer MXFP8/NVFP4 kernel (``inference_flashinfer_mxfp8_token_capacity``)
-    processes only a fixed prefix of the rows gathered by ``NVLSAllGatherVDispatcher``, and
-    rows past that prefix are silently dropped. The controller enables the prefix only on
-    steps where every EP rank is decoding and this bound fits the capacity.
+    The FlashInfer MXFP8/NVFP4 MoE kernels process only a fixed prefix of the gathered rows
+    (``DynamicInferenceContext._moe_row_bound``), and rows past that prefix are silently dropped,
+    so the prefix must cover every row of every rank that can hold a real token.
 
     Derivation:
 
     * Layout. The all-gather-v spans the expert tensor-and-model parallel group (``tp_ep_size``
-      = ETP x EP ranks), and every member contributes its own rows. ``fused_metadata_update``
-      all-gathers each rank's row count ``n_r`` and places rank ``r``'s rows at offset
-      ``sum(n_j for j < r)``, so every real row lies below ``sum(n_r)``. On a forward
-      that refreshes the metadata itself, ``n_r`` is the rank's MoE input rows; the MTP
-      forwards use the count set by ``_mtp_refresh_nvls_metadata``, which is at least
-      their real rows.
-    * Rows per rank. ``n_r`` is this rank's share of its data-parallel replica's padded
-      token count ``T``. With sequence parallelism the embedding output is scattered over
-      the attention TP group, so ``n_r = ceil(T / tp_size)`` (padded counts are TP multiples,
-      so the scatter is exact). Without sequence parallelism nothing is sharded and every TP
-      rank feeds all ``T`` rows.
-    * Decode-only ``T``. ``max_decode_tokens`` bounds ``T`` on every forward of a decode-only
-      step (see ``DynamicInferenceContext.max_decode_only_token_count``): the padded main
-      forward (CUDA-graph bucket or eager padding, idle EP ranks' dummy step included) and
-      the MTP forwards of the same step: the fixed-shape fused commit + draft-0 forward,
-      whose rows are a TP-rounded request count times ``num_speculative_tokens + 1``, and
-      the draft depths (a TP-rounded request count). ``max_requests`` is a TP multiple, so
-      these never exceed ``max_requests * (num_speculative_tokens + 1)`` either.
-    * Per CUDA graph. With the token capacity every rank the dispatcher gathers from replays
-      the same decode-only bucket, so passing that bucket's token count (the largest among
-      buckets sharing its MTP request count, whose MTP graphs it replays, and at least the
-      fused forward's rows for that request count) bounds the rows of every forward of a
-      step that replays it (``DynamicInferenceContext.decode_only_graph_moe_row_bounds``).
+      = ETP x EP ranks), and every member contributes the rows it claims. ``fused_metadata_update``
+      all-gathers each rank's claimed row count ``n_r`` and places rank ``r``'s rows at offset
+      ``sum(n_j for j < r)``, so every real row lies below ``sum(n_r)``. A forward that refreshes
+      the metadata itself claims its MoE input rows; the MTP forwards claim the count set by
+      ``_mtp_refresh_nvls_metadata``, at most the dispatcher's per-rank slot.
+    * Rows per rank. ``n_r`` is this rank's share of its data-parallel replica's padded token
+      count ``T``. With sequence parallelism the embedding output is scattered over the attention
+      TP group, so ``n_r = ceil(T / tp_size)``. Without sequence parallelism nothing is sharded and
+      every TP rank feeds all ``T`` rows.
+    * ``T``. The caller passes the largest padded token count of any forward of the steps the
+      bound covers, the MTP forwards' claims included:
+      - a decode-only CUDA graph every gathering rank replays (the tight bound): the bucket's
+        token count, at least the fused MTP commit + draft-0 forward's rows for its request count
+        (``CUDAGraphBatchDimensionBuilder.decode_only_graph_token_counts``);
+      - an eager decode-only step: the largest decode-only token count;
+      - any other step (the loose bound): the largest CUDA-graph token count, plus the draft-0 row
+        the varlen MTP forward adds after a final chunk's seam, and at least the largest
+        decode-only token count (an MTP forward's fixed layout of a padded request count).
 
     So the gathered rows never exceed ``tp_ep_size * n_max``. For example, attention TP8 with
-    sequence parallelism, ETP1, EP32, 128 requests and 2 speculative tokens give
+    sequence parallelism, ETP1, EP32, 128 requests and 2 speculative tokens give a decode-only
     ``T <= 384``, ``n_max = 48`` and a bound of 1536 rows (4 data-parallel replicas x 384).
 
     Args:
-        max_decode_tokens: Largest padded token count of a decode-only step in one
-            data-parallel replica, before any sequence-parallel scatter.
+        max_tokens: Largest padded token count of one data-parallel replica on the steps the
+            bound covers, before any sequence-parallel scatter.
         tp_size: Attention tensor-parallel size.
         sequence_parallel: Whether sequence parallelism scatters tokens over ``tp_size``.
         tp_ep_size: Size of the expert tensor-and-model parallel group that the dispatcher
             gathers over (ETP x EP).
 
     Returns:
-        The maximum number of gathered rows on a decode-only step.
+        The maximum number of gathered rows.
     """
-    if max_decode_tokens <= 0 or tp_size <= 0 or tp_ep_size <= 0:
+    if max_tokens <= 0 or tp_size <= 0 or tp_ep_size <= 0:
         raise ValueError(
-            "decode_only_dispatched_row_bound needs positive sizes; got "
-            f"max_decode_tokens={max_decode_tokens}, tp_size={tp_size}, tp_ep_size={tp_ep_size}"
+            "dispatched_row_bound needs positive sizes; got "
+            f"max_tokens={max_tokens}, tp_size={tp_size}, tp_ep_size={tp_ep_size}"
         )
-    rows_per_rank = max_decode_tokens
+    rows_per_rank = max_tokens
     if sequence_parallel and tp_size > 1:
-        rows_per_rank = -(-max_decode_tokens // tp_size)
+        rows_per_rank = -(-max_tokens // tp_size)
     return rows_per_rank * tp_ep_size
 
 

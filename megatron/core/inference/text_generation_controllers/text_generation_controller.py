@@ -989,18 +989,9 @@ class TextGenerationController(MTPControllerMixin):
             position_ids (Tensor): The position IDs.
         """
         context = self.inference_wrapped_model.inference_context
-        token_capacity = self.model_config.inference_flashinfer_mxfp8_token_capacity
-        # The bound covers the gathered rows of all EP ranks (see
-        # `decode_only_dispatched_row_bound`), so every EP rank must be decoding. A graphed
-        # step processes its bucket's bound, which its graphs bake in; an eager one keeps the
-        # configured capacity. MTP forwards of this step reuse the decision.
-        row_bound = context.decode_only_step_moe_row_bound() if token_capacity is not None else None
-        if row_bound is not None and row_bound <= token_capacity:
-            InferenceMode.set_bounded_mxfp8_rows(
-                True, row_bound if context.using_cuda_graph_this_step() else None
-            )
-        else:
-            InferenceMode.set_bounded_mxfp8_rows(False)
+        # The step's FlashInfer MoE row bound, chosen with its CUDA graph (which bakes it in);
+        # it covers the rows every gathering rank feeds, MTP forwards of this step included.
+        InferenceMode.set_moe_row_bound(context.moe_row_bound_this_step())
         if context.config.materialize_only_last_token_logits:
             logits_seq_len = context.num_last_token_logits
         else:
@@ -1865,9 +1856,9 @@ class TextGenerationController(MTPControllerMixin):
         An async-scheduling step with a pending forward runs that forward's MTP passes before
         this step's context initialization (``MTP -> init -> forward``). The initialization
         can issue blocking host-side expert-parallel collectives: the batch-dimension sync
-        with the NCCL dispatcher, and the decode-only sync with
-        ``inference_flashinfer_mxfp8_token_capacity``. Every rank must reach those at the
-        same point relative to the MTP passes' MoE collectives, else a rank blocked in the
+        with the NCCL dispatcher, and the FlashInfer MoE row-bound agreement
+        (``DynamicInferenceContext._match_graph_and_moe_row_bound``). Every rank must reach
+        those at the same point relative to the MTP passes' MoE collectives, else a rank blocked in the
         host sync never issues the MoE collectives a peer's MTP pass is waiting on. Dummy and
         primer steps therefore run their MTP mirror before their context initialization too,
         with the graph decision of the previous initialization, as the real ranks' MTP does.

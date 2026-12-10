@@ -1730,27 +1730,6 @@ class TransformerConfig(ModelParallelConfig):
     Batch-invariant mode does not use this setting: it runs the same kernel for sigmoid
     routing with an expert bias in both training and inference."""
 
-    inference_flashinfer_mxfp8_token_capacity: int | None = None
-    """Optional fixed token-row capacity for FlashInfer routed MXFP8 and per-token
-    NVFP4 MoE (inference_moe_nvfp4_recipe).
-
-    Decode-only dynamic-inference steps process a bounded row prefix when their
-    host-known bound on the rows the NVLS dispatcher gathers over the ETP x EP
-    ranks fits the capacity: each rank contributes its share of the padded
-    decode-only batch, divided by the attention TP size under sequence
-    parallelism. With the capacity set, every ETP x EP rank replays the same
-    decode-only CUDA graph (the one for the largest batch among them), and each
-    graph processes its own bucket's bound, so small batches process few rows.
-    Eager decode-only steps process the capacity rows when the bound over all
-    decode-only steps (max_requests x (num_speculative_tokens + 1), or a larger
-    decode CUDA-graph bucket) fits it. Setting the capacity to at least that
-    bound therefore enables both; a smaller capacity bounds only the graphs
-    whose own bound fits. Prefill, mixed, static-inference, and oversized decode
-    steps retain the full dispatcher buffer. BF16 FlashInfer experts in the same
-    model (such as an MTP block kept in BF16) use the same prefix. Requires the
-    NVLS inference dispatcher and EP > 1.
-    """
-
     inference_moe_nvfp4_recipe: Optional[Literal['per_token']] = None
     """NVFP4 recipe for routed experts during inference; None keeps them in BF16.
     Options:
@@ -2819,26 +2798,6 @@ class TransformerConfig(ModelParallelConfig):
                         "fp8_param must be enabled when using "
                         "--transformer-impl='inference_optimized' with --fp8-recipe='mxfp8'. "
                         "Please set --fp8-param-gather."
-                    )
-
-            if self.inference_flashinfer_mxfp8_token_capacity is not None:
-                if self.inference_flashinfer_mxfp8_token_capacity <= 0:
-                    raise ValueError(
-                        "inference_flashinfer_mxfp8_token_capacity must be > 0, got "
-                        f"{self.inference_flashinfer_mxfp8_token_capacity}"
-                    )
-                if (
-                    self.inference_grouped_gemm_backend != InferenceGroupedGemmBackend.FLASHINFER
-                    or not (mxfp8_enabled or self.inference_moe_nvfp4_recipe is not None)
-                    or self.inference_moe_token_dispatcher_type != "nvls"
-                    or self.expert_model_parallel_size <= 1
-                ):
-                    raise ValueError(
-                        "inference_flashinfer_mxfp8_token_capacity requires "
-                        "inference_grouped_gemm_backend='flashinfer', FP8 enabled with "
-                        "fp8_recipe='mxfp8' or inference_moe_nvfp4_recipe, "
-                        "inference_moe_token_dispatcher_type='nvls' and "
-                        "expert_model_parallel_size > 1"
                     )
 
             if self.batch_invariant_mode:

@@ -670,19 +670,14 @@ class MTPControllerMixin:
     def _mtp_draft_graph_key(prefix: str, padded_count: int, depth: Optional[int]) -> tuple:
         """CUDA-graph key of an MTP draft-depth forward.
 
-        The step's bounded FlashInfer MoE row count (None for full rows) is part of the key: a
-        draft graph bakes the row count of the step it was captured on, and graphed mixed steps
+        The step's FlashInfer MoE row bound (None for full rows) is part of the key: a draft
+        graph bakes the row count of the step it was captured on, and graphed mixed steps
         replay draft graphs of the same request count as decode-only buckets. Keying by the
         count gives a decode-only bucket its own bounded graph without ever letting a mixed
-        step replay it. Every rank of a step holds the same count (it follows the EP-synced
-        bucket), so all of them replay graphs with the same key.
+        step replay it. A rank's graphed step replays graphs whose key holds its main graph's
+        bound, which covers every gathering rank's rows.
         """
-        row_count = (
-            InferenceMode.bounded_mxfp8_row_count()
-            if InferenceMode.use_bounded_mxfp8_rows()
-            else None
-        )
-        return (prefix, padded_count, depth, row_count)
+        return (prefix, padded_count, depth, InferenceMode.moe_row_bound())
 
     @classmethod
     def _mtp_fused_graph_key(cls, padded_count: int) -> tuple:
@@ -1545,8 +1540,8 @@ class MTPControllerMixin:
         if mtp_kv_cache_on:
             # Rows bound: the fixed-shape layout, the varlen one (at most the main forward's
             # tokens, plus the draft-0 row after a final chunk's seam on a step with prefill
-            # requests) and the draft loop. A graphed decode-only step stays within its
-            # bucket's bounded MoE rows (`decode_only_graph_moe_row_bounds`).
+            # requests) and the draft loop. The step's MoE row bound covers these rows
+            # (`dispatched_row_bound`).
             self._mtp_refresh_nvls_metadata(
                 context,
                 unwrapped_model,

@@ -138,7 +138,7 @@ class _IdleExpertParallelRankHarness(DynamicInferenceEngineTestBase):
 class TestMTPIdleExpertParallelRank(_IdleExpertParallelRankHarness):
 
     @pytest.mark.parametrize(
-        "num_cuda_graphs, ep_decode_only_sync",
+        "num_cuda_graphs, moe_row_bound_sync",
         [
             pytest.param(None, True, id="eager-sync"),
             pytest.param(4, True, id="cuda_graphs-sync"),
@@ -146,18 +146,19 @@ class TestMTPIdleExpertParallelRank(_IdleExpertParallelRankHarness):
         ],
     )
     @torch.inference_mode()
-    def test_nvls_mtp_with_ep_decode_only_sync(self, num_cuda_graphs, ep_decode_only_sync):
+    def test_nvls_mtp_with_moe_row_bound_sync(self, num_cuda_graphs, moe_row_bound_sync):
         """An idle EP rank's dummy steps and a serving rank's MTP steps must not deadlock.
 
-        `inference_flashinfer_mxfp8_token_capacity` makes every step's context init run a
-        blocking host-side EP all-reduce of the decode-only flag. Async-scheduling steps with a
+        The FlashInfer MoE row bound makes every step's context init run a blocking host-side
+        EP all-reduce of the batch dimensions. Async-scheduling steps with a
         pending forward run that forward's MTP (with its MoE collectives) BEFORE the init, so a
         dummy or primer step that ran init first blocked in the sync while its peer's MTP
         waited on the dummy's MTP collectives (EP, MTP2 with the draft KV cache, NVLS
         dispatcher, async scheduling).
 
-        The capacity itself needs FlashInfer MXFP8 or NVFP4 experts; the sync it enables is
-        forced on here so the scheduling invariant is covered for any MoE backend. As in the
+        The bound itself needs FlashInfer MXFP8 or NVFP4 experts; its agreement is forced on
+        here (with full-buffer bounds) so the scheduling invariant is covered for any MoE
+        backend. As in the
         serving engine, the sync is a host-side ZMQ all-reduce over the EP group: the serving
         rank's eager MTP draft pass syncs the host on its own GPU work (its per-step
         `max_seqlen` read), so it never reaches the sync while its MTP collectives wait for
@@ -193,10 +194,18 @@ class TestMTPIdleExpertParallelRank(_IdleExpertParallelRankHarness):
         parallel_tests.TestDynamicInferenceEngineParallel._assert_mtp_kv_cache_active(env)
         assert context.config.async_sched_mode == AsyncScheduleMode.ASYNC
         ep_group = parallel_state.get_expert_model_parallel_group()
-        if not ep_decode_only_sync:
+        if not moe_row_bound_sync:
             self._run_idle_ep_rank_steps(test_config, engine, context, ep_group)
             return
-        context._sync_ep_decode_only = True
+        # Full-buffer bounds keep every captured graph's key and every kernel unchanged.
+        context._moe_row_bound = True
+        context._moe_rows_for_tokens = lambda tokens: None
+        context._init_moe_row_bounds(
+            tp_size=parallel_state.get_tensor_model_parallel_world_size(),
+            sequence_parallel=False,
+            loose_decode_graphs=True,
+        )
+        assert context._moe_row_bound_sync
         zmq_context = zmq.Context()
         communicator = AsyncZMQCommunicator(zmq_context, process_group=ep_group)
         context.set_ep_zmq_communicator(communicator)

@@ -154,7 +154,6 @@ def test_flashinfer_clamped_relu2_replays(precision, ep_rank):
             dtype=torch.float32,
         ),
         num_local_experts=local_experts,
-        _flashinfer_mxfp8_token_capacity=None,
         _nvls_dispatcher=False,
         ep_group=SimpleNamespace(size=lambda: 2, rank=lambda: ep_rank),
     )
@@ -222,7 +221,7 @@ def test_flashinfer_bounded_rows_replay_and_match_full_rows(precision, monkeypat
     """A per-graph bounded row prefix replays bit-exactly and equals the full-row kernel's rows.
 
     The NVLS dispatcher hands the experts its whole buffer; a decode-only CUDA graph processes
-    only its own bound's prefix (`InferenceMode.set_bounded_mxfp8_rows(True, rows)`), for the
+    only its own bound's prefix (`InferenceMode.set_moe_row_bound(rows)`), for the
     routed MXFP8 kernel and for BF16 CUTLASS experts, writing into the reduce-scatter-v buffer.
     Top-k=1 avoids the fused finalize's atomic top-k reduction.
     """
@@ -275,7 +274,6 @@ def test_flashinfer_bounded_rows_replay_and_match_full_rows(precision, monkeypat
             dtype=torch.float32,
         ),
         num_local_experts=local_experts,
-        _flashinfer_mxfp8_token_capacity=rows // 2,
         _nvls_dispatcher=True,
         ep_group=SimpleNamespace(size=lambda: 2, rank=lambda: 0),
     )
@@ -290,7 +288,7 @@ def test_flashinfer_bounded_rows_replay_and_match_full_rows(precision, monkeypat
     )
 
     def run(bounded_rows):
-        InferenceMode.set_bounded_mxfp8_rows(bounded_rows is not None, bounded_rows)
+        InferenceMode.set_moe_row_bound(bounded_rows)
         out = InferenceGroupedMLP._flashinfer_forward(module, x, routing, probabilities)[0]
         return out[:prefix].float().clone()
 

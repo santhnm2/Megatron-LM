@@ -32,6 +32,10 @@ from megatron.core.inference.communication.torch_symm_triton import (
     multimem_all_gatherv_3tensor,
     multimem_reduce_scatter_v,
 )
+from megatron.core.inference.communication.torch_symm_triton.kernel_config import (
+    SYMM_MEM_KERNEL_CONFIG,
+    ep_collectives_max_num_blocks,
+)
 from megatron.core.inference.moe import InferenceGroupedGemmBackend, batch_invariant
 from megatron.core.inference.moe.metadata import fused_metadata_update
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
@@ -399,6 +403,8 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
     _symm_rsv: Optional[dict] = None
     # moe_ep_invariant_combine: the RSV combine finishes the EP-invariant combine tree.
     _ep_invariant_combine: bool = False
+    # Grid cap of the NVLS all-gather-v / reduce-scatter-v (see ep_collectives_max_num_blocks).
+    _ep_max_num_blocks: int = SYMM_MEM_KERNEL_CONFIG.max_num_blocks
 
     @classmethod
     def _get_rsv_tensor(cls) -> Optional[torch.Tensor]:
@@ -448,6 +454,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         cls._symm_agv_probs = None
         cls._symm_rsv = None
         cls._ep_invariant_combine = False
+        cls._ep_max_num_blocks = SYMM_MEM_KERNEL_CONFIG.max_num_blocks
         cls._symm_metadata = None
         cls._real_token_count_tensor = None
 
@@ -479,6 +486,10 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         tp_ep_size = get_pg_size(tp_ep_group)
         cls._ep_invariant_combine = ep_invariant_combine
         cls._per_rank_worst_case_token_count = per_rank_worst_case_token_count
+        cls._ep_max_num_blocks = ep_collectives_max_num_blocks(
+            torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count,
+            tp_ep_size,
+        )
         global_max = per_rank_worst_case_token_count * tp_ep_size
         device = torch.cuda.current_device()
 
@@ -691,6 +702,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
             rank_token_offset=rank_token_offset,
             ep_max_tokens=ep_max_tokens,
             per_rank_max_tokens=per_rank_max,
+            max_num_blocks=self.__class__._ep_max_num_blocks,
         )
 
         topk = probs.shape[1]
@@ -749,9 +761,12 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         # bitwise-equal to an fp64 reference), deterministic and
         # batch-invariant; "ordered" (default) uses the explicit fixed
         # rank-order fp32 kernel, deterministic by construction anywhere.
-        reduce_scatter_v = (
-            batch_invariant.ordered_reduce_scatter_v if use_ordered else multimem_reduce_scatter_v
-        )
+        if use_ordered:
+            # symm_mem_sync kernel: its grid stays within the signal pads (default cap).
+            reduce_scatter_v, grid_kwargs = batch_invariant.ordered_reduce_scatter_v, {}
+        else:
+            reduce_scatter_v = multimem_reduce_scatter_v
+            grid_kwargs = {"max_num_blocks": self.__class__._ep_max_num_blocks}
         reduce_scatter_v(
             output,
             rsv["tensor"],
@@ -760,6 +775,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
             ep_max_tokens=self._ep_max_tokens(),
             per_rank_max_tokens=self._per_rank_worst_case_token_count,
             pairwise_tree=ep_invariant,
+            **grid_kwargs,
         )
         return output.to(torch.bfloat16)
 

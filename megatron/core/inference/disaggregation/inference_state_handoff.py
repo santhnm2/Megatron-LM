@@ -1039,7 +1039,7 @@ class InferenceStateHandoffMixin:
         )
         num_blocks = transfer_block_count(kv_meta, src_block_ids)
         expected_blocks = (
-            len(prompt) + self.context.block_size_tokens - 1
+            len(prompt_tensor) + self.context.block_size_tokens - 1
         ) // self.context.block_size_tokens
         # Hashes cover complete blocks; the transfer also includes a partial tail.
         if not len(hashes) <= expected_blocks <= len(hashes) + 1:
@@ -1053,7 +1053,9 @@ class InferenceStateHandoffMixin:
         request_metadata = kv_meta.get("request_metadata")
         handoff = DeferredKvHandoff(
             request_id=request_id,
-            prompt=prompt,
+            # The CPU tensor built for hashing: admission hands it to add_request as is, so the
+            # imported prompt never becomes a GPU tensor (it is never prefilled here).
+            prompt=prompt_tensor,
             sampling_params=sampling_params,
             kv_meta=kv_meta,
             resume_tokens=resume_tokens,
@@ -1341,7 +1343,7 @@ class InferenceStateHandoffMixin:
                 self._pending_handoff_hash_owners.pop(block_hash)
 
     def _find_cached_handoff_prefix(
-        self, hashes: list[int], num_blocks: int, prompt: list[int]
+        self, hashes: list[int], num_blocks: int, prompt: torch.Tensor
     ) -> tuple[list[int], int | None]:
         """Find the contiguous handoff prefix already cached on decode.
 

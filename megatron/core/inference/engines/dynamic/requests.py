@@ -528,9 +528,10 @@ class RequestIntakeMixin:
             # Convert List[int] -> Tensor.
             tokens = torch.tensor(prompt, dtype=torch.int64, device=torch.cuda.current_device())
         elif isinstance(prompt, torch.Tensor):
-            # Prompt already tokenized.
+            # Prompt already tokenized. A CPU tensor stays on the CPU: a disaggregated decode
+            # import hands its prompt over this way, since it is never prefilled here.
             assert prompt.dtype == torch.int64, prompt.dtype
-            assert prompt.device == torch.device(
+            assert prompt.device.type == "cpu" or prompt.device == torch.device(
                 f"cuda:{torch.cuda.current_device()}"
             ), prompt.device
             tokens = prompt

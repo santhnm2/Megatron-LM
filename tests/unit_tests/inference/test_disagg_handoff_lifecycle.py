@@ -1845,6 +1845,41 @@ def test_nixl_handoff_reuses_decode_cached_prefix(handoff_loop):
     )
 
 
+def test_imported_prompt_stays_a_cpu_int64_tensor_through_admission(handoff_loop):
+    """The decode engine never prefills an imported request, so the CPU tensor built to hash the
+    prompt is the prompt add_request receives: no per-token Python list and no GPU copy."""
+    engine = _HandoffHarness(handoff_loop)
+    received = []
+    harness_add_request = engine.add_request
+
+    def add_request(request_id, prompt, *args, **kwargs):
+        received.append(prompt)
+        return harness_add_request(request_id, prompt, *args, **kwargs)
+
+    engine.add_request = add_request
+    prompt = list(range(1, 13))
+    engine.add_request_with_kv_handoff(
+        5,
+        prompt,
+        SamplingParams(num_tokens_to_generate=2),
+        {"resume_tokens": [99]},
+        [100, 101, 102],
+    )
+    _drain_loop(handoff_loop)
+
+    pending = engine._pending_kv_imports[0]
+    assert isinstance(pending.prompt, torch.Tensor)
+    assert pending.prompt.dtype == torch.int64 and pending.prompt.device.type == "cpu"
+    assert pending.prompt.tolist() == prompt
+    with mock.patch(
+        "megatron.core.inference.disaggregation.inference_state_handoff.admit_prefilled_decode"
+    ):
+        engine._finalize_kv_handoff_import(pending)
+    assert received == [pending.prompt]
+    assert received[0] is pending.prompt
+    assert engine.get_request(5).generated_tokens == [99]
+
+
 def test_released_continuation_block_keeps_a_later_imports_kv(handoff_loop):
     """Zeroing queued for an aborted import's block must not reach the next owner's import.
 

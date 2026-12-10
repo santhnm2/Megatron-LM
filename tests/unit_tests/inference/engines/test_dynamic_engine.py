@@ -190,6 +190,26 @@ def test_validate_input_modalities_rejects_unsupported_audio():
         wrapper.validate_input_modalities("audio")
 
 
+def test_add_request_keeps_a_cpu_token_tensor_on_the_cpu():
+    """A disaggregated decode import hands its prompt over as a CPU int64 tensor: it is never
+    prefilled on the decode engine, so add_request keeps it on the CPU (no host-to-device copy)."""
+    engine = object.__new__(DynamicInferenceEngine)
+    engine.requests = {}
+    engine.controller = mock.Mock(inference_wrapped_model=_ImageOnlyCapabilityWrapper())
+    engine.context = types.SimpleNamespace(block_size_tokens=4, enable_prefix_caching=False)
+    engine._weight_epoch = 0
+    admitted = []
+    engine._admit_request = admitted.append
+
+    prompt = torch.tensor([5, 6, 7, 8, 9], dtype=torch.int64)
+    engine.add_request(request_id=3, prompt=prompt)
+
+    assert admitted[0].prompt_tokens is prompt
+    assert admitted[0].prompt_tokens.device.type == "cpu"
+    with pytest.raises(AssertionError):
+        engine.add_request(request_id=4, prompt=prompt.to(torch.int32))
+
+
 def _build_mock_vlm_engine(image_embeddings):
     engine = object.__new__(DynamicInferenceEngine)
     wrapper = mock.Mock()

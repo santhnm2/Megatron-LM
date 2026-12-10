@@ -8,6 +8,8 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import Any, List, Optional
 
+import torch
+
 from megatron.core.inference.inference_request import (
     DynamicInferenceEvent,
     DynamicInferenceEventType,
@@ -77,7 +79,9 @@ class DeferredKvHandoff:
     """Decode handoff waiting for local cache capacity before transfer starts."""
 
     request_id: int
-    prompt: list
+    # CPU int64 token IDs. An imported request is never prefilled on this engine, so its
+    # prompt stays on the CPU (no host-to-device copy on the arrival path).
+    prompt: torch.Tensor
     sampling_params: SamplingParams
     kv_meta: dict
     resume_tokens: List[int]
@@ -104,7 +108,7 @@ class PendingKvImport:
     """Decode request waiting for an asynchronous KV-cache import."""
 
     request_id: int
-    prompt: list
+    prompt: torch.Tensor  # CPU int64 token IDs, as in DeferredKvHandoff.
     sampling_params: SamplingParams
     local_blocks: List[int]
     hashes: List[int]

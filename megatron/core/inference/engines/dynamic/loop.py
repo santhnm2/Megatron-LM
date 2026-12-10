@@ -130,6 +130,11 @@ class EngineLoopMixin:
     )
     # CPython's collections per generation at the previous logged step; None before the first.
     _gc_collections_at_last_log: Optional[Tuple[int, ...]] = None
+    # Async-scheduling step ordering since the previous logged step: overlap steps, no-overlap
+    # steps, and the no-overlap steps that had a completed KV import ready to admit.
+    _async_overlap_steps: int = 0
+    _async_no_overlap_steps: int = 0
+    _async_no_overlap_import_steps: int = 0
 
     async def wait_until(self, state: EngineState):
         """Wait until the engine reaches the given state.
@@ -179,6 +184,11 @@ class EngineLoopMixin:
         elif mode == AsyncScheduleMode.ASYNC:
             run_async_overlap = self._should_run_async_sched_overlap()
             step_nvtx_range = "AsyncOverlap" if run_async_overlap else "AsyncNoOverlap"
+            if run_async_overlap:
+                self._async_overlap_steps += 1
+            else:
+                self._async_no_overlap_steps += 1
+                self._async_no_overlap_import_steps += int(self.has_admittable_kv_import)
             controller_kwargs = {
                 "run_async_overlap": run_async_overlap,
                 "schedule_waiting_requests": (
@@ -557,6 +567,18 @@ class EngineLoopMixin:
                         msa.max_slots,
                     )
             output_str += self._staging_log_suffix()
+            if self.context.config.async_sched_mode == AsyncScheduleMode.ASYNC:
+                output_str += (
+                    " ... async steps (interval): overlap %d, no-overlap %d (import %d)"
+                    % (
+                        self._async_overlap_steps,
+                        self._async_no_overlap_steps,
+                        self._async_no_overlap_import_steps,
+                    )
+                )
+                self._async_overlap_steps = 0
+                self._async_no_overlap_steps = 0
+                self._async_no_overlap_import_steps = 0
             # Collections per generation since the previous logged step;
             # with `gc_mode="defer_full"` the last item (full collections) stays 0 while serving.
             collections = tuple(stats["collections"] for stats in gc.get_stats())

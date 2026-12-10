@@ -72,8 +72,18 @@ def _stream_result(messages):
 
 
 def _headers(observer, request_id):
-    metadata = [msgpack.unpackb(frames[0], raw=False) for frames in observer.frames]
-    return [Headers(data[0]) for data in metadata if len(data) > 1 and data[1] == request_id]
+    """Headers of the client-bound messages that name request_id.
+
+    Replies batch one message per client per engine step, so their id field is a list.
+    """
+    headers = []
+    for frames in observer.frames:
+        data = msgpack.unpackb(frames[0], raw=False)
+        if len(data) > 1 and (
+            request_id in data[1] if isinstance(data[1], list) else data[1] == request_id
+        ):
+            headers.append(Headers(data[0]))
+    return headers
 
 
 async def _shutdown(engine, client, address, comm, context, rank):

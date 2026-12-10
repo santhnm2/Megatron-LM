@@ -568,6 +568,10 @@ class TestMatchGraphConfigWithEP:
         adjust_batch_dims_for_expert_parallelism returns None and ALL ranks
         get None from match_graph_config (eager mode)."""
         ep_group = self._get_ep_group()
+        # With one EP rank there is no peer to defer to: the EP sync is a no-op and the
+        # prefill rank matches a mixed graph, which is correct.
+        if dist.get_world_size(ep_group) < 2:
+            pytest.skip("Test requires at least 2 EP ranks")
         graph_list = _generate_graphs(num_cuda_graphs)
         rank = dist.get_rank()
 

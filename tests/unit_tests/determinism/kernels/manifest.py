@@ -624,10 +624,12 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/inference/test_moe_dispatching_and_routing.py",
             K + "test_moe_kernels.py",
             K + "test_inference_kernels.py",
+            K + "test_moe_combine_precision.py",
         ),
         kind="te-wrapper",
         notes="TEGroupedMLP / SequentialMLP on uneven expert loads including an empty expert. "
-        "FlashInfer MXFP8/BF16 experts: top-k=1 side-stream graph replay matches serial.",
+        "FlashInfer MXFP8/BF16 experts: top-k=1 side-stream graph replay matches serial; written in "
+        "place into a BF16 NVLS combine buffer they replay bit-exactly and equal the FP32-buffer path.",
     ),
     KernelEntry(
         name="moe_fused_a2a",
@@ -1064,7 +1066,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         exempt_reason="Multi-rank NVLS multimem collectives over torch symmetric memory; the in-switch reduction "
         "order is hardware defined and needs an NVLink peer group. Batch-invariant mode routes around them.",
         notes="test_inference_triton_pdl_collectives.py checks their PDL launches against the non-PDL launch on two or "
-        "more NVLink ranks.",
+        "more NVLink ranks. tests/unit_tests/inference/test_moe_combine_precision.py replays the reduce-scatter-v "
+        "with a BF16 combine buffer in a CUDA graph (bit-exact across replays, equal to the FP32 buffer on BF16 "
+        "partials).",
     ),
     KernelEntry(
         name="unified_memory_allocator",
@@ -1232,7 +1236,11 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/inference/quantization/utils.py",
             "megatron/core/inference/moe/flashinfer_mxfp8.py",
         ),
-        tests=(K + "test_inference_kernels.py", K + "test_wide_residual_shortcut.py"),
+        tests=(
+            K + "test_inference_kernels.py",
+            K + "test_wide_residual_shortcut.py",
+            K + "test_moe_combine_precision.py",
+        ),
         kind="dispatch",
         training_path=False,
         notes="MXFP8Tensor dispatches the Megatron quantize kernel (replayed: "

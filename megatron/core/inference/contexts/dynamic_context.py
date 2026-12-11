@@ -1291,6 +1291,11 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 hidden_size=moe_hidden_size,
                 tp_ep_group=self.expert_tensor_and_model_parallel_group,
                 ep_invariant_combine=model_config.moe_ep_invariant_combine,
+                combine_dtype=(
+                    torch.bfloat16
+                    if model_config.inference_moe_combine_precision == 'bf16'
+                    else torch.float32
+                ),
             )
 
         # Pre-allocate the vLLM fused-MoE intermediates so no allocation happens

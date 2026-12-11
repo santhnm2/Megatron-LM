@@ -396,7 +396,8 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
     _real_token_count_tensor: Optional[torch.Tensor] = None
 
     # ── Class-level symmetric buffer handles (allocated once at model init) ───────
-    # Dtypes: hidden=bf16, routing=int64, probs=fp32, rsv=fp32.
+    # Dtypes: hidden=bf16, routing=int64, probs=fp32,
+    # rsv=fp32 or bf16 (config.inference_moe_combine_precision).
     _symm_agv_hidden: Optional[dict] = None  # {"tensor": ..., "handle": ...}
     _symm_agv_routing: Optional[dict] = None
     _symm_agv_probs: Optional[dict] = None
@@ -466,6 +467,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         hidden_size: int,
         tp_ep_group: torch.distributed.ProcessGroup,
         ep_invariant_combine: bool = False,
+        combine_dtype: torch.dtype = torch.float32,
     ) -> None:
         """Allocate all symmetric buffers and initialize class-level metadata.
 
@@ -482,7 +484,11 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
                 group when expert tensor parallelism is 1).
             ep_invariant_combine: ``moe_ep_invariant_combine``: token_combine sums the
                 rank partials as the top of the EP-invariant combine tree.
+            combine_dtype: Dtype of the RSV (combine) buffer that the experts write their
+                per-rank partial outputs into (config.inference_moe_combine_precision).
+                The reduce-scatter-v reduces in the buffer's dtype (bf16x2 multimem for bf16).
         """
+        assert combine_dtype in (torch.float32, torch.bfloat16), combine_dtype
         tp_ep_size = get_pg_size(tp_ep_group)
         cls._ep_invariant_combine = ep_invariant_combine
         cls._per_rank_worst_case_token_count = per_rank_worst_case_token_count
@@ -521,8 +527,8 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         ).maybe_get_tensor(agv_p_shape, dtype=torch.float32)
 
         cls._symm_rsv = SymmetricMemoryManager.get_buffer(
-            "ep_rsv", process_group=tp_ep_group, size_mb=_size_mb(rsv_shape, torch.float32)
-        ).maybe_get_tensor(rsv_shape, dtype=torch.float32)
+            "ep_rsv", process_group=tp_ep_group, size_mb=_size_mb(rsv_shape, combine_dtype)
+        ).maybe_get_tensor(rsv_shape, dtype=combine_dtype)
 
         # Small scratch buffer for fused metadata allgather (WORLD_SIZE int32s).
         cls._symm_metadata = SymmetricMemoryManager.get_buffer(
@@ -730,8 +736,9 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         rather than a hardware multimem reduction.
 
         Args:
-            hidden_states: [global_max, hidden_size] expert outputs (fp32
-                when written directly to the RSV buffer, bf16 otherwise).
+            hidden_states: [global_max, hidden_size] expert outputs: the RSV buffer
+                itself when the experts wrote into it (fp32 or bf16, per
+                inference_moe_combine_precision), else a tensor copied into it.
 
         Returns:
             [local_tokens, hidden_size] bf16 local token outputs.

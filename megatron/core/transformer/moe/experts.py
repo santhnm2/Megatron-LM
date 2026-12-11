@@ -1436,6 +1436,21 @@ class TEGroupedMLP(MegatronModule):
         self.linear_fc1.backward_dw()
 
 
+def _bf16_combine_rows(combine_buffer: Optional[torch.Tensor], rows: int) -> Optional[torch.Tensor]:
+    """The first ``rows`` rows of a BF16 NVLS combine buffer, for an in-place kernel write.
+
+    None when there is no combine buffer, it is FP32 (inference_moe_combine_precision='fp32')
+    or it has fewer rows.
+    """
+    if (
+        combine_buffer is None
+        or combine_buffer.dtype != torch.bfloat16
+        or combine_buffer.shape[0] < rows
+    ):
+        return None
+    return combine_buffer[:rows]
+
+
 class InferenceGroupedMLP(TEGroupedMLP):
     """Inference-optimized GroupedMLP with GPU-resident offsets.
 
@@ -1909,11 +1924,13 @@ class InferenceGroupedMLP(TEGroupedMLP):
             ),
             ep_size=self.ep_group.size(),
             ep_rank=self.ep_group.rank(),
-            # FlashInfer's BF16 CUTLASS kernel requires a BF16 output, while the
-            # NVLS reduce-scatter buffer is FP32. Let the kernel return BF16; a bounded
+            # FlashInfer's BF16 CUTLASS kernel requires a BF16 output. It writes a BF16
+            # NVLS combine buffer in place. With an FP32 one it returns BF16; a bounded
             # prefix is copied into the buffer here, a full output by token_combine().
-            output=None,
+            output=_bf16_combine_rows(rsv, rows),
         )[0]
+        if rsv is not None and output.data_ptr() == rsv.data_ptr():
+            return rsv, None
         if bounded:
             rsv[:rows].copy_(output)
             return rsv, None

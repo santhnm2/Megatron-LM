@@ -1777,6 +1777,21 @@ class TransformerConfig(ModelParallelConfig):
       Requires Hopper+ GPUs with NVLink and symmetric memory. Default.
     Only applies when transformer_impl='inference_optimized' and EP > 1."""
 
+    inference_moe_combine_precision: Literal['fp32', 'bf16'] = 'fp32'
+    """Dtype of the 'nvls' dispatcher's combine buffer, which holds each rank's partial expert
+    output (its routed top-k experts, weighted and summed) before the reduce-scatter-v sums
+    the partials across ranks and rounds the sum to bf16.
+    - 'fp32': fp32 partials and an fp32 in-switch reduce: the sum of the partials is
+      correctly rounded (default).
+    - 'bf16': bf16 partials and the in-switch bf16 reduce, which may also round intermediate
+      sums (within about one bf16 ulp; deterministic). Halves the combine traffic and the
+      buffer. The FlashInfer experts (BF16 and MXFP8) already emit bf16 partials and write
+      them into the buffer in place instead of copying them into an fp32 one; the vLLM BF16
+      experts round their fp32 top-k sum when they store it. Not supported by the 'nccl'
+      dispatcher, the torch grouped-GEMM backend or MXFP8 experts on the vLLM backend (which
+      accumulate into the buffer with fp32 atomics), per-token NVFP4 experts,
+      batch_invariant_mode or moe_ep_invariant_combine (whose ordered reduce is fp32)."""
+
     mrope_section: Optional[List[int]] = None
     """ Multimodal rope section is for channel dimension of temporal, height and width
     in rope calculation. """
@@ -2145,6 +2160,41 @@ class TransformerConfig(ModelParallelConfig):
                 bound = options["max_tokens_per_rank"]
                 if not isinstance(bound, int) or isinstance(bound, bool) or bound <= 0:
                     raise ValueError("TE max_tokens_per_rank must be a positive integer")
+
+    def _validate_bf16_moe_combine(self) -> None:
+        """Reject inference_moe_combine_precision='bf16' where the combine buffer must be fp32."""
+        if self.transformer_impl != "inference_optimized" or self.num_moe_experts is None:
+            return
+        if self.inference_moe_token_dispatcher_type != "nvls":
+            raise ValueError(
+                "inference_moe_combine_precision='bf16' applies only to the 'nvls' dispatcher, got "
+                f"inference_moe_token_dispatcher_type={self.inference_moe_token_dispatcher_type!r}."
+            )
+        backend = InferenceGroupedGemmBackend.from_config(self.inference_grouped_gemm_backend)
+        mxfp8 = bool(self.fp8) and self.fp8_recipe == Fp8Recipe.mxfp8
+        # Both run mcore_fused_moe, which accumulates the top-k outputs into the combine
+        # buffer with fp32 atomics.
+        if backend == InferenceGroupedGemmBackend.TORCH or (
+            backend == InferenceGroupedGemmBackend.VLLM and mxfp8
+        ):
+            raise ValueError(
+                "inference_moe_combine_precision='bf16' is not supported by the torch "
+                "grouped-GEMM backend or by MXFP8 experts on the vLLM backend. Use "
+                "inference_grouped_gemm_backend 'flashinfer', or 'vllm' with BF16 experts."
+            )
+        # The ordered (rank-order and EP-invariant) reduce-scatter-v kernels are fp32.
+        if self.batch_invariant_mode:
+            raise ValueError(
+                "batch_invariant_mode requires inference_moe_combine_precision='fp32'."
+            )
+        if self.moe_ep_invariant_combine:
+            raise ValueError(
+                "moe_ep_invariant_combine requires inference_moe_combine_precision='fp32'."
+            )
+        if self.inference_moe_nvfp4_recipe is not None:
+            raise ValueError(
+                "inference_moe_nvfp4_recipe requires inference_moe_combine_precision='fp32'."
+            )
 
     @property
     def batch_invariant_tp_shards(self) -> Optional[int]:
@@ -2820,6 +2870,14 @@ class TransformerConfig(ModelParallelConfig):
                         "batch_invariant_mode with inference-optimized MoE and expert "
                         "parallelism requires inference_moe_token_dispatcher_type='nvls'."
                     )
+
+        if self.inference_moe_combine_precision not in ('fp32', 'bf16'):
+            raise ValueError(
+                "inference_moe_combine_precision must be 'fp32' or 'bf16', "
+                f"got {self.inference_moe_combine_precision!r}"
+            )
+        if self.inference_moe_combine_precision == 'bf16':
+            self._validate_bf16_moe_combine()
 
         if self.moe_training_matches_inference:
             if self.transformer_impl != "inference_optimized":

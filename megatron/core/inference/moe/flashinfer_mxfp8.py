@@ -359,6 +359,40 @@ def _unwrap_output(output) -> torch.Tensor:
     return output
 
 
+def _in_place_output(out: torch.Tensor | None, rows: int, hidden_size: int) -> torch.Tensor | None:
+    """``out[:rows]`` when the kernel can write it directly, else None.
+
+    The FlashInfer MoE kernels write a BF16 ``[rows, hidden_size]`` output. A BF16 buffer
+    (the NVLS combine buffer under inference_moe_combine_precision='bf16') whose rows are
+    that wide is written in place; an FP32 buffer gets a copy of the BF16 output.
+    """
+    if (
+        out is None
+        or out.dtype != torch.bfloat16
+        or out.dim() != 2
+        or out.shape[0] < rows
+        or out.shape[1] != hidden_size
+        or not out.is_contiguous()
+    ):
+        return None
+    return out[:rows]
+
+
+def _store_output(output: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor:
+    """Return ``out`` holding ``output`` in its leading rows (a no-op after an in-place
+    write), or ``output`` itself when there is no ``out``."""
+    if out is None:
+        return output
+    if output.data_ptr() == out.data_ptr():
+        return out
+    if out.shape[0] < output.shape[0] or out.shape[1:] != output.shape[1:]:
+        raise ValueError(
+            f"output buffer shape {tuple(out.shape)} cannot hold {tuple(output.shape)}"
+        )
+    out[: output.shape[0]].copy_(output)
+    return out
+
+
 def quantize_routed_mxfp8_input(
     hidden_states: torch.Tensor, padded_hidden_size: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -489,17 +523,10 @@ def flashinfer_cutlass_mxfp8_moe(
             use_mxfp8_act_scaling=True,
             activation_type=activation_type,
             swizzled_input_sf=True,
+            output=_in_place_output(out, hidden_states.shape[0], fc2_weight.logical_rows),
         )
     )
-
-    if out is not None:
-        if out.shape[0] < output.shape[0] or out.shape[1:] != output.shape[1:]:
-            raise ValueError(
-                f"output buffer shape {tuple(out.shape)} cannot hold {tuple(output.shape)}"
-            )
-        out[: output.shape[0]].copy_(output)
-        return out
-    return output
+    return _store_output(output, out)
 
 
 def flashinfer_routed_mxfp8_moe_prequantized(
@@ -514,8 +541,15 @@ def flashinfer_routed_mxfp8_moe_prequantized(
     top_k: int,
     activation_type: int,
     activation_clamp_limit: torch.Tensor | None = None,
+    output: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Launch routed MXFP8 MoE with prequantized input and precomputed routing."""
+    """Launch routed MXFP8 MoE with prequantized input and precomputed routing.
+
+    ``output``, if given, is a BF16 ``[tokens, fc2 rows]`` tensor the kernel finalizes into;
+    it requires FC2 rows without padding (a multiple of 128).
+    """
+    if output is not None and fc2_weight.padded_rows != fc2_weight.logical_rows:
+        raise ValueError("an in-place routed MoE output needs unpadded FC2 rows")
     require_flashinfer_routed_mxfp8()
     output = trtllm_fp8_block_scale_routed_moe(
         topk_ids=packed_routing,
@@ -544,6 +578,7 @@ def flashinfer_routed_mxfp8_moe_prequantized(
         fp8_quantization_type=Fp8QuantizationType.MxFp8,
         activation_type=activation_type,
         gemm1_clamp_limit=activation_clamp_limit,
+        output=output,
     )
     return _unwrap_output(output)[:, : fc2_weight.logical_rows]
 
@@ -626,13 +661,10 @@ def flashinfer_routed_mxfp8_moe(
         top_k=selected_routing_map.shape[1],
         activation_type=activation_type,
         activation_clamp_limit=activation_clamp_limit,
+        output=(
+            _in_place_output(out, active_rows, fc2_weight.logical_rows)
+            if fc2_weight.padded_rows == fc2_weight.logical_rows
+            else None
+        ),
     )
-
-    if out is not None:
-        if out.shape[0] < output.shape[0] or out.shape[1:] != output.shape[1:]:
-            raise ValueError(
-                f"output buffer shape {tuple(out.shape)} cannot hold {tuple(output.shape)}"
-            )
-        out[: output.shape[0]].copy_(output)
-        return out
-    return output
+    return _store_output(output, out)

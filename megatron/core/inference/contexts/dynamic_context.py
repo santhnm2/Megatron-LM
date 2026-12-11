@@ -1241,6 +1241,33 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 num_speculative_tokens=self.num_speculative_tokens,
             ).items()
         }
+        # Capture only the graphs this disaggregation role can replay (a PD prefill engine never
+        # holds a decode request). Every step matches the same graph as with the full list; the
+        # bounds above stay those of the full list. `_role_graph_check` keeps both lists so that
+        # an eager step a dropped graph would have covered is reported.
+        full_graph_list = self.cuda_graph_batch_dimensions_list
+        self.cuda_graph_batch_dimensions_list = (
+            CUDAGraphBatchDimensionBuilder.graphs_for_disaggregation_role(
+                full_graph_list,
+                inference_config.disaggregation_role,
+                strict=self.is_hybrid_model,
+                num_speculative_tokens=self.num_speculative_tokens,
+            )
+        )
+        self._role_graph_check: Optional[Tuple[list, list]] = None
+        self._role_graph_check_warned = False
+        if len(self.cuda_graph_batch_dimensions_list) < len(full_graph_list):
+            self._role_graph_check = (full_graph_list, list(self.cuda_graph_batch_dimensions_list))
+            self.cuda_graph_token_counts = sorted(
+                {dims.token_count for dims in self.cuda_graph_batch_dimensions_list}, reverse=True
+            )
+            logging.info(
+                "PD %s engine: capturing %d of %d CUDA graphs (the others serve only steps this "
+                "role never runs)",
+                inference_config.disaggregation_role,
+                len(self.cuda_graph_batch_dimensions_list),
+                len(full_graph_list),
+            )
 
         # Allocate per-step dispatcher buffers upfront so update_metadata never
         # triggers an allocation inside a captured CUDA graph.
@@ -2443,6 +2470,32 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             )
         return self.decode_only_moe_row_bound
 
+    def _check_role_graphs_cover_eager_step(self, batch_dimensions: InferenceBatchDimensions):
+        """Warn (once) if a graph dropped for this disaggregation role would match an eager step.
+
+        `CUDAGraphBatchDimensionBuilder.graphs_for_disaggregation_role` keeps every graph the
+        role's steps can match, so this does not happen; the check makes a step it missed
+        visible instead of silently running eager.
+        """
+        if self._role_graph_check_warned:
+            return
+        match = lambda graphs: CUDAGraphBatchDimensionBuilder.match_graph_config(
+            batch_dimensions,
+            graphs,
+            strict=self.is_hybrid_model,
+            match_ep_token_counts=False,
+            num_speculative_tokens=self.num_speculative_tokens,
+        )
+        full_graphs, role_graphs = self._role_graph_check
+        if match(full_graphs) != match(role_graphs):
+            self._role_graph_check_warned = True
+            logging.warning(
+                "PD %s engine ran a step eager that a CUDA graph dropped for its role would "
+                "cover: %s",
+                self.config.disaggregation_role,
+                batch_dimensions,
+            )
+
     def using_cuda_graph_this_step(self) -> bool:
         """Returns True if cuda graphs are being used for this step."""
         return self._using_cuda_graph_this_step
@@ -3350,11 +3403,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             self.add_dummy_requests_for_cudagraph_capture(construct_graph_dimensions)
         elif is_expert_parallel_dummy_cuda_graph_step:
             self.add_dummy_requests_for_expert_parallel_step(
-                InferenceBatchDimensions(
-                    token_count=self.num_speculative_tokens + 1,
-                    prefill_req_count=0,
-                    decode_req_count=1,
-                )
+                InferenceBatchDimensions.expert_parallel_dummy(self.num_speculative_tokens)
             )
 
         batch_dimensions = InferenceBatchDimensions(
@@ -3387,6 +3436,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             if best_graph.prefill_req_count == 0:
                 best_graph = None
         self._using_cuda_graph_this_step = best_graph is not None
+        if best_graph is None and self._role_graph_check is not None:
+            self._check_role_graphs_cover_eager_step(batch_dimensions)
 
         if construct_graph_dimensions is not None:
             assert self._using_cuda_graph_this_step

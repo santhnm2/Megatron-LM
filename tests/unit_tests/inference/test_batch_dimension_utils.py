@@ -960,3 +960,95 @@ class TestSpeculativeMixedGraphMatching:
 
         expected = decode_slot_per_request if num_speculative_tokens else short_on_decode_slots
         assert matched == expected
+
+
+class TestGraphsForDisaggregationRole:
+    """A PD role captures only the graphs its steps can match, and every step it runs matches
+    the same graph as with the full list."""
+
+    MAX_TOKENS = 8192
+
+    def _graphs(self, tp, max_requests, k, graph_max_tokens, non_decode_graphs=True):
+        graphs, _ = CUDAGraphBatchDimensionBuilder.generate_cuda_graph_batch_dimensions_list(
+            tp_size=tp,
+            num_cuda_graphs=-1,
+            cuda_graph_max_tokens=graph_max_tokens,
+            cuda_graph_mixed_prefill_request_count=16,
+            max_requests=max_requests,
+            max_tokens=self.MAX_TOKENS,
+            max_sequence_length=196608,
+            use_cuda_graphs_for_non_decode_steps=non_decode_graphs,
+            num_speculative_tokens=k,
+        )
+        return graphs
+
+    @staticmethod
+    def _match(dims, graphs, strict, k):
+        return CUDAGraphBatchDimensionBuilder.match_graph_config(
+            dims, graphs, strict=strict, match_ep_token_counts=False, num_speculative_tokens=k
+        )
+
+    @pytest.mark.parametrize("role", [None, "decode"])
+    def test_aggregated_and_decode_engines_keep_every_graph(self, role):
+        """A decode engine also re-prefills evicted requests, which replay prefill and mixed
+        graphs, so it keeps them all."""
+        graphs = self._graphs(tp=4, max_requests=128, k=2, graph_max_tokens=self.MAX_TOKENS)
+        kept = CUDAGraphBatchDimensionBuilder.graphs_for_disaggregation_role(
+            graphs, role, strict=True, num_speculative_tokens=2
+        )
+        assert kept == graphs
+
+    @pytest.mark.parametrize("strict", [True, False])
+    @pytest.mark.parametrize("graph_max", ["all", "half"])
+    @pytest.mark.parametrize("k", [0, 2])
+    @pytest.mark.parametrize("max_requests", [16, 512])
+    @pytest.mark.parametrize("tp", [1, 8])
+    def test_prefill_engine_matches_every_step_as_before(
+        self, tp, max_requests, k, graph_max, strict
+    ):
+        """Every step a PD prefill engine runs (any prefill-only batch up to max_tokens, and an
+        idle EP rank's one-request dummy step) matches the same graph, or none, as with the
+        full list; only decode-only graphs are dropped."""
+        if not strict and k > 0:
+            pytest.skip("speculative decoding always matches strictly")
+        graph_max_tokens = self.MAX_TOKENS if graph_max == "all" else self.MAX_TOKENS // 4
+        graphs = self._graphs(tp, max_requests, k, graph_max_tokens)
+        kept = CUDAGraphBatchDimensionBuilder.graphs_for_disaggregation_role(
+            graphs, "prefill", strict=strict, num_speculative_tokens=k
+        )
+        dropped = [dims for dims in graphs if dims not in kept]
+        assert kept == [dims for dims in graphs if dims in kept]  # order preserved
+        assert dropped and all(dims.prefill_req_count == 0 for dims in dropped)
+        assert sum(dims.prefill_req_count == 0 for dims in kept) == 1
+
+        dummy = InferenceBatchDimensions.expert_parallel_dummy(k)
+        assert self._match(dummy, kept, strict, k) == self._match(dummy, graphs, strict, k)
+        assert self._match(dummy, kept, strict, k) is not None
+
+        # Token and request counts at and next to every graph boundary.
+        token_counts = {1, 2, self.MAX_TOKENS}
+        request_counts = {1, 2, 3, max_requests - 1, max_requests}
+        for dims in graphs:
+            token_counts |= {dims.token_count - 1, dims.token_count, dims.token_count + 1}
+            request_counts |= {dims.prefill_req_count - 1, dims.prefill_req_count}
+            request_counts |= {dims.prefill_req_count + 1}
+        for tokens in sorted(t for t in token_counts if 1 <= t <= self.MAX_TOKENS):
+            for requests in sorted(
+                r for r in request_counts if 1 <= r <= min(tokens, max_requests)
+            ):
+                step = InferenceBatchDimensions(tokens, requests, 0)
+                assert self._match(step, kept, strict, k) == self._match(
+                    step, graphs, strict, k
+                ), step
+
+    def test_prefill_engine_without_non_decode_graphs(self):
+        """With decode-only graphs only, prefill steps are eager either way and the prefill
+        engine keeps just the dummy step's graph."""
+        graphs = self._graphs(
+            tp=4, max_requests=128, k=2, graph_max_tokens=self.MAX_TOKENS, non_decode_graphs=False
+        )
+        kept = CUDAGraphBatchDimensionBuilder.graphs_for_disaggregation_role(
+            graphs, "prefill", strict=True, num_speculative_tokens=2
+        )
+        dummy = InferenceBatchDimensions.expert_parallel_dummy(2)
+        assert kept == [self._match(dummy, graphs, True, 2)]

@@ -156,6 +156,14 @@ class InferenceBatchDimensions:
         return self.prefill_req_count + self.decode_req_count
 
     @staticmethod
+    def expert_parallel_dummy(num_speculative_tokens: int) -> "InferenceBatchDimensions":
+        """Batch dimensions of the dummy step an idle expert-parallel rank runs: one decode
+        request."""
+        return InferenceBatchDimensions(
+            token_count=num_speculative_tokens + 1, prefill_req_count=0, decode_req_count=1
+        )
+
+    @staticmethod
     def adjust_batch_dims_for_expert_parallelism(
         local_batch_dims,
         ep_group: Optional[torch.distributed.ProcessGroup] = None,
@@ -826,6 +834,48 @@ class CUDAGraphBatchDimensionBuilder:
             dims: group_tokens[round_up_to_nearest_multiple(dims.req_count, shard)]
             for dims in decode_buckets
         }
+
+    @staticmethod
+    def graphs_for_disaggregation_role(
+        cuda_graph_batch_dimensions_list: List[InferenceBatchDimensions],
+        role: Optional[str],
+        strict: bool,
+        num_speculative_tokens: int,
+    ) -> List[InferenceBatchDimensions]:
+        """The CUDA graphs an engine with this prefill/decode disaggregation role can replay.
+
+        A prefill engine hands each request off when its prefill completes, so it never holds a
+        decode request: its steps have prefill requests, except the dummy step of an idle
+        expert-parallel rank (one decode request). A step with prefill requests never matches a
+        decode-only graph, so the prefill engine keeps every graph with prefill requests plus
+        the decode-only graph the dummy step matches; every step matches the same graph as
+        with the full list. A decode engine keeps every graph: besides decode-only steps, it
+        re-prefills evicted requests (eviction recovery), which replay the prefill and mixed
+        graphs. Aggregated engines (role None) keep every graph.
+
+        Args:
+            cuda_graph_batch_dimensions_list: Every CUDA graph of the engine's configuration.
+            role: "prefill", "decode", or None (aggregated).
+            strict: Strict matching (hybrid models), as in `match_graph_config`.
+            num_speculative_tokens: Speculative tokens per decode request.
+
+        Returns:
+            The graphs to capture, in the order of the full list.
+        """
+        if role != "prefill":
+            return list(cuda_graph_batch_dimensions_list)
+        dummy_graph = CUDAGraphBatchDimensionBuilder.match_graph_config(
+            InferenceBatchDimensions.expert_parallel_dummy(num_speculative_tokens),
+            cuda_graph_batch_dimensions_list,
+            strict=strict,
+            match_ep_token_counts=False,
+            num_speculative_tokens=num_speculative_tokens,
+        )
+        return [
+            dims
+            for dims in cuda_graph_batch_dimensions_list
+            if dims.prefill_req_count > 0 or dims == dummy_graph
+        ]
 
     @staticmethod
     def match_graph_config(

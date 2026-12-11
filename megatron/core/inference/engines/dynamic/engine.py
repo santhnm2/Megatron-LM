@@ -727,7 +727,7 @@ class DynamicInferenceEngine(
                             context.mtp_metadata.advance_decode_step()
                             for depth in mtp_kv_warmup_depths:
                                 context._mtp_setup_decode_step()
-                                unwrapped.compute_mtp_single_step(
+                                _, draft_logits = unwrapped.compute_mtp_single_step(
                                     hidden_states=torch.zeros(
                                         (batch_dim, 1, model_config.hidden_size),
                                         device=device,
@@ -743,6 +743,17 @@ class DynamicInferenceEngine(
                                     mtp_inference_context=context,
                                     cache_key=controller._mtp_draft_graph_key("mtp_kv", n, depth),
                                 )
+                                # The draft tail after it (greedy drafts of the decode-only
+                                # draft loop) reads its logits buffer. A repeated layer's one
+                                # graph serves every depth after the fused forward.
+                                for graph_depth in (
+                                    [depth]
+                                    if depth is not None
+                                    else range(1, controller.num_mtp_depths)
+                                ):
+                                    controller._mtp_capture_draft_tail(
+                                        context, n, graph_depth + 1, draft_logits
+                                    )
                                 context.mtp_metadata.advance_decode_step()
                             context.mtp_metadata.end_forward()
 
@@ -766,7 +777,11 @@ class DynamicInferenceEngine(
                         controller._mtp_capture_commit_staging(context, n)
                         if controller._mtp_fused_graph_key(n) not in mtp_commit_seen_batch_sizes:
                             mtp_commit_seen_batch_sizes.add(controller._mtp_fused_graph_key(n))
-                            controller._mtp_dummy_fused_forward_fixed(context, unwrapped, n)
+                            _, fused_logits = controller._mtp_dummy_fused_forward_fixed(
+                                context, unwrapped, n
+                            )
+                            # Its draft-0 drafts and the depth-1 inputs (`_mtp_run_draft_tail`).
+                            controller._mtp_capture_draft_tail(context, n, 1, fused_logits)
                         # The GPU metadata of its forward and of the draft depths after it.
                         context._mtp_capture_step_metadata(
                             n,

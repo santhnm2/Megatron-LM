@@ -1244,6 +1244,55 @@ class TestGraphedCommitPass:
         assert torch.equal(graphed[1][0], expected_tokens)
         assert graphed[2].cpu().tolist() == [0 + 2, 3 + 0, 6 + 1, 9]
 
+    @pytest.mark.parametrize("depth", [1, 2], ids=["next-depth-inputs", "last-depth"])
+    def test_captured_draft_tail_takes_each_rows_argmax(self, depth):
+        """The draft tail (greedy drafts of a graphed decode step's draft loop) records each
+        active row's argmax as its draft and, below the last depth, writes the next depth's
+        inputs; padding rows keep their old drafts and get input 0. Its warmup capture replays
+        exactly that for any active count."""
+        controller, model, context = self._setup()
+        P = self.PADDED
+        logits = torch.zeros((P, 1, VOCAB_SIZE), device=DEVICE)
+        base = context.mtp_metadata.staged_base_positions
+        base[:P] = torch.tensor([10, 20, 30, 40], device=DEVICE)
+        controller._stage_mtp_commit_step_inputs(P, P, None)
+        controller._mtp_capture_draft_tail(context, P, depth, logits)
+        assert (P, depth, logits.data_ptr()) in controller._mtp_draft_tail_graphs
+
+        for active, winners in ((3, [5, 0, 7, 9]), (1, [2, 3, 4, 6]), (4, [1, 1, 8, 0])):
+            logits.zero_()
+            logits[torch.arange(P), 0, torch.tensor(winners)] = 1.0
+            controller._stage_mtp_commit_step_inputs(active, P, None)
+            outputs = []
+            for graphed in (True, False):
+                controller._sampled_mtp_tokens_cuda.fill_(-5)
+                controller._mtp_token_ids_buf.fill_(-5)
+                controller._mtp_position_ids_buf.fill_(-5)
+                saved = dict(controller._mtp_draft_tail_graphs)
+                if not graphed:
+                    controller._mtp_draft_tail_graphs.clear()
+                controller._mtp_run_draft_tail(context, P, depth, logits)
+                controller._mtp_draft_tail_graphs.update(saved)
+                outputs.append(
+                    (
+                        controller._sampled_mtp_tokens_cuda[:, :P].clone(),
+                        controller._mtp_token_ids_buf[0, :P].clone(),
+                        controller._mtp_position_ids_buf[0, :P].clone(),
+                    )
+                )
+            for a, b in zip(*outputs):
+                assert torch.equal(a, b), (active, depth)
+            drafts, tokens, positions = outputs[0]
+            expected = [w if r < active else -5 for r, w in enumerate(winners)]
+            assert drafts[depth - 1].tolist() == expected
+            if depth < controller.num_mtp_depths:
+                assert tokens.tolist() == [w if r < active else 0 for r, w in enumerate(winners)]
+                assert positions.tolist() == [
+                    b + depth if r < active else 0 for r, b in enumerate([10, 20, 30, 40])
+                ]
+            else:
+                assert (tokens == -5).all() and (positions == -5).all()
+
     def _eager_commit_on_shared_metadata(
         self, shared_context, req_id, query_len, kv_offset, chunked
     ):

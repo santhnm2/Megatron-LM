@@ -701,6 +701,7 @@ class MTPControllerMixin:
                 nothing.
         """
         self._mtp_commit_staging_graphs: Dict[tuple, Tuple[torch.cuda.CUDAGraph, int]] = {}
+        self._mtp_draft_tail_graphs: Dict[tuple, torch.cuda.CUDAGraph] = {}
         self._mtp_commit_staging_pool = None
         self._mtp_warned_eager_staging = False
         self._mtp_commit_counts = None
@@ -748,7 +749,10 @@ class MTPControllerMixin:
             logger.warning("graphed decode step staged the MTP %s eagerly: %s", what, detail)
 
     # Attributes of the dicts holding this controller's captured MTP graphs.
-    _MTP_CAPTURED_GRAPH_DICTS: Tuple[str, ...] = ("_mtp_commit_staging_graphs",)
+    _MTP_CAPTURED_GRAPH_DICTS: Tuple[str, ...] = (
+        "_mtp_commit_staging_graphs",
+        "_mtp_draft_tail_graphs",
+    )
 
     def _release_captured_mtp_graphs(self) -> None:
         """Reset and drop the MTP graphs captured with `torch.cuda.graph`."""
@@ -761,9 +765,10 @@ class MTPControllerMixin:
     def _clear_mtp_staging_graphs(self) -> None:
         """Drop the captured input-staging graphs, before CUDA-graph warmup (re)captures them:
         a resumed engine may have reallocated the buffers they read."""
-        staging_graphs = getattr(self, "_mtp_commit_staging_graphs", None)
-        if staging_graphs:
-            staging_graphs.clear()
+        for name in ("_mtp_commit_staging_graphs", "_mtp_draft_tail_graphs"):
+            graphs = getattr(self, name, None)
+            if graphs:
+                graphs.clear()
 
     def _stage_mtp_commit_step_inputs(
         self, active_request_count: int, padded_count: int, token_row_indices: Optional[Tensor]
@@ -920,6 +925,60 @@ class MTPControllerMixin:
         ):
             self._mtp_stage_fixed_inputs(context, hidden_states, padded_count, self._sp_enabled)
         self._mtp_commit_staging_graphs[key] = (graph, hidden_states.data_ptr())
+        _MTP_GRAPH_OWNERS.add(self)
+
+    def _mtp_stage_draft_inputs(
+        self, context, padded_count: int, depth: int, logits: Tensor
+    ) -> None:
+        """Greedy drafts of depth `depth - 1` from its logits, and the inputs of depth `depth`.
+
+        The draft of every active request is the argmax of its row of `logits` (greedy
+        drafting); it is recorded in `_sampled_mtp_tokens_cuda[depth - 1]`. Below the last
+        depth, it also becomes depth `depth`'s input token, at position base + depth; padding
+        rows get token and position 0. Counted on the GPU (`_mtp_commit_counts`), so one capture
+        per (padded count, depth, logits buffer) serves every step.
+
+        Args:
+            padded_count (int): Request slots of the draft forwards.
+            depth (int): The depth whose inputs to write (`num_mtp_depths` writes none).
+            logits (Tensor): [>=padded_count, 1, vocab] logits of depth `depth - 1`.
+        """
+        tokens = logits[:padded_count].squeeze(1).argmax(dim=-1)
+        real = torch.arange(padded_count, device=tokens.device) < self._mtp_commit_counts[0]
+        drafts = self._sampled_mtp_tokens_cuda[depth - 1, :padded_count]
+        drafts.copy_(torch.where(real, tokens, drafts))
+        if depth < self.num_mtp_depths:
+            self._mtp_token_ids_buf[0, :padded_count].copy_(torch.where(real, tokens, 0))
+            base = context.mtp_metadata.staged_base_positions[:padded_count]
+            self._mtp_position_ids_buf[0, :padded_count].copy_(torch.where(real, base + depth, 0))
+
+    def _mtp_run_draft_tail(self, context, padded_count: int, depth: int, logits: Tensor) -> None:
+        """`_mtp_stage_draft_inputs`, replayed from its warmup capture when there is one."""
+        graph = self._mtp_draft_tail_graphs.get((padded_count, depth, logits.data_ptr()))
+        if graph is not None:
+            graph.replay()
+            return
+        self._warn_eager_mtp_staging("draft tail", (padded_count, depth))
+        self._mtp_stage_draft_inputs(context, padded_count, depth, logits)
+
+    def _mtp_capture_draft_tail(
+        self, context, padded_count: int, depth: int, logits: Tensor
+    ) -> None:
+        """Capture `_mtp_stage_draft_inputs` on the output buffer `logits` of a captured MTP
+        graph (CUDA-graph warmup). It holds no collective."""
+        key = (padded_count, depth, logits.data_ptr())
+        if self._mtp_commit_counts is None or key in self._mtp_draft_tail_graphs:
+            return
+        self._mtp_stage_draft_inputs(context, padded_count, depth, logits)
+        if self._mtp_commit_staging_pool is None:
+            self._mtp_commit_staging_pool = torch.cuda.graph_pool_handle()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(
+            graph, pool=self._mtp_commit_staging_pool, capture_error_mode="thread_local"
+        ):
+            self._mtp_stage_draft_inputs(context, padded_count, depth, logits)
+        self._mtp_draft_tail_graphs[key] = graph
         _MTP_GRAPH_OWNERS.add(self)
 
     @staticmethod
@@ -1832,8 +1891,20 @@ class MTPControllerMixin:
                     device=hidden_states.device,
                 )
 
+        # Graphed decode steps with greedy drafts keep the draft loop's own GPU work in captured
+        # graphs: each depth's argmax and the next depth's inputs (`_mtp_run_draft_tail`). The
+        # draft is the argmax of the logits whatever the sampling backend (an all-greedy batch's
+        # sampler takes the same argmax), so no sampler is graphed.
+        draft_tail = (
+            mtp_fixed_layout
+            and self._mtp_resolved_padded_count is not None
+            and self._mtp_greedy_drafts()
+            and not self.model_is_pipeline_parallel
+        )
         # Start with the freshly sampled base token.
-        next_token_ids = self._sampled_tokens_cuda[:active_request_count].clone()
+        next_token_ids = (
+            None if draft_tail else self._sampled_tokens_cuda[:active_request_count].clone()
+        )
         current_hidden = None
         if has_mtp and not mtp_kv_cache_on:
             # Decoder hidden states at last accepted positions: [active_request_count, 1, H],
@@ -1848,9 +1919,11 @@ class MTPControllerMixin:
         token_ids_buf = self._mtp_token_ids_buf[:, :padded_count]
         position_ids_buf = self._mtp_position_ids_buf[:, :padded_count]
 
-        # Zero-fill padding slots so the embedding layer never sees out-of-range IDs.
-        token_ids_buf[0, active_request_count:] = 0
-        position_ids_buf[0, active_request_count:] = 0
+        # Zero-fill padding slots so the embedding layer never sees out-of-range IDs. (The draft
+        # tail writes every slot of a draft depth's inputs.)
+        if not draft_tail:
+            token_ids_buf[0, active_request_count:] = 0
+            position_ids_buf[0, active_request_count:] = 0
 
         nvtx_range_pop("mtp-spec-decoding/serial-mtp-init")
 
@@ -1886,8 +1959,9 @@ class MTPControllerMixin:
         for depth in range(self.num_mtp_depths):
             nvtx_range_push(f"mtp-spec-decoding/depth-{depth}")
 
-            token_ids_buf[0, :active_request_count] = next_token_ids
-            position_ids_buf[0, :active_request_count] = base_position + depth
+            if not draft_tail:
+                token_ids_buf[0, :active_request_count] = next_token_ids
+                position_ids_buf[0, :active_request_count] = base_position + depth
 
             mtp_logits_2d = None
             if has_mtp:
@@ -1897,6 +1971,9 @@ class MTPControllerMixin:
                     # Depth 0 ran inside the fused forward.
                     current_hidden, mtp_logits = fused_hidden, fused_logits
                 else:
+                    if draft_tail:
+                        # The previous depth's drafts and this depth's inputs.
+                        self._mtp_run_draft_tail(context, padded_count, depth, mtp_logits)
                     if mtp_kv_cache_on and mtp_fixed_layout:
                         # The fused forward staged the active count on the GPU: the draft
                         # metadata replays as one captured graph.
@@ -1919,6 +1996,10 @@ class MTPControllerMixin:
                 if mtp_kv_cache_on:
                     context.mtp_metadata.advance_decode_step()
                 nvtx_range_pop(f"mtp-spec-decoding/depth-{depth}/forward")
+                if draft_tail:
+                    # Its drafts are taken by the next depth's (or the final) draft tail.
+                    nvtx_range_pop(f"mtp-spec-decoding/depth-{depth}")
+                    continue
 
                 # Strip padding from logits only. Hidden states stay padded+SP
                 # between depths to avoid redundant gather/scatter round-trips.
@@ -1958,6 +2039,10 @@ class MTPControllerMixin:
             # Use sampled token as input for the next depth.
             next_token_ids = spec_tokens
             nvtx_range_pop(f"mtp-spec-decoding/depth-{depth}")
+
+        if draft_tail and self.num_mtp_depths > 0:
+            # The last depth's drafts.
+            self._mtp_run_draft_tail(context, padded_count, self.num_mtp_depths, mtp_logits)
 
         # Rejection-sampling verification of these drafts looks their rows up by request id.
         # The dropped chunked-prefill row (drafted from masked logits) is not recorded.

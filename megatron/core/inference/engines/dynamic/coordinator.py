@@ -3,17 +3,23 @@
 import asyncio
 import logging
 import multiprocessing
-import socket
 import time
 from typing import Dict, List, Optional
 
 import torch
 
+from megatron.core.inference.bind_address import (
+    advertised_endpoint,
+    advertised_host,
+    exposed_bind_host_warning,
+    resolve_bind_host,
+)
 from megatron.core.inference.config import KVCacheManagementMode, MediaCacheCoordinatorPolicy
 from megatron.core.inference.data_parallel_inference_coordinator import (
     CoordinatorState,
     DataParallelInferenceCoordinator,
 )
+from megatron.core.inference.disaggregation.handoff_wire_protocol import unpack_handoff_prompt
 from megatron.core.inference.headers import Headers, UnknownHeaderError
 from megatron.core.inference.inference_request import (
     PREFIX_EXPANDED_TOKEN_COUNT_FIELD,
@@ -25,8 +31,10 @@ from megatron.core.inference.inference_request import (
     RequestPayloadStageResult,
     Status,
     merge_multimodal_data,
+    normalize_media_cache_keychain,
     resolve_multimodal_data_for_engine,
 )
+from megatron.core.inference.media_preprocessing import get_media_token_ids
 from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.inference.utils import await_process_call
 from megatron.core.utils import (
@@ -134,12 +142,6 @@ class CoordinatorMixin:
     # Set only on the rank that spawns the coordinator process.
     inference_coordinator_process: Optional[multiprocessing.process.BaseProcess] = None
 
-    # Debug check (MCORE_INFERENCE_VALIDATE_EP_STEPS=1): every EP consensus round also compares the
-    # base forwards and MTP phases each peer issued since its engine loop started. They must match,
-    # because peers run one step's collectives per loop iteration. Set at engine loop start.
-    _validate_ep_steps: bool = False
-    _ep_passes_at_loop_start: tuple[int, int] = (0, 0)
-
     @internal_api
     async def start_listening_to_data_parallel_coordinator(
         self,
@@ -184,9 +186,12 @@ class CoordinatorMixin:
             launch_inference_coordinator (bool, optional): If True, the global rank 0
                 process will spawn and manage the `InferenceCoordinator`
                 process. Defaults to True.
-            hostname (str | None): Hostname or IP address to use for ZMQ socket binding.
-                If None, defaults to `socket.gethostname()`. Should be set to a routable
-                address in multi-node settings where gethostname() may return 127.0.0.1.
+            hostname (str | None): Address to bind the coordinator and engine ZMQ sockets to.
+                If None, uses the engine's `coordinator_host` (loopback by default), which only
+                accepts connections from the same machine. Set it to ``0.0.0.0`` for
+                multi-node inference; the addresses handed to peers then use this machine's
+                hostname. Only use ``0.0.0.0`` on an isolated or secure network: the sockets
+                have no authentication or encryption. See `megatron.core.inference.bind_address`.
 
         Returns:
             inference_coordinator_addresss (str): The network address of the central
@@ -228,7 +233,12 @@ class CoordinatorMixin:
         self.is_mp_coordinator = tp_rank == 0 and pp_rank == 0
         self.is_dp_coordinator = (dp_rank == 0) and self.is_mp_coordinator
 
-        local_ip = hostname or socket.gethostname()
+        # Every socket below, and the coordinator process, binds to this address.
+        hostname = resolve_bind_host(hostname or getattr(self, "coordinator_host", None))
+        local_ip = advertised_host(hostname)
+        exposed_warning = exposed_bind_host_warning(hostname)
+        if exposed_warning is not None and torch.distributed.get_rank() == 0:
+            logger.warning(exposed_warning)
 
         coordinator_initial_state = (
             CoordinatorState.SUSPENDED
@@ -246,6 +256,22 @@ class CoordinatorMixin:
             deterministic_mode = torch.are_deterministic_algorithms_enabled()
             dp_pipe, dp_process_pipe = spawn_context.Pipe()
             coordinator_ready_event = spawn_context.Event()
+            wrapper = self.controller.inference_wrapped_model
+            prompt_config = getattr(wrapper, "multimodal_prompt_config", None)
+            expandable_token_ids = (
+                get_media_token_ids(
+                    self.controller.tokenizer,
+                    prompt_config,
+                    [
+                        modality
+                        for modality in ("image", "video")
+                        if getattr(wrapper, f"supports_{modality}", False)
+                    ],
+                )
+                if prompt_config is not None
+                else set()
+            )
+
             self.inference_coordinator_process = spawn_context.Process(
                 target=DataParallelInferenceCoordinator.entrypoint,
                 kwargs={
@@ -277,6 +303,7 @@ class CoordinatorMixin:
                     "hostname": hostname,
                     "disaggregated": disagg_config is not None,
                     "initial_state": coordinator_initial_state,
+                    "expandable_token_ids": expandable_token_ids,
                 },
             )
             self.inference_coordinator_process.start()
@@ -310,8 +337,10 @@ class CoordinatorMixin:
         # Find available ports for MP and bind to them.
         if self.is_mp_coordinator:
             mp_req_sock = dp_replica_mp_request_broadcast.create_publisher(self.zmq_context)
-            mp_req_sock.bind_to_random_port(f"tcp://{local_ip}")
-            mp_req_addr = mp_req_sock.getsockopt_string(zmq.LAST_ENDPOINT)
+            mp_req_sock.bind_to_random_port(f"tcp://{hostname}")
+            mp_req_addr = advertised_endpoint(
+                mp_req_sock.getsockopt_string(zmq.LAST_ENDPOINT), hostname
+            )
         else:
             mp_req_addr = None
 
@@ -798,14 +827,22 @@ class CoordinatorMixin:
                 nvtx_range_push(nvtx_range)
                 try:
                     prompt = msgpack.unpackb(message[1], raw=False)
-                    media_cache_key = (
-                        media_meta.get("media_cache_key") if isinstance(media_meta, dict) else None
-                    )
+                    try:
+                        media_hash_keychain = normalize_media_cache_keychain(
+                            media_meta.get("media_hash_keychain")
+                            if isinstance(media_meta, dict)
+                            else None
+                        )
+                    except ValueError as error:
+                        self._fail_submission(
+                            request_id, SamplingParams.deserialize(sampling_params), error
+                        )
+                        continue
                     media_modality = (
                         media_meta.get("modality") if isinstance(media_meta, dict) else None
                     )
                     cached_vision_entry = self._get_cached_vision_entry(
-                        media_cache_key, media_modality
+                        media_hash_keychain, media_modality
                     )
                     if cached_vision_entry is None:
                         media_payload = msgpack.unpackb(message[2], raw=False)
@@ -836,7 +873,7 @@ class CoordinatorMixin:
                 try:
                     if cached_vision_entry is not None:
                         vlm_kwargs = {
-                            "media_cache_key": media_cache_key,
+                            "media_hash_keychain": media_hash_keychain,
                             "media_tokens_preexpanded": bool(
                                 media_meta.get("media_tokens_preexpanded", False)
                             ),
@@ -885,7 +922,8 @@ class CoordinatorMixin:
                 request_id, sampling_params, kv_meta = data[1:]
                 nvtx_range_push("add_request_with_kv_handoff")
                 try:
-                    prompt = msgpack.unpackb(message[1], raw=False)
+                    # Raw int64 token bytes -> CPU tensor, without a Python int per token.
+                    prompt = unpack_handoff_prompt(message[1])
                     src_block_ids = msgpack.unpackb(message[2], raw=False)
                     offload_params = (
                         msgpack.unpackb(message[3], raw=False) if len(message) > 3 else None
@@ -1124,40 +1162,20 @@ class CoordinatorMixin:
         # When all ranks receive the signal, global consensus will be -1 and we can process.
 
         if self.tp_ep_world_size > 1:
-            values = [local_work, consensus_val]
-            if self._validate_ep_steps:
-                base, mtp = self._ep_passes_since_loop_start()
-                # Max of the negated counts gives the minimum across peers.
-                values += [base, -base, mtp, -mtp]
             # Note that it is important to use a non-blocking asyncio-friendly all-reduce here.
             # The user may have other tasks running in the event loop that need to be serviced.
             # Do not using a torch.distributed blocking all-reduce here using nccl/gloo.
             # We have tried that and it blocks the event loop in megatron-rl.
-            reduced = await self.expert_parallel_zmq_communicator.all_reduce_max(
-                *values, async_op=(not self.use_synchronous_zmq_collectives)
+            global_work, global_consensus = (
+                await self.expert_parallel_zmq_communicator.all_reduce_max(
+                    local_work, consensus_val, async_op=(not self.use_synchronous_zmq_collectives)
+                )
             )
-            global_work, global_consensus = reduced[0], reduced[1]
-            if self._validate_ep_steps:
-                max_base, neg_min_base, max_mtp, neg_min_mtp = reduced[2:]
-                if max_base != -neg_min_base or max_mtp != -neg_min_mtp:
-                    raise RuntimeError(
-                        "Expert-parallel peers issued different forward passes since their "
-                        f"engine loops started: base forwards {-neg_min_base}..{max_base}, "
-                        f"MTP phases {-neg_min_mtp}..{max_mtp} (this rank: {base}, {mtp})"
-                    )
         else:
             global_work, global_consensus = local_work, consensus_val
 
         nvtx_range_pop("_ep_establish_consensus")
         return global_work, global_consensus == -1
-
-    def _ep_passes_since_loop_start(self) -> tuple[int, int]:
-        """Base forwards and MTP phases issued since the engine loop started."""
-        base_start, mtp_start = self._ep_passes_at_loop_start
-        return (
-            self.controller._ep_base_passes - base_start,
-            self.controller._ep_mtp_passes - mtp_start,
-        )
 
     async def _world_barrier(self):
         """World-wide ZMQ all-reduce barrier for global rank consensus.

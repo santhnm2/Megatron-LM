@@ -4,10 +4,63 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict
+import array
+from typing import Any, Dict, List, Union
+
+import torch
+
+try:
+    import msgpack
+except ImportError:
+    msgpack = None
 
 _NIXL_AGENT_NAME = "agent_name"
 _NIXL_AGENT_METADATA = "agent_metadata_b64"
+
+
+def pack_handoff_prompt(prompt: Union[str, List[int], torch.Tensor]) -> bytes:
+    """Pack the prompt frame of a KV handoff (decode request) as raw int64 token bytes.
+
+    A msgpack token list costs one Python int per token to unpack on the decode engine, plus a
+    tensor build from that list (about 2 ms for a 22K-token prompt, on the arrival path of
+    every request). Raw bytes rebuild the tensor with a single copy (see
+    :func:`unpack_handoff_prompt`). The bytes are in native byte order, which the client and
+    engine share. A string prompt keeps its msgpack string form.
+
+    Args:
+        prompt: Token IDs (a list or a tensor), or a string.
+
+    Returns:
+        bytes: The msgpack-encoded frame.
+    """
+    if isinstance(prompt, torch.Tensor):
+        payload = prompt.detach().to(device="cpu", dtype=torch.int64).contiguous().numpy().tobytes()
+    elif isinstance(prompt, str):
+        payload = prompt
+    else:
+        payload = array.array("q", prompt).tobytes()
+    return msgpack.packb(payload, use_bin_type=True)
+
+
+def unpack_handoff_prompt(frame: bytes) -> Union[str, List[int], torch.Tensor]:
+    """Unpack a KV-handoff prompt frame.
+
+    Raw token bytes (:func:`pack_handoff_prompt`) become a CPU int64 tensor. Frames from
+    control planes that still send a msgpack token list (or a string) are returned as is.
+
+    Args:
+        frame: The msgpack-encoded prompt frame.
+
+    Returns:
+        The prompt: a CPU int64 tensor for raw token bytes, otherwise the decoded object.
+    """
+    prompt = msgpack.unpackb(frame, raw=False)
+    if isinstance(prompt, (bytes, bytearray)):
+        if not prompt:
+            return torch.empty(0, dtype=torch.int64)  # frombuffer rejects an empty buffer
+        # bytearray: torch.frombuffer needs a writable buffer.
+        return torch.frombuffer(bytearray(prompt), dtype=torch.int64)
+    return prompt
 
 
 def strip_registered_nixl_agent_metadata(value: Any) -> Any:

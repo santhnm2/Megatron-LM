@@ -2,13 +2,14 @@
 
 """Imported prefix reuse and speculative decode continuation on real engines."""
 
+from dataclasses import replace
 from unittest import mock
 
 import pytest
 import torch
 import torch.distributed as dist
 
-from megatron.core.inference.config import PrefixCachingEvictionPolicy
+from megatron.core.inference.config import AsyncScheduleMode, PrefixCachingEvictionPolicy
 from megatron.core.inference.disaggregation.mtp_draft_handoff import (
     MTP_DRAFT_Q_KEY,
     MTP_DRAFT_SAMPLE_METHOD_KEY,
@@ -240,3 +241,284 @@ def test_sampled_mtp_handoff_verifies_first_drafts_with_transferred_q(transport_
             engine._poll_pending_kv_pushes()
             engine.release_handoff_blocks(101)
             assert_released(engine)
+
+
+@torch.inference_mode()
+def test_imports_during_steady_decode_stay_on_the_fused_graph(transport_world):
+    """A decode engine with CUDA graphs keeps every decode step, including an imported
+    request's first one (which verifies the prefill engine's drafts), on the fixed-shape fused
+    commit + draft-0 graph.
+
+    Request 101 is imported and decodes for a few steps; request 102 is imported while 101 is
+    still decoding. Every decode step must replay the ("mtp_commit_d0", n) graph, never the
+    varlen fused forward, and the outputs must match a collocated run. The prefill engine's
+    steps take the varlen layout.
+    """
+    depth = 2
+    config = disagg_config(
+        num_speculative_tokens=depth,
+        mtp_use_repeated_layer=True,
+        num_cuda_graphs=4,
+        force_build_cuda_graphs=True,
+    )
+    prompts = {101: prompt(31), 102: [5 + (index * 11) % 79 for index in range(27)]}
+    weights, expected_101 = collocated_reference(config, prompts[101], sampling(12))
+    with real_engine(
+        replace(config, num_cuda_graphs=None, force_build_cuda_graphs=False), weights=weights
+    ) as reference:
+        expected_102 = list(
+            run_to_completion(
+                reference, reference.add_request(102, prompts[102], sampling(12))
+            ).generated_tokens
+        )
+    expected = {101: expected_101, 102: expected_102}
+    source = dist.get_rank() % 2 == 0
+    with real_engine(
+        config, role="prefill" if source else "decode", backend="nccl", weights=weights
+    ) as engine:
+        assert engine.context.enable_mtp_kv_cache
+        controller = engine.controller
+        calls = {"fixed": 0, "varlen": 0}
+        for name in ("_mtp_fused_forward_fixed", "_mtp_fused_forward_varlen"):
+            real = getattr(controller, name)
+
+            def counted(*args, _real=real, _key=name.rsplit("_", 1)[1], **kwargs):
+                calls[_key] += 1
+                return _real(*args, **kwargs)
+
+            setattr(controller, name, counted)
+
+        handoffs = {}
+        if source:
+            for request_id in (101, 102):
+                request = run_to_completion(
+                    engine,
+                    engine.add_request(
+                        request_id, prompts[request_id], sampling(1, do_kv_handoff=True)
+                    ),
+                )
+                handoffs[request_id] = snapshot_source(engine, request, request_id)
+            # Prefill steps take the varlen fused forward.
+            assert calls["varlen"] > 0 and calls["fixed"] == 0
+        peer = exchange(handoffs if source else None, transport_world)
+        if not source:
+            handoffs = peer
+
+        steps = []
+
+        def step():
+            before = dict(calls)
+            active = engine.context.request_ids[: engine.context.total_request_count].tolist()
+            engine.step_modern()
+            steps.append(
+                (
+                    tuple(active),
+                    calls["fixed"] - before["fixed"],
+                    calls["varlen"] - before["varlen"],
+                )
+            )
+
+        futures = {}
+        for request_id in (101, 102):
+            metadata, state = handoffs[request_id]
+            pending, future = complete_transfer(
+                engine,
+                metadata,
+                prompts[request_id],
+                sampling(12),
+                transport_world,
+                request_id=request_id,
+            )
+            if source:
+                # Settle this push before the next one; `complete_transfer` checks the newest.
+                assert engine._poll_pending_kv_pushes() == 1
+            else:
+                assert_import_equal(engine, pending, state, len(prompts[request_id]))
+                admit_import(engine)
+                futures[request_id] = future
+                if request_id == 101:
+                    # Steady decode before the next import arrives.
+                    for _ in range(3):
+                        step()
+        if not source:
+            for _ in range(256):
+                if all(future.done() for future in futures.values()):
+                    break
+                step()
+            for request_id, future in futures.items():
+                result = future.result()
+                assert list(result.generated_tokens) == expected[request_id], request_id
+                lengths = result.acceptance_step_lengths
+                assert lengths[0] == 1 and sum(lengths) == len(result.generated_tokens)
+            decode_steps = [s for s in steps if s[0]]
+            assert decode_steps
+            assert all(fixed == 1 and varlen == 0 for _, fixed, varlen in decode_steps), steps
+            # The step after 102's admission ran with both requests on the fused graph.
+            assert any(set(active) == {101, 102} for active, _, _ in decode_steps)
+            accepted = sum(
+                sum(futures[r].result().acceptance_step_lengths)
+                - len(futures[r].result().acceptance_step_lengths)
+                for r in futures
+            )
+            print(
+                "DISAGG_FUSED_STATS",
+                dict(
+                    decode_steps=len(decode_steps),
+                    fixed=calls["fixed"],
+                    varlen=calls["varlen"],
+                    accepted_drafts=accepted,
+                ),
+            )
+            assert_released(engine)
+        dist.barrier(group=transport_world)
+        if source:
+            for request_id in (101, 102):
+                engine.release_handoff_blocks(request_id)
+            assert_released(engine)
+
+
+def _decode_with_import_mid_overlap(engine, handoffs, prompts, transport_world, *, inline):
+    """Import 101 into an idle engine, decode it, then import 102 while a forward is pending.
+
+    `inline` admits 102 inside the overlapped step (the default ordering); otherwise the step
+    that admits it is forced to the no-overlap ordering, the admission point used before.
+    Returns each request's tokens, MTP step lengths and log-probs (decode rank only).
+    """
+    source = dist.get_rank() % 2 == 0
+    futures = {}
+    for request_id in (101, 102):
+        metadata, state = handoffs[request_id]
+        pending, future = complete_transfer(
+            engine,
+            metadata,
+            prompts[request_id],
+            sampling(24, return_log_probs=True, skip_prompt_log_probs=True),
+            transport_world,
+            request_id=request_id,
+        )
+        if source:
+            assert engine._poll_pending_kv_pushes() == 1
+            continue
+        assert_import_equal(engine, pending, state, len(prompts[request_id]))
+        futures[request_id] = future
+        if request_id == 101:
+            # No pending forward: the import is admitted directly; then steady decode.
+            admit_import(engine)
+            for _ in range(2):
+                engine.step_modern()
+            assert engine.controller._async_sched_forward.is_valid
+            continue
+        assert engine.controller._async_sched_forward.is_valid
+        assert engine._poll_pending_kv_imports() == 1
+        before = (
+            engine._async_overlap_steps,
+            engine._async_no_overlap_steps,
+            engine._async_overlap_import_admissions,
+        )
+        if inline:
+            engine.step_modern()
+        else:
+            with mock.patch.object(engine, "_should_run_async_sched_overlap", return_value=False):
+                engine.step_modern()
+        after = (
+            engine._async_overlap_steps,
+            engine._async_no_overlap_steps,
+            engine._async_overlap_import_admissions,
+        )
+        assert [b - a for a, b in zip(before, after)] == ([1, 0, 1] if inline else [0, 1, 0])
+        assert not engine._pending_kv_imports
+        active = engine.context.request_ids[: engine.context.total_request_count].tolist()
+        assert sorted(active) == [101, 102]
+    if source:
+        dist.barrier(group=transport_world)
+        for request_id in (101, 102):
+            engine.release_handoff_blocks(request_id)
+        assert_released(engine)
+        return None
+    results = {}
+    for request_id, future in futures.items():
+        result = run_to_completion(engine, future)
+        results[request_id] = (
+            list(result.generated_tokens),
+            list(result.acceptance_step_lengths),
+            list(result.generated_log_probs or []),
+        )
+    assert_released(engine)
+    dist.barrier(group=transport_world)
+    return results
+
+
+@pytest.mark.parametrize(
+    "depth, mtp_kv, graphs",
+    [
+        pytest.param(0, False, False, id="no-mtp"),
+        pytest.param(2, False, False, id="mtp-depth-two"),
+        pytest.param(2, True, False, id="mtp-kv-depth-two"),
+        pytest.param(2, True, True, id="mtp-kv-fused-graph"),
+    ],
+)
+@torch.inference_mode()
+def test_import_joins_the_async_overlap_step(transport_world, depth, mtp_kv, graphs):
+    """Under async scheduling, an import that completes while the decode engine has a forward
+    pending joins the overlapped step as a trailing row of the successor forward.
+
+    Both requests' outputs match a collocated run, and match bitwise (tokens, MTP acceptance
+    step lengths, log-probs) a run that admits the same import through the no-overlap step:
+    the successor forward has the same rows in the same order either way.
+    """
+    config = disagg_config(
+        num_speculative_tokens=depth,
+        mtp_use_repeated_layer=mtp_kv,
+        async_sched_mode=AsyncScheduleMode.ASYNC,
+        **(dict(num_cuda_graphs=4, force_build_cuda_graphs=True) if graphs else {}),
+    )
+    reference_config = replace(config, async_sched_mode=AsyncScheduleMode.LEGACY)
+    prompts = {101: prompt(31), 102: [5 + (index * 11) % 79 for index in range(27)]}
+    weights, expected_101 = collocated_reference(reference_config, prompts[101], sampling(24))
+    with real_engine(
+        replace(reference_config, num_cuda_graphs=None, force_build_cuda_graphs=False),
+        weights=weights,
+    ) as reference:
+        expected_102 = list(
+            run_to_completion(
+                reference, reference.add_request(102, prompts[102], sampling(24))
+            ).generated_tokens
+        )
+    expected = {101: expected_101, 102: expected_102}
+    source = dist.get_rank() % 2 == 0
+    with real_engine(
+        config, role="prefill" if source else "decode", backend="nccl", weights=weights
+    ) as engine:
+        assert engine.context.enable_mtp_kv_cache == mtp_kv
+        runs = {}
+        for inline in (True, False):
+            handoffs = {}
+            if source:
+                for request_id in (101, 102):
+                    request = run_to_completion(
+                        engine,
+                        engine.add_request(
+                            request_id,
+                            prompts[request_id],
+                            sampling(
+                                1,
+                                do_kv_handoff=True,
+                                return_log_probs=True,
+                                skip_prompt_log_probs=True,
+                            ),
+                        ),
+                    )
+                    handoffs[request_id] = snapshot_source(engine, request, request_id)
+            peer = exchange(handoffs if source else None, transport_world)
+            if not source:
+                handoffs = peer
+            runs[inline] = _decode_with_import_mid_overlap(
+                engine, handoffs, prompts, transport_world, inline=inline
+            )
+        if not source:
+            for request_id in (101, 102):
+                tokens, lengths, _ = runs[True][request_id]
+                assert tokens == expected[request_id], request_id
+                if depth:
+                    assert lengths[0] == 1 and sum(lengths) == len(tokens)
+            assert runs[True] == runs[False]

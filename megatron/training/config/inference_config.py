@@ -245,8 +245,9 @@ class InferenceSetupConfig:
     more readily as the fleet becomes lopsided. Dimensionless and not capped at 1."""
 
     inference_dynamic_batching_prefix_cache_ttl_seconds: float = 300.0
-    """How long the coordinator assumes an engine still holds a block it routed there. It never
-    observes evictions, so entries untouched for this long are dropped rather than kept forever."""
+    """How long the coordinator assumes an engine still holds routed prefix blocks or media items.
+    It never observes evictions, so stale prefix entries are pruned on prefix updates and stale
+    media-engine assignments on media updates."""
 
     inference_dynamic_batching_media_cache_coordinator_policy: Literal[
         "affinity", "load_balanced"
@@ -283,6 +284,14 @@ class InferenceSetupConfig:
     """Use synchronous ZMQ collectives for inference. Helps in reducing performance variability for
     MoEs."""
 
+    coordinator_host: str | None = None
+    """Address that the inference coordinator and the engine ranks' own ZMQ sockets bind to. None
+    binds ``127.0.0.1`` (loopback), which only accepts connections from the same machine.
+    Multi-node inference or RL must set this to a wider address, typically ``0.0.0.0`` (every
+    interface); peers are then given this machine's hostname. The sockets have no authentication
+    or encryption, so only use ``0.0.0.0`` on an isolated or secure network. The HTTP frontend
+    has its own address (``--host``)."""
+
     inference_shards: str | None = None
     """Partition the world using comma-separated ``key=value`` fields per shard, with
     shards separated by ``+`` or ``;``. Keys are ``tp``, ``pp``, ``ep``, ``expt_tp``,
@@ -296,6 +305,11 @@ class InferenceSetupConfig:
 
     disagg_kv_transport_backend: Literal["nixl", "nccl"] = "nixl"
     """Backend for native disaggregated KV and recurrent-state transfers."""
+
+    disagg_kv_transfer_fabric_memory: bool | None = None
+    """Allocate the disaggregated transfer buffers as CUDA VMM memory with FABRIC handles,
+    so NIXL reads between nodes of one NVLink domain use NVLink. ``None`` enables it when
+    the GPU supports FABRIC handles and an IMEX channel is visible."""
 
     # ---------------- Mamba inference state dtypes ----------------
     # NOTE: These are provided on the CLI as strings ("bf16"/"fp16"/"fp32") but are mapped to the
@@ -338,10 +352,6 @@ class InferenceSetupConfig:
             if not self.inference_dynamic_batching or self.use_legacy_static_engine:
                 raise ValueError(
                     "Shortcut MoE overlap requires dynamic batching without the legacy static engine"
-                )
-            if self.num_speculative_tokens:
-                raise ValueError(
-                    "Shortcut MoE overlap with speculative decoding requires further testing"
                 )
 
         mode = self.kv_cache_management_mode
@@ -399,6 +409,7 @@ class InferenceSetupConfig:
         Returns:
             A fully-populated runtime ``InferenceConfig``.
         """
+        from megatron.core.inference.bind_address import resolve_bind_host
         from megatron.core.inference.config import (
             AsyncScheduleMode,
             CudaGraphSizingDistribution,
@@ -512,6 +523,7 @@ class InferenceSetupConfig:
                 else None
             ),
             kv_transport_backend=self.disagg_kv_transport_backend,
+            kv_transfer_fabric_memory=self.disagg_kv_transfer_fabric_memory,
             metrics_writer=metrics_writer,
             logging_step_interval=self.inference_logging_step_interval,
             num_speculative_tokens=self.num_speculative_tokens,
@@ -522,6 +534,7 @@ class InferenceSetupConfig:
             use_synchronous_zmq_collectives=self.inference_use_synchronous_zmq_collectives,
             dsa_backend=self.inference_dynamic_batching_dsa_backend,
             dsa_indexer_key_dtype=self.inference_dynamic_batching_dsa_indexer_key_dtype,
+            coordinator_host=resolve_bind_host(self.coordinator_host),
             sampling_backend=self.inference_dynamic_batching_sampling_backend,
             offset_sampling_seed_by_dp_rank=self.offset_sampling_seed_by_dp_rank,
             async_sched_mode=AsyncScheduleMode(self.inference_dynamic_batching_async_sched_mode),

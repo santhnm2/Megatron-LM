@@ -28,6 +28,7 @@ from megatron.core.inference.disaggregation.handoff_ownership import (
     HandoffClaimStatus,
     HandoffOwnership,
 )
+from megatron.core.inference.disaggregation.handoff_wire_protocol import unpack_handoff_prompt
 from megatron.core.inference.engines.async_zmq_communicator import AsyncZMQCommunicator
 from megatron.core.inference.engines.dynamic.coordinator import _engine_reply_frames
 from megatron.core.inference.engines.dynamic_engine import (
@@ -242,7 +243,7 @@ def test_kv_handoff_round_trip_keeps_prompt_in_its_own_frame(native_disaggregati
     assert len(metadata) == 4, "only constant-size fields belong in the metadata frame"
     assert metadata[1] == request_id
     assert metadata[3] == kv_meta
-    assert msgpack.unpackb(frames[1], raw=False) == prompt_tokens
+    assert unpack_handoff_prompt(frames[1]).tolist() == prompt_tokens
     assert msgpack.unpackb(frames[2], raw=False) == src_block_ids
 
     # --- coordinator side: route it ---
@@ -287,7 +288,7 @@ def test_kv_handoff_round_trip_keeps_prompt_in_its_own_frame(native_disaggregati
     assert coordinator._pending_counts[0] == 1
 
     # --- engine side: the bodies are decoded here, for the first time ---
-    assert msgpack.unpackb(out_frames[1], raw=False) == prompt_tokens
+    assert unpack_handoff_prompt(out_frames[1]).tolist() == prompt_tokens
     assert msgpack.unpackb(out_frames[2], raw=False) == src_block_ids
 
 
@@ -408,6 +409,7 @@ class DummyController:
 
     def __init__(self):
         self.tokenizer = DummyTokenizer()
+        self.inference_wrapped_model = None
 
     def dummy_forward(self):
         pass
@@ -446,6 +448,10 @@ class DummyEngine(DynamicInferenceEngine):
 
         self.step_start_event = unittest.mock.MagicMock()
         self.step_end_event = unittest.mock.MagicMock()
+        self._step_timing_events = [
+            (unittest.mock.MagicMock(), unittest.mock.MagicMock()) for _ in range(2)
+        ]
+        self._timed_steps = [None, None]
 
         # ZMQ-based world barrier (async-friendly, no NCCL).
         self.zmq_context = zmq.Context()
@@ -775,6 +781,33 @@ class TestCoordinator:
             await asyncio.wait_for(test_case_communicator.all_reduce_max(1), timeout=30.0)
         finally:
             await cleanup_engine(engine, client)
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(not HAVE_ZMQ, reason="pyzmq is required for this test")
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "hostname, expect_warning", [(None, False), ("127.0.0.1", False), ("0.0.0.0", True)]
+    )
+    async def test_engine_warns_when_bound_beyond_loopback(
+        self, initialize_model_parallel, coordinator, caplog, hostname, expect_warning
+    ):
+        """Binding beyond loopback logs, once on rank 0, that Megatron Inference is not secure."""
+        port = int(coordinator.rsplit(":", 1)[-1])
+        engine = DummyEngine()
+        with caplog.at_level(
+            logging.WARNING, logger="megatron.core.inference.engines.dynamic.coordinator"
+        ):
+            await engine.start_listening_to_data_parallel_coordinator(
+                inference_coordinator_port=port,
+                launch_inference_coordinator=False,
+                hostname=hostname,
+            )
+        try:
+            warned = any("is not secure" in record.getMessage() for record in caplog.records)
+            assert warned == (expect_warning and torch.distributed.get_rank() == 0)
+        finally:
+            # No client is connected, so the engine loop never stops on its own.
+            await cleanup_engine(engine, None, timeout=0.5)
 
     @pytest.mark.internal
     @pytest.mark.skipif(not HAVE_ZMQ, reason="pyzmq is required for this test")

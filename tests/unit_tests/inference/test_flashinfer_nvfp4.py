@@ -69,31 +69,6 @@ def test_flashinfer_nvfp4_batch_invariant_mode_requires_nvls_with_ep():
         _make_nvfp4_config(**_BATCH_INVARIANT_OVERRIDES, inference_moe_token_dispatcher_type="nccl")
 
 
-_BOUNDED_OVERRIDES = dict(
-    inference_flashinfer_mxfp8_token_capacity=64,
-    inference_moe_token_dispatcher_type="nvls",
-    expert_model_parallel_size=2,
-    expert_tensor_parallel_size=1,
-)
-
-
-def test_flashinfer_nvfp4_config_accepts_token_capacity():
-    config = _make_nvfp4_config(**_BOUNDED_OVERRIDES)
-    assert config.inference_flashinfer_mxfp8_token_capacity == 64
-
-
-@pytest.mark.parametrize(
-    ("overrides", "match"),
-    [
-        ({"inference_moe_token_dispatcher_type": "nccl"}, "requires.*nvls"),
-        ({"expert_model_parallel_size": 1}, "requires.*expert_model_parallel_size > 1"),
-    ],
-)
-def test_flashinfer_nvfp4_token_capacity_rejects_invalid_configuration(overrides, match):
-    with pytest.raises(ValueError, match=match):
-        _make_nvfp4_config(**{**_BOUNDED_OVERRIDES, **overrides})
-
-
 @pytest.mark.parametrize(
     ("overrides", "match"),
     [
@@ -212,11 +187,10 @@ def test_flashinfer_forward_dispatches_to_nvfp4(monkeypatch):
         _activation_clamp_scale=None,
         _flashinfer_activation_type=SimpleNamespace(value=7),
         _nvls_dispatcher=None,
-        _flashinfer_mxfp8_token_capacity=64,
         num_local_experts=2,
         ep_group=SimpleNamespace(size=lambda: 4, rank=lambda: 3),
     )
-    monkeypatch.setattr(experts.InferenceMode, "_use_bounded_mxfp8_rows", True)
+    monkeypatch.setattr(experts.InferenceMode, "_moe_row_bound", 64)
 
     output, bias = experts.InferenceGroupedMLP._flashinfer_forward(
         grouped_mlp,
@@ -232,8 +206,7 @@ def test_flashinfer_forward_dispatches_to_nvfp4(monkeypatch):
     assert captured["local_expert_offset"] == 6
     assert captured["activation_type"] == 7
     assert captured["out"] is None
-    assert captured["token_capacity"] == 64
-    assert captured["use_bounded_rows"] is True
+    assert captured["bounded_rows"] == 64
 
 
 @pytest.mark.parametrize("built", [False, True], ids=["before_first_forward", "after"])
@@ -665,12 +638,12 @@ def test_flashinfer_routed_nvfp4_bounded_rows_match_full_buffer(gated):
 
     with torch.no_grad(), set_batch_invariant_mode(True):
         full = _run()
-        bounded = _run(token_capacity=capacity, use_bounded_rows=True)
-        unbounded = _run(token_capacity=capacity, use_bounded_rows=False)
+        bounded = _run(bounded_rows=capacity)
+        unbounded = _run(bounded_rows=None)
 
     assert torch.equal(bounded[:capacity], full[:capacity])
     assert torch.all(bounded[capacity:] == 7.0), "rows past the prefix were written"
-    assert torch.equal(unbounded, full), "use_bounded_rows=False must process the full buffer"
+    assert torch.equal(unbounded, full), "bounded_rows=None must process the full buffer"
 
 
 # ──────────────────────────────────────────────────────────────────────

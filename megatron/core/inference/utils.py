@@ -109,7 +109,8 @@ class InferenceMode:
     """
 
     _is_active: bool = False
-    _use_bounded_mxfp8_rows: bool = False
+    # Rows the FlashInfer MoE calls of the current step process; None means every row.
+    _moe_row_bound: Optional[int] = None
 
     @classmethod
     def is_active(cls) -> bool:
@@ -120,23 +121,31 @@ class InferenceMode:
     def set_active(cls) -> None:
         """Mark the inference engine active and reset its phase to the safe default."""
         cls._is_active = True
-        cls._use_bounded_mxfp8_rows = False
+        cls._moe_row_bound = None
 
     @classmethod
-    def set_bounded_mxfp8_rows(cls, enabled: bool) -> None:
-        """Select bounded FlashInfer MXFP8 rows for the current inference step."""
-        cls._use_bounded_mxfp8_rows = enabled
+    def set_moe_row_bound(cls, row_count: Optional[int]) -> None:
+        """Set the rows the FlashInfer MoE calls of the current inference step process.
+
+        Args:
+            row_count: Rows of the gathered prefix (the context's
+                ``moe_row_bound_this_step``), or None for every row. A CUDA graph captured under
+                this setting replays it.
+        """
+        if row_count is not None and row_count <= 0:
+            raise ValueError(f"row_count must be positive; got {row_count}")
+        cls._moe_row_bound = row_count
 
     @classmethod
-    def use_bounded_mxfp8_rows(cls) -> bool:
-        """Return whether the current step may use the configured bounded row prefix."""
-        return cls._use_bounded_mxfp8_rows
+    def moe_row_bound(cls) -> Optional[int]:
+        """Rows the current step's FlashInfer MoE calls process; None means every row."""
+        return cls._moe_row_bound
 
     @classmethod
     def unset_active(cls) -> None:
         """Mark the inference engine as inactive. Idempotent."""
         cls._is_active = False
-        cls._use_bounded_mxfp8_rows = False
+        cls._moe_row_bound = None
 
     @classmethod
     @contextlib.contextmanager

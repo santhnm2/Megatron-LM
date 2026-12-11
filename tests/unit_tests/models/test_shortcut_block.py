@@ -1057,8 +1057,10 @@ def _dynamic_prefill_decode(model):
 
 
 @seam.QUALIFIED
-def test_standalone_inference_uses_linked_mxfp8_seam(model_parallel, monkeypatch):
-    """The format bound at construction feeds the converted GEMM in prefill and one-token decode."""
+@pytest.mark.parametrize("hidden", [2048, 2080])
+def test_standalone_inference_uses_linked_mxfp8_seam(model_parallel, monkeypatch, hidden):
+    """The format bound at construction feeds the converted GEMM in prefill and one-token decode,
+    including at a hidden size whose MXFP8 scales end in a partial 128-column tile."""
     from unittest.mock import Mock
 
     from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor as MCoreMXFP8Tensor
@@ -1068,7 +1070,7 @@ def test_standalone_inference_uses_linked_mxfp8_seam(model_parallel, monkeypatch
     model = _hybrid_model(
         "-M-",
         mixer="gdp",
-        hidden=2048,
+        hidden=hidden,
         optimized=True,
         fp8_param=True,
         mamba_num_heads=8,
@@ -1385,13 +1387,11 @@ def test_seams_use_finalized_layer_recipe(model_parallel, standalone, fused):
 @pytest.mark.parametrize("stack_mxfp8", [False, True])
 @seam.REQUIRES_FUSED_BACKWARD
 def test_mxfp8_handoff_uses_gemm_override(model_parallel, stack_mxfp8):
-    """The middle layer's GEMMs opt into or out of MXFP8 independently of the stack."""
+    """The middle layer's GEMMs opt into or out of MXFP8 independently of the stack, at any
+    hidden size that is a multiple of 32."""
     recipe = _gemm_recipe("*layers.1.mlp.linear_fc*", mxfp8=not stack_mxfp8)
     options = MXFP8 if stack_mxfp8 else {}
-    if not stack_mxfp8:
-        with pytest.raises(ValueError, match="MXFP8 at a hidden_size"):
-            _hybrid_model("---", hidden=256, quant_recipe=recipe)
-    model = _hybrid_model("---", hidden=2048, quant_recipe=recipe, **options).train()
+    model = _hybrid_model("---", hidden=288, quant_recipe=recipe, **options).train()
     _, middle, last = model.decoder.layers
     inherited, overridden = ("mxfp8", "bf16") if stack_mxfp8 else ("bf16", "mxfp8")
     middle_read, _ = middle.seam_connections()
@@ -1599,7 +1599,6 @@ def test_mxfp8_tensor_parallel_matches_unfused(tp, sequence_parallel, pattern):
             },
             "requires cuda_graph_impl='none'",
         ),
-        ({"fp8": "e4m3", "fp8_recipe": "mxfp8", "hidden_size": 1536}, "MXFP8 at a hidden_size"),
         (
             {"fp8": "e4m3", "fp8_recipe": "mxfp8", "moe_shared_expert_gate": True},
             "MXFP8 shortcut blocks with moe_shared_expert_gate",

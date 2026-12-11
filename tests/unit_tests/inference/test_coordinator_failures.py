@@ -35,7 +35,9 @@ class _ObservedSocket:
         frames = self.socket.recv_multipart(*args, **kwargs)
         metadata = msgpack.unpackb(frames[0], raw=False)
         if metadata[0] == Headers.ENGINE_REPLY.value:
-            self.replies[metadata[1]] += 1
+            # One message per client per engine step, listing its finished requests.
+            for request_id in metadata[1]:
+                self.replies[request_id] += 1
         return frames
 
 

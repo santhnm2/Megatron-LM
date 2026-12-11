@@ -1,6 +1,8 @@
 # Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import contextlib
+import functools
+import logging
 import math
 import os
 import random
@@ -19,6 +21,7 @@ from megatron.core.inference.config import (
 from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
 from megatron.core.inference.contexts.mtp_metadata import MTPMetadata
 from megatron.core.inference.engines import DynamicInferenceEngine
+from megatron.core.inference.engines.dynamic import loop as loop_module
 from megatron.core.inference.inference_request import DynamicInferenceRequest, Status
 from megatron.core.inference.model_inference_wrappers.gpt.gpt_inference_wrapper import (
     GPTInferenceWrapper,
@@ -84,7 +87,7 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
             tensor_model_parallel_size=test_config.tensor_model_parallel_size,
             pipeline_model_parallel_size=test_config.pipeline_model_parallel_size,
             expert_model_parallel_size=test_config.expert_model_parallel_size,
-            expert_tensor_parallel_size=1,
+            expert_tensor_parallel_size=test_config.expert_tensor_parallel_size or 1,
         )
         return super()._build_test_env(test_config)
 
@@ -358,11 +361,11 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
     def _assert_drafts_were_accepted(env):
         """Assert at least one speculative token was accepted over the whole run.
 
-        With zero acceptance the MTP KV cache is only half-exercised: `_mtp_commit_pass`
-        returns False on every decode-only step (`total == 0`), so the caller falls back to
-        `_mtp_dummy_prefill_forward` and the decode REFRESH branch -- the one that rewrites
-        accepted-draft positions from the main hidden states -- never runs. `base_position`
-        also advances by exactly 1 each step, so the multi-position advance never happens.
+        With zero acceptance the MTP KV cache is only half-exercised: every decode request's
+        fused commit + draft-0 forward writes its draft-0 row alone, and the decode REFRESH
+        rows -- the ones that rewrite accepted-draft positions from the main hidden states --
+        never run. `base_position` also advances by exactly 1 each step, so the multi-position
+        advance never happens.
         """
         engine = env.engine
         proposed = int(engine._spec_tokens_proposed_per_pos.sum())
@@ -370,7 +373,7 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
         assert proposed > 0, "no speculative tokens were proposed; MTP drafting never ran"
         assert accepted > 0, (
             f"no speculative token was accepted ({accepted}/{proposed} proposed), so the "
-            "decode-refresh branch of _mtp_commit_pass never ran and the MTP KV cache is only "
+            "decode-refresh rows of the fused MTP forward never ran and the MTP KV cache is only "
             "exercised on prefill. Acceptance depends on the (randomly initialised) weights "
             "agreeing between the MTP head and the main model."
         )
@@ -437,60 +440,271 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
         Mirrors the `all_accepted` arm of
         `test_dynamic_engine.py::test_speculative_sequence_length_double_counting`.
         """
-        model = env.engine.controller.inference_wrapped_model.model
-        unwrapped = env.engine.controller._unwrapped_model
-        real_forward = model.forward
+        controller = env.engine.controller
+        unwrapped = controller._unwrapped_model
+        real_forward_logits = controller._dynamic_step_forward_logits
         real_mtp = unwrapped.compute_mtp_single_step
 
-        def deterministic_forward(*args, **kwargs):
-            logits = real_forward(*args, **kwargs)
-            logits.zero_()
-            logits[..., 0] = 100.0
-            return logits
+        def deterministic_forward_logits(*args, **kwargs):
+            # Overwrite the logits the step samples from, after the forward: a graphed forward
+            # replays the captured model, so a wrapper on `model.forward` would not see it.
+            out = real_forward_logits(*args, **kwargs)
+            controller._all_logits_cuda.zero_()
+            controller._all_logits_cuda[..., 0] = 100.0
+            return out
 
         def deterministic_mtp(*args, **kwargs):
             # Pass args through rather than naming them: the KV-cache path adds
             # `mtp_inference_context`, which a fixed signature would reject.
             hidden_states, logits = real_mtp(*args, **kwargs)
-            logits.zero_()
-            logits[..., 0] = 100.0
+            if logits is not None:
+                logits.zero_()
+                logits[..., 0] = 100.0
             return hidden_states, logits
 
-        model.forward = deterministic_forward
+        controller._dynamic_step_forward_logits = deterministic_forward_logits
         unwrapped.compute_mtp_single_step = deterministic_mtp
+
+    @staticmethod
+    def _assert_commit_graphs_share_static_inputs(env):
+        """Every captured fused commit + draft-0 graph reads leading slices of the same buffers.
+
+        The CUDA graph manager keeps a graph's captured inputs alive, so per-graph input
+        tensors would hold memory for the sum of all captured request counts. Each fused
+        graph's hidden states, token ids, positions and draft rows must instead start at offset
+        0 of the controller's shared buffers, which are sized for the largest fused graph. Each
+        graph returns the draft-0 rows' hidden states and logits only (one row per request
+        slot), the outputs of the separate depth-0 graph it replaces.
+        """
+        controller = env.engine.controller
+        manager = controller._language_model._mtp_cudagraph_manager
+        runners = {
+            key[1]: runner
+            for key, runner in manager.custom_cudagraphs_lookup_table.items()
+            if isinstance(key, tuple) and key[0] == "mtp_commit_d0" and runner is not None
+        }
+        assert len(runners) > 1, f"expected several fused graphs, got {sorted(runners)}"
+        assert not any(
+            isinstance(key, tuple) and key[0] == "mtp_commit"
+            for key in manager.custom_cudagraphs_lookup_table
+        ), "a separate commit-pass graph was captured"
+        buffers = {
+            "hidden_states": controller._mtp_commit_hidden_buf,
+            "next_token_ids": controller._mtp_commit_token_ids_buf,
+            "position_ids": controller._mtp_commit_position_ids_buf,
+            "draft_rows": controller._mtp_commit_draft_rows_buf,
+        }
+        rows_per_request = controller.num_speculative_tokens + 1
+        if controller._sp_enabled:
+            assert all(n % controller._tp_size == 0 for n in runners)
+        largest_rows = max(runners) * rows_per_request
+        hidden_rows = largest_rows // (controller._tp_size if controller._sp_enabled else 1)
+        assert buffers["hidden_states"].shape[0] == hidden_rows
+        assert buffers["next_token_ids"].shape[-1] == largest_rows
+        assert buffers["draft_rows"].numel() == max(runners)
+        for padded_count, runner in runners.items():
+            for name, buffer in buffers.items():
+                captured = runner.fwd_graph_input_kwargs[name]
+                assert (
+                    captured.untyped_storage().data_ptr() == buffer.untyped_storage().data_ptr()
+                ), f"fused graph {padded_count}: {name} is not a slice of the shared buffer"
+                assert captured.storage_offset() == 0
+                assert captured.numel() <= buffer.numel()
+                assert captured.is_contiguous()
+            outputs = [o for o in runner.fwd_graph_outputs if torch.is_tensor(o)]
+            assert len(outputs) == 2, f"fused graph {padded_count} outputs"
+            hidden_out, logits_out = outputs
+            assert logits_out.shape[0] == padded_count, "logits of rows other than draft-0 rows"
+
+    @staticmethod
+    def _check_commit_graph_replays(env):
+        """Check every replay of the fixed-shape fused graph against eager execution.
+
+        Before each replay, every row must target the KV slot computed here from the forward's
+        inputs, independently of the metadata kernel: request r's slot j <= a_r (an accepted
+        draft's commit row, then its draft-0 row) writes position `base_r - 1 - a_r + j` in
+        request r's own KV blocks, which are real blocks, and later slots and padding requests
+        target the dummy block. Each draft-0 slot must take the newly sampled token. This covers
+        every row selected by `used`, so a replay that sends some or all of them to the dummy
+        block fails here even though eager execution, which reads the same metadata, would
+        agree with it. Each replay is then repeated eagerly with the same inputs and the same
+        live metadata, on the KV cache as it was before the replay: the MTP KV the two write
+        and the draft-0 hidden states and logits they return must be bitwise equal. The written
+        blocks must be exactly the used rows' blocks, plus the dummy block.
+
+        Returns per-run stats: the number of replays with accepted rows, the distinct (request
+        ids, positions) layouts they saw, the number of those with padding requests, and the
+        number of all replays.
+        """
+        context = env.engine.context
+        controller = env.engine.controller
+        unwrapped = controller._unwrapped_model
+        real_mtp = unwrapped.compute_mtp_single_step
+        mtp = context.mtp_metadata
+        real_write_metadata = mtp.write_commit_step_metadata
+        dummy = context.kv_block_allocator.dummy_block_idx
+        block_size = context.block_size_tokens
+        slots = controller.num_speculative_tokens + 1
+        published = {}
+        stats = {"replays": 0, "layouts": set(), "padded_replays": 0, "all_replays": 0}
+
+        def write_metadata(gpu_view, accepted_counts, base_positions, num_slots):
+            # The inputs this forward actually publishes. Dummy and capture forwards publish
+            # the all-zero capture counts, not the controller's.
+            n = mtp.active_request_count
+            published["dummy"] = accepted_counts is mtp.capture_accepted_counts
+            published["accepted"] = accepted_counts[:n].clone()
+            published["base"] = base_positions[:n].clone()
+            return real_write_metadata(gpu_view, accepted_counts, base_positions, num_slots)
+
+        def checked_mtp(*args, **kwargs):
+            cache_key = kwargs.get("cache_key")
+            if not (isinstance(cache_key, tuple) and cache_key[0] == "mtp_commit_d0"):
+                return real_mtp(*args, **kwargs)
+            num_real, padded = mtp.active_request_count, mtp.padded_count
+            targets = context.gpu_view.token_to_block_idx[: padded * slots].view(padded, slots)
+            positions = context.gpu_view.token_to_local_position_within_kv_block[
+                : padded * slots
+            ].view(padded, slots)
+            accepted = published["accepted"]
+            slot_ids = torch.arange(slots, device=targets.device)
+            used = slot_ids[None, :] <= accepted[:, None]
+            if published["dummy"]:
+                used = torch.zeros_like(used)
+            else:
+                # The draft-0 slot pairs the last accepted hidden with the sampled base token.
+                tokens = kwargs["next_token_ids"][0, : padded * slots].view(padded, slots)
+                draft_tokens = tokens[:num_real].gather(1, accepted[:, None]).flatten()
+                assert torch.equal(
+                    draft_tokens, controller._sampled_tokens_cuda[:num_real]
+                ), "a draft-0 row does not take the sampled base token"
+                assert torch.equal(
+                    kwargs["draft_rows"][:num_real],
+                    torch.arange(num_real, device=targets.device) * slots + accepted,
+                ), "the returned row is not each request's draft-0 row"
+            start = context.paused_request_count
+            table = context.request_to_kv_block_ids[start : start + num_real].to(targets.device)
+            expected_pos = (published["base"] - 1 - accepted)[:, None] + slot_ids[None, :]
+            columns = (expected_pos // block_size).clamp(0, table.shape[1] - 1)
+            expected_blocks = torch.where(used, table.gather(1, columns), dummy).to(targets.dtype)
+            expected_local = torch.where(used, expected_pos % block_size, 0).to(positions.dtype)
+            assert (expected_pos[used] >= 0).all(), "a used row precedes the request"
+            assert (expected_blocks[used] >= 0).all() and (
+                expected_blocks[used] != dummy
+            ).all(), "a used row's position is outside the request's KV blocks"
+            if published["dummy"]:
+                assert (targets == dummy).all(), "a dummy forward targets a real block"
+            else:
+                assert torch.equal(
+                    targets[:num_real][used], expected_blocks[used]
+                ), "a used row targets the wrong KV block"
+                assert torch.equal(
+                    positions[:num_real][used], expected_local[used]
+                ), "a used row targets the wrong position in its KV block"
+                assert (targets[:num_real][~used] == dummy).all(), "an unused slot targets a block"
+                assert (targets[num_real:] == dummy).all(), "a padding request targets a block"
+
+            kv = context.memory_buffer[:, context.mtp_kv_layer_slot]
+            before = kv.clone()
+            hidden_graphed, logits_graphed = (t.clone() for t in real_mtp(*args, **kwargs))
+            graphed = kv.clone()
+            kv.copy_(before)
+            eager_kwargs = {k: v for k, v in kwargs.items() if k != "cache_key"}
+            hidden_eager, logits_eager = real_mtp(*args, **{**eager_kwargs, "eager": True})
+            assert torch.equal(kv, graphed), "fused graph replay and eager wrote different KV"
+            assert torch.equal(hidden_eager, hidden_graphed), "draft-0 hidden states differ"
+            assert torch.equal(logits_eager, logits_graphed), "draft-0 logits differ"
+            kv.copy_(graphed)
+
+            written = set(
+                (graphed != before).transpose(0, 1).flatten(1).any(1).nonzero().flatten().tolist()
+            )
+            if not published["dummy"]:
+                expected = set(expected_blocks[used].tolist())
+                assert expected <= written, "a used row's KV block was not written"
+                assert written <= expected | {dummy}, "a block of no used row was written"
+
+            stats["all_replays"] += 1
+            if not published["dummy"] and (accepted > 0).any():
+                stats["replays"] += 1
+                request_ids = tuple(context.request_ids[start : start + num_real].tolist())
+                stats["layouts"].add((request_ids, tuple(expected_pos[used].tolist())))
+                stats["padded_replays"] += int(padded > num_real)
+            return hidden_graphed, logits_graphed
+
+        mtp.write_commit_step_metadata = write_metadata
+        unwrapped.compute_mtp_single_step = checked_mtp
+        return stats
 
     @pytest.mark.internal
     @pytest.mark.skipif(
         not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
     )
+    @pytest.mark.parametrize(
+        "layout,num_cuda_graphs",
+        [("ep2", None), ("ep2", 4), ("ep2_mxfp8", 4), ("tp2_sp", 4)],
+        ids=["eager", "cuda_graphs", "cuda_graphs_mxfp8", "cuda_graphs_tp2_sp"],
+    )
     @torch.inference_mode()
-    def test_mtp_kv_cache_decode_refresh_with_forced_acceptance(self):
-        """Exercise the decode-REFRESH branch of `_mtp_commit_pass`, which needs acceptance.
+    def test_mtp_kv_cache_decode_refresh_with_forced_acceptance(self, layout, num_cuda_graphs):
+        """Exercise the decode-REFRESH rows of the fused MTP forward, which need acceptance.
 
         Every other MTP KV cache test here runs on randomly initialised weights, where the MTP
         head and the main model essentially never agree, so acceptance is ~0. At zero
-        acceptance a decode-only step computes `total == 0` in `_mtp_commit_pass`, which
-        returns False and hands off to `_mtp_dummy_prefill_forward` -- so the branch that
-        rewrites accepted positions' draft KV from the main hidden states never runs, and
-        `base_position` only ever advances by 1.
+        acceptance every decode request's fused commit + draft-0 forward writes only its
+        draft-0 row, so the rows that rewrite accepted positions' draft KV from the main hidden
+        states never run, and `base_position` only ever advances by 1.
 
-        Forcing acceptance makes that branch run every decode step: `accepted > 0` on one step
-        means the next step's commit pass has `total_a > 0` and takes the refresh path. Eager
-        (no CUDA graphs) so the in-place logit overwrite never touches a graph output buffer,
-        and so EP ranks need not agree on a step count.
+        Forcing acceptance makes those rows run every decode step: `accepted > 0` on one step
+        means the next step's fused forward refreshes the accepted positions.
+
+        With CUDA graphs, graphed decode-only steps replay the fixed-shape fused graph;
+        `_check_commit_graph_replays` compares each replay's KV writes and draft-0 outputs with
+        an eager run of the same forward. Requests arrive and finish at different steps, so
+        replays see different batches, positions and padding requests. The graphed layouts are
+        EP=2 (BF16, and inference-optimized GPT MoE with MXFP8 experts over the NVLS dispatcher)
+        and TP=2 with sequence parallelism, where each rank's fused graph reads its shard of the
+        rows.
         """
         from tests.unit_tests.inference.engines.test_dynamic_engine import DynamicEngineTestConfig
 
         skip_if_mamba_sequence_packing_not_available("hybrid")
         if int(os.environ.get("WORLD_SIZE", "1")) < 2:
             pytest.skip("Test requires at least 2 GPUs")
+        if layout == "ep2_mxfp8" and torch.cuda.get_device_capability()[0] < 10:
+            pytest.skip("MXFP8 parameter storage requires Blackwell")
+        hybrid = {
+            "model_provider": "hybrid",
+            # An attention (not recurrent) MTP head is what enables the draft KV cache.
+            "mtp_layer_pattern": "*-",
+        }
+        layout_config = {
+            "ep2": {**hybrid, "expert_model_parallel_size": 2},
+            # The hybrid test model keeps Transformer Engine layers that cannot hold MCore MXFP8
+            # weights; the GPT MoE model quantizes its routed experts.
+            "ep2_mxfp8": {
+                "model_provider": "gpt",
+                "use_moe_layer_spec": True,
+                "moe_grouped_gemm": True,
+                "hidden_size": 128,
+                "expert_model_parallel_size": 2,
+                "transformer_impl": "inference_optimized",
+                "inference_moe_token_dispatcher_type": "nvls",
+                "moe_router_dtype": "fp32",
+                "fp8": True,
+                "fp8_recipe": "mxfp8",
+            },
+            # The inference-optimized transformer requires SP when tp_size > 1.
+            "tp2_sp": {
+                **hybrid,
+                "tensor_model_parallel_size": 2,
+                "sequence_parallel": True,
+                "transformer_impl": "inference_optimized",
+            },
+        }[layout]
 
         num_tokens_to_generate = 6
         test_config = DynamicEngineTestConfig(
-            model_provider="hybrid",
-            # An attention (not recurrent) MTP head is what enables the draft KV cache.
-            mtp_layer_pattern="*-",
-            expert_model_parallel_size=2,
             num_speculative_tokens=2,
             mtp_use_repeated_layer=True,
             num_requests=4,
@@ -500,9 +714,22 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
             num_gap_steps=1,
             context_max_requests=8,
             materialize_only_last_token_logits=False,
+            num_cuda_graphs=num_cuda_graphs,
+            force_build_cuda_graphs=num_cuda_graphs is not None,
+            # Local CUDA graphs + EP > 1 require expert padding with the local MoE (see the test
+            # above); the inference-optimized MoE never drops tokens.
+            moe_pad_experts_for_cuda_graph_inference=num_cuda_graphs is not None
+            and layout == "ep2",
+            # EP ranks hold identical requests; a shared seed keeps their step counts equal.
+            offset_sampling_seed_by_dp_rank=False,
+            **layout_config,
         )
         env = self._build_test_env(test_config)
         self._assert_mtp_kv_cache_active(env)
+        replay_stats = None
+        if num_cuda_graphs is not None:
+            self._assert_commit_graphs_share_static_inputs(env)
+            replay_stats = self._check_commit_graph_replays(env)
         self._force_full_draft_acceptance(env)
 
         # Mirrors `_run_test`'s driver; inlined so the patch lands between build and run.
@@ -525,6 +752,264 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
                 f"Request {request.request_id} generated {len(request.output)} tokens, expected "
                 f"{num_tokens_to_generate}; accepted drafts must not change the emitted count"
             )
+        if layout == "ep2_mxfp8":
+            experts = [
+                module
+                for module in env.engine.controller.inference_wrapped_model.model.modules()
+                if type(module).__name__ == "InferenceGroupedMLP"
+            ]
+            assert experts and all(module._uses_mxfp8_weights for module in experts)
+        if replay_stats is not None:
+            assert (
+                replay_stats["replays"] > 0
+            ), "the commit-pass graph was never replayed with accepted rows"
+            assert len(replay_stats["layouts"]) > 1, "every replay saw the same batch layout"
+            assert replay_stats["padded_replays"] > 0, "no replay had a padding request"
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @torch.inference_mode()
+    def test_mtp_forward_count_matches_across_ranks_in_different_step_types(self):
+        """EP ranks on different step types in the same step issue the same MTP MoE forwards.
+
+        Each step issues one fused commit + draft-0 forward and the later draft depths on every
+        rank: the fixed-shape CUDA graph on a graphed decode-only step, the varlen forward on a
+        step with prefill requests, and a dummy forward on an idle rank. Under the NVLS
+        dispatcher each EP rank picks its step type on its own, so a mismatch in the number of
+        MTP forwards between, e.g., a graphed decode rank and a chunked-prefill rank does not
+        raise: the next all-gather-v blocks. The two ranks here get different workloads (rank 0
+        decodes short prompts; rank 1 chunk-prefills long prompts that arrive later, then goes
+        idle while rank 0 still decodes), are stepped in lockstep (an idle rank runs the
+        engine's dummy step), and every step's MTP forward count is compared across ranks. A
+        watchdog turns a hang into a failure.
+        """
+        import faulthandler
+
+        from tests.unit_tests.inference.engines.test_dynamic_engine import DynamicEngineTestConfig
+
+        if int(os.environ.get("WORLD_SIZE", "1")) < 2:
+            pytest.skip("Test requires at least 2 GPUs")
+        num_spec = 2
+        test_config = DynamicEngineTestConfig(
+            num_requests=0,
+            model_provider="gpt",
+            use_moe_layer_spec=True,
+            moe_grouped_gemm=True,
+            hidden_size=128,
+            expert_model_parallel_size=2,
+            transformer_impl="inference_optimized",
+            inference_moe_token_dispatcher_type="nvls",
+            moe_router_dtype="fp32",
+            num_speculative_tokens=num_spec,
+            mtp_use_repeated_layer=True,
+            num_cuda_graphs=4,
+            force_build_cuda_graphs=True,
+            enable_chunked_prefill=True,
+            max_sequence_length=256,
+            context_max_tokens=64,
+            context_max_requests=8,
+            num_tokens_to_generate=None,
+            materialize_only_last_token_logits=False,
+        )
+        env = self._build_test_env(test_config)
+        self._assert_mtp_kv_cache_active(env)
+        engine, context, controller = env.engine, env.engine.context, env.engine.controller
+        unwrapped = controller._unwrapped_model
+        ep_group = context.expert_model_parallel_group
+        ep_rank = torch.distributed.get_rank(ep_group)
+
+        log = {"forwards": 0, "fixed": 0, "varlen": 0, "nesting": 0}
+        real_compute = unwrapped.compute_mtp_single_step
+        real_layer = unwrapped.mtp.layers[0].forward_single_position
+
+        def counted_compute(*args, **kwargs):
+            log["forwards"] += 1
+            log["nesting"] += 1
+            try:
+                return real_compute(*args, **kwargs)
+            finally:
+                log["nesting"] -= 1
+
+        def counted_layer(*args, **kwargs):
+            # The eager compute path calls the layer too; count only direct (dummy) calls.
+            if log["nesting"] == 0:
+                log["forwards"] += 1
+            return real_layer(*args, **kwargs)
+
+        unwrapped.compute_mtp_single_step = counted_compute
+        unwrapped.mtp.layers[0].forward_single_position = counted_layer
+        for name in ("_mtp_fused_forward_fixed", "_mtp_fused_forward_varlen"):
+            real = getattr(controller, name)
+
+            def counted(*args, _real=real, _key=name.rsplit("_", 1)[1], **kwargs):
+                log[_key] += 1
+                return _real(*args, **kwargs)
+
+            setattr(controller, name, counted)
+
+        # (arrival step, prompt length, tokens to generate) per EP rank.
+        schedules = {0: [(0, 8, 40), (0, 12, 40)], 1: [(2, 150, 4), (6, 120, 4)]}
+        schedule = schedules[ep_rank % 2]
+        generator = torch.Generator(device="cpu").manual_seed(1234 + ep_rank)
+        faulthandler.dump_traceback_later(900, exit=True)
+        rows = []
+        try:
+            step = 0
+            while True:
+                for i, (arrival, prompt_len, gen) in enumerate(schedule):
+                    if arrival == step:
+                        prompt = torch.randint(
+                            0, test_config.vocab_size - 1, (prompt_len,), generator=generator
+                        ).cuda()
+                        engine.add_request(
+                            request_id=1000 * ep_rank + i,
+                            prompt=prompt,
+                            sampling_params=SamplingParams(
+                                num_tokens_to_generate=gen, termination_id=-1, top_k=1
+                            ),
+                        )
+                pending = any(arrival > step for arrival, _, _ in schedule)
+                busy = engine.has_unfinished_requests()
+                flags = torch.tensor([int(busy), int(busy or pending)], device="cuda")
+                torch.distributed.all_reduce(
+                    flags, op=torch.distributed.ReduceOp.MAX, group=ep_group
+                )
+                if not flags[1]:
+                    break
+                for key in ("forwards", "fixed", "varlen"):
+                    log[key] = 0
+                try:
+                    if busy:
+                        engine.step_modern()
+                    else:
+                        controller.dummy_forward()
+                except Exception:
+                    # The peer rank is now blocked in a collective; report before it times out.
+                    import traceback
+
+                    print(f"[ep-parity] rank {ep_rank} step {step}:", flush=True)
+                    traceback.print_exc()
+                    raise
+                kind = "idle" if not busy else ("fixed" if log["fixed"] else "varlen")
+                if busy and not (log["fixed"] or log["varlen"]):
+                    kind = "no-mtp"
+                mine = torch.tensor(
+                    [log["forwards"], ["idle", "fixed", "varlen", "no-mtp"].index(kind)],
+                    device="cuda",
+                )
+                gathered = [torch.empty_like(mine) for _ in range(ep_group.size())]
+                torch.distributed.all_gather(gathered, mine, group=ep_group)
+                rows.append([tuple(t.tolist()) for t in gathered])
+                step += 1
+                assert step < 500, "the workload did not finish"
+        finally:
+            faulthandler.cancel_dump_traceback_later()
+
+        kinds = ["idle", "fixed", "varlen", "no-mtp"]
+        for step, per_rank in enumerate(rows):
+            counts = {count for count, _ in per_rank}
+            assert len(counts) == 1, (
+                f"step {step}: MTP forward counts differ across EP ranks: "
+                f"{[(count, kinds[k]) for count, k in per_rank]}"
+            )
+            if any(kinds[k] != "no-mtp" for _, k in per_rank):
+                assert counts == {controller.num_mtp_depths}, (step, per_rank)
+        combos = {frozenset(kinds[k] for _, k in per_rank) for per_rank in rows}
+        assert (
+            frozenset({"fixed", "varlen"}) in combos
+        ), f"no step had a graphed decode rank next to a varlen rank: {combos}"
+        assert any(
+            "idle" in combo and len(combo) > 1 for combo in combos
+        ), f"no step had an idle rank next to an active one: {combos}"
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @pytest.mark.parametrize("async_sched_mode", list(AsyncScheduleMode))
+    @torch.inference_mode()
+    def test_idle_expert_parallel_rank_logs_every_step(self, async_sched_mode, caplog):
+        """An expert-parallel rank without requests steps and logs alongside a serving peer.
+
+        The serving loop steps every rank of an expert-parallel group while any of them has
+        work; a rank without local work runs no forward of its own and joins its peers'
+        collectives with a dummy forward. With console logging on every step, each such step
+        must be logged as idle in both scheduling modes rather than raise.
+        """
+        from tests.unit_tests.inference.engines.test_dynamic_engine import DynamicEngineTestConfig
+
+        if int(os.environ.get("WORLD_SIZE", "1")) < 2:
+            pytest.skip("Test requires at least 2 GPUs")
+        if torch.cuda.get_device_capability()[0] < 10:
+            pytest.skip("MXFP8 parameter storage requires Blackwell")
+
+        num_tokens_to_generate = 4
+        test_config = DynamicEngineTestConfig(
+            num_requests=4,
+            min_prompt_length=8,
+            max_prompt_length=16,
+            num_tokens_to_generate=num_tokens_to_generate,
+            context_max_requests=8,
+            num_cuda_graphs=4,
+            force_build_cuda_graphs=True,
+            offset_sampling_seed_by_dp_rank=False,
+            async_sched_mode=async_sched_mode,
+            # Inference-optimized GPT MoE with MXFP8 experts over the NVLS dispatcher.
+            model_provider="gpt",
+            use_moe_layer_spec=True,
+            moe_grouped_gemm=True,
+            hidden_size=128,
+            expert_model_parallel_size=2,
+            transformer_impl="inference_optimized",
+            inference_moe_token_dispatcher_type="nvls",
+            moe_router_dtype="fp32",
+            fp8=True,
+            fp8_recipe="mxfp8",
+        )
+        env = self._build_test_env(test_config)
+        engine, context = env.engine, env.engine.context
+        engine.logging_step_interval = 1
+        experts = [
+            module
+            for module in engine.controller.inference_wrapped_model.model.modules()
+            if type(module).__name__ == "InferenceGroupedMLP"
+        ]
+        assert experts and all(module._uses_mxfp8_weights for module in experts)
+
+        serving = parallel_state.get_expert_model_parallel_rank() == 0
+        if serving:
+            for request in env.requests:
+                request.sampling_params.termination_id = -1
+                engine._add_request(request)
+        tp_ep_group = parallel_state.get_expert_tensor_and_model_parallel_group()
+        finished, steps = {}, 0
+        with caplog.at_level(logging.INFO, logger=loop_module.logger.name):
+            for _ in range(200):
+                local_work = context.get_active_request_count() + len(engine.waiting_request_ids)
+                work = torch.tensor([local_work], device="cuda")
+                torch.distributed.all_reduce(work, group=tp_ep_group)
+                if work.item() == 0:
+                    break
+                for request in engine.step_modern()["finished_requests"]:
+                    finished[request.request_id] = request
+                steps += 1
+            else:
+                pytest.fail("requests did not finish")
+
+        # Decode-only step lines are wrapped in a color escape, so match the prefix anywhere.
+        step_logs = [r.getMessage() for r in caplog.records if "* rank" in r.getMessage()]
+        assert len(step_logs) == steps
+        idle_logs = [message for message in step_logs if "[idle + " in message]
+        if serving:
+            assert sorted(finished) == [r.request_id for r in env.requests]
+            for request in finished.values():
+                assert request.status == Status.COMPLETED
+                assert len(request.generated_tokens) == num_tokens_to_generate
+        else:
+            assert not finished
+            assert len(idle_logs) == steps > 0
 
     @pytest.mark.internal
     @pytest.mark.skipif(
@@ -586,11 +1071,302 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
                 request.status == Status.COMPLETED
             ), f"Request {request.request_id}: status={request.status}"
 
+    # ---- FlashInfer MoE row bound: rows reaching the expert kernel ----------- #
+
+    @staticmethod
+    def _record_bounded_moe_rows(monkeypatch, max_rows):
+        """Count, on the device, what every FlashInfer expert call behind NVLS processes.
+
+        Wraps the routed MXFP8 kernel and the BF16 CUTLASS kernel. Device ops rather than host
+        reads, so CUDA-graph replays update the counters too; the bounded-or-full choice and
+        the bounded row count are the ones each call (or captured graph) actually made. On a
+        bounded call the wrapper also runs the full-row kernel and compares the rows below the
+        all-gather-v's valid count, which are the only rows the reduce-scatter-v reads back.
+
+        Returns (counts, hist, max_diff): counts = [bounded MXFP8 calls, full MXFP8 calls,
+        largest valid row count on a bounded call, bounded calls whose valid rows exceed their
+        bounded rows, routed rows at or past the bounded rows, bounded BF16 calls, full BF16
+        calls]; hist[r] = bounded calls that processed r rows (r >= max_rows in hist[max_rows]).
+        """
+        from megatron.core.transformer.moe import experts
+        from megatron.core.transformer.moe.token_dispatcher_inference import (
+            InferenceAllGatherDispatcherBase,
+        )
+
+        device = torch.cuda.current_device()
+        counts = torch.zeros(7, dtype=torch.int64, device=device)
+        hist = torch.zeros(max_rows + 1, dtype=torch.int64, device=device)
+        max_diff = torch.zeros(1, dtype=torch.float32, device=device)
+
+        def check_bounded(active_rows, full_routing_map):
+            valid = InferenceAllGatherDispatcherBase._valid_tokens().to(torch.int64)
+            rows = torch.arange(full_routing_map.shape[0], device=full_routing_map.device)
+            routed = (full_routing_map >= 0).any(dim=1)
+            torch.maximum(counts[2:3], valid, out=counts[2:3])
+            counts[3] += (valid > active_rows).to(torch.int64).sum()
+            counts[4] += (routed & (rows >= active_rows)).sum()
+            hist[min(active_rows, max_rows)] += 1
+            return rows < valid
+
+        def compare(bounded, full, read_back):
+            rows = min(bounded.shape[0], full.shape[0])
+            diff = (bounded[:rows].float() - full[:rows].float()).abs().amax(dim=1)
+            torch.maximum(max_diff, (diff * read_back[:rows]).max().reshape(1), out=max_diff)
+
+        original = experts.flashinfer_routed_mxfp8_moe
+
+        def recorded(hidden_states, routing_map, probabilities, *args, **kwargs):
+            if kwargs.get("bounded_rows") is None:
+                counts[1] += 1
+                return original(hidden_states, routing_map, probabilities, *args, **kwargs)
+            active_rows = min(kwargs["bounded_rows"], routing_map.shape[0])
+            counts[0] += 1
+            read_back = check_bounded(active_rows, routing_map)
+            full_kwargs = dict(kwargs, bounded_rows=None, out=None)
+            full = original(hidden_states, routing_map, probabilities, *args, **full_kwargs)
+            bounded = original(hidden_states, routing_map, probabilities, *args, **kwargs)
+            compare(bounded, full, read_back)
+            return bounded
+
+        original_bf16 = experts.fused_moe.cutlass_fused_moe
+
+        @functools.wraps(original_bf16)  # experts.py inspects its signature
+        def recorded_bf16(hidden_states, routing_map, probs, *args, **kwargs):
+            agv = NVLSAllGatherVDispatcher._symm_agv_hidden
+            if agv is None or hidden_states.data_ptr() != agv["tensor"].data_ptr():
+                return original_bf16(hidden_states, routing_map, probs, *args, **kwargs)
+            full_rows = agv["tensor"].shape[0]
+            if hidden_states.shape[0] == full_rows:
+                counts[6] += 1
+                return original_bf16(hidden_states, routing_map, probs, *args, **kwargs)
+            top_k = routing_map.shape[1]
+            full_hidden = agv["tensor"].view(full_rows, hidden_states.shape[1])
+            full_map = NVLSAllGatherVDispatcher._symm_agv_routing["tensor"].view(full_rows, top_k)
+            full_probs = NVLSAllGatherVDispatcher._symm_agv_probs["tensor"].view(full_rows, top_k)
+            counts[5] += 1
+            read_back = check_bounded(hidden_states.shape[0], full_map)
+            full = original_bf16(full_hidden, full_map.int(), full_probs, *args, **kwargs)[0]
+            bounded = original_bf16(hidden_states, routing_map, probs, *args, **kwargs)
+            compare(bounded[0], full, read_back)
+            return bounded
+
+        monkeypatch.setattr(experts, "flashinfer_routed_mxfp8_moe", recorded)
+        monkeypatch.setattr(experts.fused_moe, "cutlass_fused_moe", recorded_bf16)
+        return counts, hist, max_diff
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @pytest.mark.parametrize(
+        (
+            "tp",
+            "etp",
+            "ep",
+            "num_cuda_graphs",
+            "graph_max_tokens",
+            "idle_dp_rank",
+            "k",
+            "keep_mtp_in_bf16",
+        ),
+        [
+            (1, 1, 4, 8, 512, False, 2, False),
+            (2, 1, 4, 8, 512, False, 2, False),
+            (2, 1, 4, None, 512, False, 2, False),
+            (2, 1, 4, 8, 512, True, 2, False),
+            (4, 1, 4, 8, 512, False, 2, False),
+            (2, 2, 2, 8, 512, False, 2, False),
+            (2, 1, 4, 8, 512, False, 0, False),
+            (2, 1, 4, 8, 512, False, 1, False),
+            (1, 1, 4, 8, 512, False, 2, True),
+            (2, 1, 4, 8, 512, True, 2, True),
+            (2, 1, 4, 8, 64, False, 2, False),
+            (2, 1, 4, 8, 64, True, 2, False),
+        ],
+        ids=[
+            "tp1-ep4-graphs",
+            "tp2sp-ep4-graphs",
+            "tp2sp-ep4-eager",
+            "tp2sp-ep4-graphs-idle_rank",
+            "tp4sp-ep4-graphs",
+            "tp2sp-etp2-ep2-graphs",
+            "tp2sp-ep4-graphs-k0",
+            "tp2sp-ep4-graphs-k1",
+            "tp1-ep4-graphs-mtp_bf16",
+            "tp2sp-ep4-graphs-idle_rank-mtp_bf16",
+            "tp2sp-ep4-small_graphs",
+            "tp2sp-ep4-small_graphs-idle_rank",
+        ],
+    )
+    @torch.inference_mode()
+    def test_flashinfer_mxfp8_row_bound_covers_dispatched_rows(
+        self,
+        monkeypatch,
+        tp,
+        etp,
+        ep,
+        num_cuda_graphs,
+        graph_max_tokens,
+        idle_dp_rank,
+        k,
+        keep_mtp_in_bf16,
+    ):
+        """Every FlashInfer expert call processes its step's row bound and drops no routed row.
+
+        The bounds come from the CUDA-graph configuration alone. Graphed decode-only steps
+        process their own bucket's bound, which every rank shares because they all replay the
+        bucket of the largest batch; eager ones the bound over all decode-only steps (every
+        ETP x EP rank feeds its sequence-parallel share of max_requests x (k + 1) tokens). Other
+        steps process the largest graph's bound, or, when a rank's step exceeds the largest graph
+        (small_graphs: prefills above 64 tokens), run eager on every rank under that step's
+        bound. Requests of staggered lengths drain the batch through every size from
+        max_requests to 1, so every bucket boundary is crossed. Checked on the expert kernels
+        (routed MXFP8, and BF16 CUTLASS for an MTP block kept in BF16), graphed and eager, MTP
+        forwards and idle EP ranks included: the all-gather-v never holds more rows than a
+        call's bound, no routed row lies past it, and the rows each rank reads back equal the
+        full-row kernel's.
+        """
+        from transformer_engine.pytorch.fp8 import check_mxfp8_support
+
+        from megatron.core.inference.moe.flashinfer_mxfp8 import HAVE_FLASHINFER_ROUTED_MXFP8
+        from tests.unit_tests.inference.engines.test_dynamic_engine import DynamicEngineTestConfig
+
+        skip_if_mamba_sequence_packing_not_available("hybrid")
+        world_size = int(os.environ.get("WORLD_SIZE", "1"))
+        if world_size != 4:
+            pytest.skip("Test requires exactly 4 GPUs")
+        if not check_mxfp8_support()[0] or not HAVE_FLASHINFER_ROUTED_MXFP8:
+            pytest.skip("Needs MXFP8 support and the FlashInfer routed MXFP8 MoE kernel")
+
+        Utils.initialize_distributed()  # binds this rank's device before the counters exist
+        max_requests, max_new_tokens = 8, 24
+        decode_bound = etp * ep * (max_requests * (k + 1) // tp)
+        counts, hist, max_diff = self._record_bounded_moe_rows(monkeypatch, 1 << 16)
+        test_config = DynamicEngineTestConfig(
+            num_requests=max_requests,
+            min_prompt_length=8,
+            max_prompt_length=24,
+            num_tokens_to_generate=max_new_tokens,
+            model_provider="hybrid",
+            transformer_impl="inference_optimized",
+            use_moe_layer_spec=True,
+            # The TRT-LLM routing kernel needs a multiple of 4 experts.
+            num_moe_experts=4,
+            # MoE in the MTP head, so the commit pass and draft depths gather rows too.
+            mtp_layer_pattern="*E",
+            mtp_use_repeated_layer=k > 0,
+            keep_mtp_in_bf16=keep_mtp_in_bf16,
+            num_speculative_tokens=k,
+            tensor_model_parallel_size=tp,
+            sequence_parallel=tp > 1,
+            expert_model_parallel_size=ep,
+            expert_tensor_parallel_size=etp,
+            inference_moe_token_dispatcher_type="nvls",
+            moe_router_dtype="fp32",
+            fp8=True,
+            fp8_recipe="mxfp8",
+            inference_grouped_gemm_backend="flashinfer",
+            num_cuda_graphs=num_cuda_graphs,
+            cuda_graph_max_tokens=graph_max_tokens,
+            force_build_cuda_graphs=num_cuda_graphs is not None,
+            context_max_requests=max_requests,
+            materialize_only_last_token_logits=False,
+            offset_sampling_seed_by_dp_rank=False,
+            top_k=1,
+        )
+        env = self._build_test_env(test_config)
+        engine, context = env.engine, env.engine.context
+        # Count the served steps only, not the CUDA-graph warmup (in place: graphs hold them).
+        for counter in (counts, hist, max_diff):
+            counter.zero_()
+        assert context._moe_row_bound
+        assert context._moe_eager_decode_row_bound == decode_bound
+        graph_bounds = {dims.moe_row_bound for dims in context._moe_tight_graphs}
+        loose = context._moe_loose_row_bound
+        # The largest graph (or, eager, max_requests x (k + 1) tokens) plus the MTP seam row
+        # stays far below the 16384-token dispatcher buffer.
+        assert loose is not None
+        if num_cuda_graphs is not None:
+            assert max(graph_bounds) <= decode_bound
+            assert min(graph_bounds) < decode_bound
+            assert max(graph_bounds) <= loose
+            if k > 0:
+                # Draft graphs and fused commit + draft-0 graphs carry the bounded row count
+                # they were captured with (the last element of their keys).
+                manager = engine.controller._language_model._mtp_cudagraph_manager
+                draft_rows = {
+                    key[-1]
+                    for key in manager.custom_cudagraphs_lookup_table
+                    if isinstance(key, tuple) and key[0] in ("mtp", "mtp_kv", "mtp_commit_d0")
+                }
+                assert draft_rows - {None}, "no MTP draft graph was captured with bounded rows"
+                assert draft_rows - {None} <= graph_bounds | {loose}
+
+        serving = not idle_dp_rank or parallel_state.get_data_parallel_rank() == 0
+        if serving:
+            for i, request in enumerate(env.requests):
+                # Staggered lengths: the batch drains through every size down to 1.
+                request.sampling_params.num_tokens_to_generate = 3 + 3 * i
+                request.sampling_params.termination_id = -1
+                engine.add_request(
+                    request_id=request.request_id,
+                    prompt=request.prompt_tokens,
+                    sampling_params=request.sampling_params,
+                )
+        tp_ep_group = parallel_state.get_expert_tensor_and_model_parallel_group()
+        finished, dummy_steps = {}, 0
+        for _ in range(600):
+            local_work = context.get_active_request_count() + len(engine.waiting_request_ids)
+            work = torch.tensor([local_work], device="cuda")
+            torch.distributed.all_reduce(work, group=tp_ep_group)
+            if work.item() == 0:
+                break
+            if local_work:
+                for request in engine.step_modern()["finished_requests"]:
+                    finished[request.request_id] = request
+            else:
+                engine.controller.dummy_forward()
+                dummy_steps += 1
+        else:
+            pytest.fail("requests did not finish")
+
+        if serving:
+            assert sorted(finished) == [r.request_id for r in env.requests]
+            assert all(r.status == Status.COMPLETED for r in finished.values())
+        else:
+            assert dummy_steps > 0 and not finished
+        bounded_mxfp8, full_mxfp8, max_valid, over_bound, routed_past, bounded_bf16, full_bf16 = (
+            counts.tolist()
+        )
+        rows_used = {r: n for r, n in enumerate(hist.tolist()) if n}
+        print(
+            f"[moe row bound] rank {torch.distributed.get_rank()} decode bound {decode_bound} "
+            f"loose {loose} graph bounds {sorted(graph_bounds)}: bounded mxfp8 {bounded_mxfp8} bf16 "
+            f"{bounded_bf16} full mxfp8 {full_mxfp8} bf16 {full_bf16} rows_used {rows_used} "
+            f"max_valid_bounded {max_valid} over_bound {over_bound} routed_past {routed_past} "
+            f"max_diff {max_diff.item()} dummy_steps {dummy_steps}"
+        )
+        # Full-row calls remain only where a step's bound reaches the dispatcher buffer.
+        assert bounded_mxfp8 > 0, "bounded rows never engaged"
+        assert over_bound == 0, "a bounded call gathered more rows than its bound"
+        assert routed_past == 0
+        assert max_diff.item() == 0.0
+        if num_cuda_graphs is None:
+            assert decode_bound in rows_used, "eager decode steps take the decode-only bound"
+        else:
+            assert min(rows_used) < decode_bound, "graphed steps did not use their own bounds"
+            assert set(rows_used) & graph_bounds
+            if graph_max_tokens < 512 and serving:
+                # Prefills above the largest graph ran eager everywhere, under their own bound.
+                assert max(rows_used) > loose, "no step exceeded the largest graph"
+        if keep_mtp_in_bf16:
+            assert bounded_bf16 > 0, "the BF16 MTP experts never took the bounded rows"
+
     # ---- Shared-prompt driver: the only way to force real prefix-cache HITS ---- #
     #
     # `_run_test` builds every prompt with `torch.randint`, so no two requests ever share a
     # prefix and `enable_prefix_caching=True` alone yields zero cache hits -- the interesting
-    # branch of `_mtp_commit_pass` (inherited draft KV, `off > 0` with no prior chunk of our
+    # branch of `_mtp_fused_forward_varlen` (inherited draft KV, `off > 0` with no prior chunk of our
     # own) would never execute. These tests instead submit the SAME prompt twice and assert
     # `_prefill_tokens_skipped > 0`, which is the engine's own evidence that a hit occurred.
 
@@ -663,7 +1439,7 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
             # Required for a hybrid model to actually SKIP prefill on a cache hit. Without a
             # Mamba-state budget the context falls back to memory-only prefix caching, which
             # deduplicates blocks but recomputes every token, leaving the inherited-draft-KV
-            # branch of `_mtp_commit_pass` unexercised.
+            # branch of `_mtp_fused_forward_varlen` unexercised.
             prefix_caching_mamba_gb=0.2,
             enable_chunked_prefill=enable_chunked_prefill,
             num_tokens_to_generate=4,
@@ -683,7 +1459,7 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
             self._assert_mtp_kv_cache_active(env)
             assert env.engine._prefill_tokens_skipped > 0, (
                 "no prefix-cache hit occurred, so the inherited-draft-KV branch of "
-                "_mtp_commit_pass never ran and this test is vacuous"
+                "_mtp_fused_forward_varlen never ran and this test is vacuous"
             )
             assert all(len(tokens) == 4 for tokens in outputs.values())
             results[mode] = outputs
@@ -731,8 +1507,9 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
             `overlap_start_token` span; this is the guard on that redirect.
 
         Every MTPMetadata method that builds MTP token write maps is wrapped: the eager
-        `write_token_maps`, and the Triton `write_draft_step_metadata` (each draft depth) and
-        `write_commit_step_metadata` (the CUDA-graphed commit pass). Each fills
+        `write_token_maps` (the varlen fused commit + draft-0 forward), and the Triton
+        `write_draft_step_metadata` (each later draft depth) and `write_commit_step_metadata`
+        (the fixed-shape, CUDA-graphed fused forward). Each fills
         `gpu_view.token_to_block_idx` / `token_to_local_position_within_kv_block` with the
         forward's write destinations before the (possibly graphed) forward consumes them, so
         reading them right after the builder returns sees exactly what the forward writes.
@@ -775,7 +1552,13 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
         }
 
         def write_token_maps(
-            gpu_view, rows, positions, block_table, padded_token_count, inherited_blocks=None
+            gpu_view,
+            rows,
+            positions,
+            block_table,
+            padded_token_count,
+            inherited_blocks=None,
+            inherited_exempt=None,
         ):
             result = originals["write_token_maps"](
                 gpu_view=gpu_view,
@@ -784,6 +1567,7 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
                 block_table=block_table,
                 padded_token_count=padded_token_count,
                 inherited_blocks=inherited_blocks,
+                inherited_exempt=inherited_exempt,
             )
             record(gpu_view, positions.numel())
             return result
@@ -795,7 +1579,8 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
             return result
 
         def write_commit_step_metadata(gpu_view, accepted_counts, base_positions, num_slots):
-            # `num_slots` rows per request slot; unused and padding rows go to the dummy block.
+            # `num_slots` (k + 1) rows per request slot; unused and padding rows go to the dummy
+            # block.
             result = originals["write_commit_step_metadata"](
                 gpu_view, accepted_counts, base_positions, num_slots=num_slots
             )

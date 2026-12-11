@@ -427,10 +427,6 @@ class MediaPromptSpec:
     suffix: str = ""
     """Text tokenized after the media token, e.g. ``</img>``."""
 
-    input_marker: Optional[str] = None
-    """Placeholder text removed from user text when this media type is present, e.g. a
-    literal ``<video>`` in ``"<video> What happens?"``."""
-
     content_part_separator: str = ""
     """Joins a media message's content parts, e.g. ``"\\n"`` renders [image, text] as
     ``<img><image></img>\\nWhat is this?``."""
@@ -796,12 +792,11 @@ class InferenceConfig:
     """
 
     prefix_cache_ttl_seconds: float = 300.0
-    """How long the coordinator assumes an engine still holds a block it routed there.
+    """How long the coordinator assumes an engine still holds routed prefix blocks or media.
 
-    The coordinator sees blocks being routed but never blocks being evicted, so its view of
-    each engine's cache only gets staler. Entries untouched for this long are dropped. Too long
-    and it claims hits on blocks already evicted, routing for affinity and paying a cold prefill
-    anyway; too short and it forgets blocks the engine still holds.
+    The coordinator sees cacheable work being routed but never sees evictions, so its view only
+    gets staler. It prunes stale prefix-block entries on prefix updates and stale media-engine
+    assignments on media updates.
     """
 
     media_cache_coordinator_policy: MediaCacheCoordinatorPolicy = (
@@ -846,6 +841,16 @@ class InferenceConfig:
 
     kv_transport_backend: Literal["nixl", "nccl"] = "nixl"
     """Backend for disaggregated KV and recurrent-state transfers."""
+
+    kv_transfer_fabric_memory: Optional[bool] = None
+    """Allocate the disaggregated transfer buffers (KV cache, DSA indexer keys, Mamba
+    states) as CUDA VMM memory with FABRIC handles, so NIXL/UCX can read them with
+    ``cuda_ipc`` over multi-node NVLink (e.g. prefill and decode on different nodes of
+    one NVL72 rack) instead of over the network. Legacy CUDA IPC handles of the default
+    allocator cannot be opened on another node. ``None`` enables it for NIXL
+    disaggregation when the device supports FABRIC handles and an IMEX channel is
+    visible; ``True`` requires it; ``False`` keeps the default allocator. Applies only
+    with ``kv_cache_management_mode='persist'``."""
 
     disaggregation_role: Optional[Literal["prefill", "decode"]] = None
     """This engine's side of a prefill/decode split, or None when not disaggregated.
@@ -938,6 +943,20 @@ class InferenceConfig:
     """
     A list of the per-request metadata types to track. Each entry is a tuple
     consisting of the string label and the target dtype.
+    """
+
+    coordinator_host: str = "127.0.0.1"
+    """Address that the coordinator and engine ZMQ sockets bind to: the inference coordinator and
+    the sockets the engine ranks open among themselves (collectives, request fan-out and
+    KV-handoff completion). It does not affect the HTTP frontend, which has its own address
+    (`ServeConfig.host`, or `--host` in the launch scripts).
+
+    The default is loopback, so nothing is reachable from another machine. Multi-node inference
+    or RL has to opt in with a wider address, typically ``0.0.0.0`` (every interface). Peers are
+    then given this machine's hostname to connect to.
+
+    WARNING: only use ``0.0.0.0`` on an isolated or secure network. The sockets have no
+    authentication or encryption, so anyone who can reach them can control the engines.
     """
 
     use_synchronous_zmq_collectives: bool = False
@@ -1050,10 +1069,6 @@ class InferenceConfig:
 
     def __post_init__(self, verbose: bool):
         self._verbose = verbose
-        if self.inference_shortcut_moe_overlap and self.num_speculative_tokens:
-            raise ValueError(
-                "Shortcut MoE overlap with speculative decoding requires further testing"
-            )
         self.async_sched_mode = AsyncScheduleMode(self.async_sched_mode)
         # Not capped at 1: alpha stopped being a blend weight when the score became
         # cache_score - alpha * relative_load, and values above 1 are meaningful --

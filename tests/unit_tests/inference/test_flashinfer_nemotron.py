@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from megatron.core.inference.moe.flashinfer_nemotron import (
+    FlashInferNemotronExperts,
     _raw_scales,
     supports_flashinfer_nemotron,
 )
@@ -46,7 +47,6 @@ def test_nemotron_dispatch_requires_refit(monkeypatch):
         expert_model_parallel_size=4,
         moe_router_topk=10,
         activation_func_tanh_clamp_scale=16.0,
-        inference_flashinfer_mxfp8_token_capacity=None,
     )
     with pytest.warns(UserWarning, match="FlashInfer 0.7.7rc2"):
         assert not supports_flashinfer_nemotron(config)
@@ -63,6 +63,38 @@ def test_nemotron_dispatch_requires_refit(monkeypatch):
         assert supports_flashinfer_nemotron(config)
     config.expert_tensor_parallel_size = 2
     assert not supports_flashinfer_nemotron(config)
+
+
+def test_nemotron_plan_uses_step_row_bound(monkeypatch):
+    prepared = []
+
+    def prepare(weights, *, max_tokens, local_expert_offset):
+        prepared.append(max_tokens)
+
+        def run(x, ids, probs, *, out):
+            assert x.shape[0] == ids.shape[0] == probs.shape[0] == out.shape[0] == max_tokens
+            out.copy_(x)
+
+        return SimpleNamespace(run=run)
+
+    owner = FlashInferNemotronExperts.__new__(FlashInferNemotronExperts)
+    owner._prepare = prepare
+    owner.weights = None
+    owner.local_expert_offset = 0
+    owner._plans = {}
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: SimpleNamespace(cuda_stream=1))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    x = torch.ones(8, 4)
+    ids = torch.zeros(8, 2, dtype=torch.int64)
+    probs = torch.ones_like(ids, dtype=torch.float32)
+    out = torch.zeros_like(x)
+    for bound in (2, 2, None):
+        out.zero_()
+        assert owner.run(x, ids, probs, out=out, bounded_rows=bound) is out
+        assert torch.equal(out[:bound], x[:bound])
+        if bound is not None:
+            assert torch.count_nonzero(out[bound:]) == 0
+    assert prepared == [2, 8]
 
 
 @pytest.mark.skipif(

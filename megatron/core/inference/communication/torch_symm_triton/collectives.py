@@ -23,7 +23,7 @@ try:
 except ImportError:
     _SymmetricMemory = MagicMock()
 
-from .barrier import symm_mem_sync
+from .barrier import barrier_ptrs, symm_mem_sync_end, symm_mem_sync_start
 from .kernel_config import SYMM_MEM_KERNEL_CONFIG
 from .multimem_asm import ld_128, st_128
 from .utils import are_tensors_nvls_eligible, get_flat_tid, sync_threads
@@ -71,7 +71,8 @@ def _ag_phase(
 def _multimem_all_gather_kernel(
     local_ptr,
     multicast_ptr,
-    signal_pad_ptrs,
+    barrier_mc_ptr,
+    barrier_local_ptr,
     numel,
     byte_offset,
     BLOCK_SIZE: tl.constexpr,
@@ -89,9 +90,10 @@ def _multimem_all_gather_kernel(
         # this all-gather reuses the symmetric buffer. The usual RS -> AG
         # sequence gets this ordering from the reduce-scatter; consecutive AGs
         # must request it explicitly.
-        symm_mem_sync(
-            signal_pad_ptrs,
-            None,
+        symm_mem_sync_start(
+            barrier_mc_ptr,
+            barrier_local_ptr,
+            tl.num_programs(axis=0),
             RANK,
             WORLD_SIZE,
             hasPreviousMemAccess=True,
@@ -102,15 +104,7 @@ def _multimem_all_gather_kernel(
     _ag_phase(
         local_ptr, multicast_ptr, byte_offset, numel, BLOCK_SIZE, NUMEL_PER_THREAD, RANK, WORLD_SIZE
     )
-    sync_threads()
-    symm_mem_sync(
-        signal_pad_ptrs,
-        None,
-        RANK,
-        WORLD_SIZE,
-        hasPreviousMemAccess=True,
-        hasSubsequentMemAccess=True,
-    )
+    symm_mem_sync_end(barrier_mc_ptr, barrier_local_ptr, tl.num_programs(axis=0), RANK, WORLD_SIZE)
 
 
 @triton.jit
@@ -119,7 +113,8 @@ def _multimem_all_gather_3_kernel(
     local_ptr_1,
     local_ptr_2,
     multicast_ptr,
-    signal_pad_ptrs,
+    barrier_mc_ptr,
+    barrier_local_ptr,
     numel_0,
     byte_offset_0,
     numel_1,
@@ -166,22 +161,15 @@ def _multimem_all_gather_3_kernel(
         RANK,
         WORLD_SIZE,
     )
-    sync_threads()
-    symm_mem_sync(
-        signal_pad_ptrs,
-        None,
-        RANK,
-        WORLD_SIZE,
-        hasPreviousMemAccess=True,
-        hasSubsequentMemAccess=True,
-    )
+    symm_mem_sync_end(barrier_mc_ptr, barrier_local_ptr, tl.num_programs(axis=0), RANK, WORLD_SIZE)
 
 
 @triton.jit
 def _multimem_reduce_scatter_kernel(
     local_ptr,
     multicast_ptr,
-    signal_pad_ptrs,
+    barrier_mc_ptr,
+    barrier_local_ptr,
     numel,
     BLOCK_SIZE: tl.constexpr,
     NUMEL_PER_THREAD: tl.constexpr,
@@ -196,13 +184,8 @@ def _multimem_reduce_scatter_kernel(
     """
     if USE_PDL:
         gdc_wait()
-    symm_mem_sync(
-        signal_pad_ptrs,
-        None,
-        RANK,
-        WORLD_SIZE,
-        hasPreviousMemAccess=False,
-        hasSubsequentMemAccess=False,
+    symm_mem_sync_start(
+        barrier_mc_ptr, barrier_local_ptr, tl.num_programs(axis=0), RANK, WORLD_SIZE
     )
     sync_threads()
 
@@ -231,9 +214,8 @@ def _multimem_reduce_scatter_kernel(
 
 # ── Python wrappers ─────────────────────────────────────────────────────────
 
-# Do not autotune BLOCK_SIZE or the number of blocks with Triton. The grid is derived from
-# BLOCK_SIZE, and every rank must launch the same grid of at most max_num_blocks blocks, or
-# the barrier overflows the signal pad or hangs. See kernel_config.py.
+# Do not autotune BLOCK_SIZE or the number of blocks with Triton (the grid is derived from
+# BLOCK_SIZE): the barrier calls would no longer pair up across ranks. See kernel_config.py.
 _DEFAULT_KERNEL_CONFIG = {
     "max_num_blocks": SYMM_MEM_KERNEL_CONFIG.max_num_blocks,
     "num_warps": SYMM_MEM_KERNEL_CONFIG.max_block_size // SYMM_MEM_KERNEL_CONFIG.warp_size,
@@ -256,7 +238,6 @@ def _kernel_launch_config(element_size: int, max_numel: int, world_size: int, **
     numel_per_thread = 128 // (element_size * 8)
     num_threads = triton.cdiv(max_numel // numel_per_thread, world_size)
     num_blocks = min(triton.cdiv(num_threads, config["BLOCK_SIZE"]), config["max_num_blocks"])
-    SYMM_MEM_KERNEL_CONFIG.check_num_blocks(num_blocks)
     return numel_per_thread, num_blocks, config
 
 
@@ -294,7 +275,7 @@ def multimem_all_gather(
     _multimem_all_gather_kernel[(num_blocks, 1, 1)](
         input_tensor.data_ptr(),
         symm_mem_hdl.multicast_ptr,
-        symm_mem_hdl.signal_pad_ptrs_dev,
+        *barrier_ptrs(symm_mem_hdl),
         numel=output_tensor.numel(),
         byte_offset=byte_offset,
         BLOCK_SIZE=config["BLOCK_SIZE"],
@@ -347,7 +328,7 @@ def multimem_all_gather_fused(
         input_1.data_ptr(),
         input_2.data_ptr(),
         symm_mem_hdl.multicast_ptr,
-        symm_mem_hdl.signal_pad_ptrs_dev,
+        *barrier_ptrs(symm_mem_hdl),
         numel_0=output_0.numel(),
         byte_offset_0=byte_offset_0,
         numel_1=output_1.numel(),
@@ -397,7 +378,7 @@ def multimem_reduce_scatter(
     _multimem_reduce_scatter_kernel[(num_blocks, 1, 1)](
         output_tensor.data_ptr(),
         symm_mem_hdl.multicast_ptr,
-        symm_mem_hdl.signal_pad_ptrs_dev,
+        *barrier_ptrs(symm_mem_hdl),
         numel=input_tensor.numel(),
         BLOCK_SIZE=config["BLOCK_SIZE"],
         NUMEL_PER_THREAD=numel_per_thread,

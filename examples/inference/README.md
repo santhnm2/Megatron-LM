@@ -84,8 +84,15 @@ launch on Nemotron-6 3B):
 
 ```
 INFO:root:Inference co-ordinator is ready to receive requests!
-INFO:hypercorn.error:Running on http://0.0.0.0:5000 (CTRL + C to quit)
+INFO:hypercorn.error:Running on http://127.0.0.1:5000 (CTRL + C to quit)
 ```
+
+The HTTP server and the coordinator bind to `127.0.0.1` by default, so only the
+same machine can reach them. They are set separately: pass `--host 0.0.0.0` to
+accept HTTP clients from other machines, and `--coordinator-host 0.0.0.0` to run
+across nodes. **Only use `0.0.0.0` on an isolated or secure network:** the
+coordinator and engine sockets have no authentication or encryption, so anyone
+who can reach them can control the engines.
 
 Send requests with any OpenAI-compatible client. The dynamic server
 currently returns `"model": "EMPTY"` and does not validate the request
@@ -209,7 +216,8 @@ Set `--expert-tensor-parallel-size 1` when using model TP greater than one.
 With ETP1, NVLS and the FlashInfer grouped GEMM backend, the release provides
 precompiled MXFP8 experts for EP4, EP8 and EP32. Each model has objects for
 256, 512, 1024, 2048 and 4096 padded tokens per rank (gathered capacity divided
-by EP). Other supported capacities compile on first use. Set
+by EP). The plan uses the step’s gathered row bound when available and the full
+dispatcher capacity otherwise. Other supported capacities compile on first use. Set
 `NEMOTRON_REQUIRE_AOT=1` to fail on a missing Nemotron object during warmup.
 Super EP32 skips input quantization for rows with no local expert.
 

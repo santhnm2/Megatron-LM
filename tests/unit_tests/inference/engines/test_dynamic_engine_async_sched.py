@@ -3,6 +3,7 @@
 import asyncio
 import gc
 import os
+import time
 from collections import Counter, deque
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
@@ -226,10 +227,14 @@ def test_async_sched_overlap_probe_routes_schedulable_chunk_to_no_overlap():
     assert not engine._should_run_async_sched_overlap()
 
 
-def test_ready_handoff_uses_safe_no_overlap_admission_point():
-    """A completed import cannot join the batch before pending logits are consumed."""
+def test_ready_handoff_joins_the_overlap_step_when_a_forward_is_pending():
+    """A completed import joins the overlapped successor forward; without a pending forward
+    (an idle decode engine) it is admitted by the no-overlap step."""
 
-    engine = _make_engine(engine_cls=DisaggDynamicInferenceEngine)
+    engine = _make_engine(
+        engine_cls=DisaggDynamicInferenceEngine,
+        controller__async_sched_forward=AsyncScheduleForwardState(is_valid=False),
+    )
     engine._initialize_disaggregation_state()
     engine.waiting_request_ids = deque()
     engine._pending_kv_imports.append(
@@ -237,12 +242,62 @@ def test_ready_handoff_uses_safe_no_overlap_admission_point():
     )
     engine._handoff_completion_notifications[7] = (False, True)
 
+    assert engine.has_admittable_kv_import
     assert not engine._should_run_async_sched_overlap()
 
-    # Keep overlap enabled while the active batch is full; the normal lifecycle
-    # boundary will select no-overlap once capacity becomes available.
-    engine.context.total_request_count = engine.context.max_requests
+    engine.controller._async_sched_forward.is_valid = True
     assert engine._should_run_async_sched_overlap()
+
+    # Overlap also continues while the active batch is full and the import must wait.
+    engine.controller._async_sched_forward.is_valid = False
+    engine.context.total_request_count = engine.context.max_requests
+    assert not engine.has_admittable_kv_import
+    assert engine._should_run_async_sched_overlap()
+
+
+@pytest.mark.parametrize("run_async_overlap", [True, False])
+def test_async_forward_passes_import_admission_only_to_overlap_steps(run_async_overlap):
+    """An overlap step with a ready import receives the admission callback, and the
+    per-interval step counters record which ordering ran."""
+    engine = DisaggDynamicInferenceEngine.__new__(DisaggDynamicInferenceEngine)
+    engine.state = EngineState.RUNNING
+    engine.logging_step_interval = 0
+    engine.metrics_writer = None
+    engine.schedule_waiting_requests = mock.Mock()
+    engine._should_run_async_sched_overlap = mock.Mock(return_value=run_async_overlap)
+    engine._admit_pending_kv_imports = mock.Mock(return_value=2)
+    engine.context = SimpleNamespace(
+        config=SimpleNamespace(async_sched_mode=AsyncScheduleMode.ASYNC),
+        step_count=4,
+        prefix_cache_lru_clock=7,
+        active_token_count=2,
+        num_prefill_requests=0,
+        chunked_prefill_request_id=-1,
+        dynamo_helper=None,
+    )
+
+    async def step(**kwargs):
+        admit = kwargs["admit_requests"]
+        assert (admit is not None) == run_async_overlap
+        if admit is not None:
+            assert admit() == 2
+        return DynamicBatchControllerStepResult(
+            decode_only=DecodeOnly(consumed=True, launched=True), output={}
+        )
+
+    engine.controller = SimpleNamespace(async_generate_output_tokens_dynamic_batch=step)
+    with mock.patch.object(
+        DisaggDynamicInferenceEngine,
+        "has_admittable_kv_import",
+        new_callable=mock.PropertyMock,
+        return_value=True,
+    ):
+        asyncio.run(engine.async_forward())
+
+    assert engine._async_overlap_steps == int(run_async_overlap)
+    assert engine._async_no_overlap_steps == int(not run_async_overlap)
+    assert engine._async_no_overlap_import_steps == int(not run_async_overlap)
+    assert engine._async_overlap_import_admissions == (2 if run_async_overlap else 0)
 
 
 @pytest.mark.parametrize(
@@ -372,6 +427,7 @@ def test_async_forward_routes_one_controller_iteration(
                 None if run_async_overlap else engine.schedule_waiting_requests
             ),
             finalize_requests=finalize_requests,
+            admit_requests=None,
         )
     engine.context.is_decode_only.assert_not_called()
 
@@ -450,11 +506,27 @@ def test_async_bookkeep_uses_consumed_chunked_prefill_request_id(track_paused_re
         (AsyncScheduleMode.ASYNC, DecodeOnly(consumed=False, launched=None), ("non-decode", False)),
         (AsyncScheduleMode.ASYNC, DecodeOnly(consumed=True, launched=None), ("decode", True)),
         (AsyncScheduleMode.ASYNC, DecodeOnly(consumed=None, launched=None), ("idle", None)),
+        # A legacy step that ran no forward (e.g. an idle expert-parallel rank).
+        (AsyncScheduleMode.LEGACY, DecodeOnly(consumed=None, launched=None), ("idle", None)),
     ],
 )
 def test_get_decode_only_log_state(mode, decode_only, expected):
     """Console logging reports transitions and colors the latest available phase."""
     assert _get_decode_only_log_state(mode, decode_only) == expected
+
+
+@pytest.mark.parametrize(
+    "decode_only",
+    [
+        DecodeOnly(consumed=False, launched=True),
+        DecodeOnly(consumed=None, launched=True),
+        DecodeOnly(consumed=False, launched=None),
+    ],
+)
+def test_get_decode_only_log_state_rejects_ambiguous_legacy_step(decode_only):
+    """A legacy step that ran a forward must have consumed exactly what it launched."""
+    with pytest.raises(ValueError, match="Decode-only state is ambiguous"):
+        _get_decode_only_log_state(AsyncScheduleMode.LEGACY, decode_only)
 
 
 # Only list a pair when the harness below observes its production call/state
@@ -1685,12 +1757,12 @@ def _instrument_cuda_graph_replays(model, context, runtime):
                 runtime["cuda-graph-fp8-replays"] += int(_fp8_runtime_enabled)
                 expected = real.token_count
                 if _owner != "compute_mtp_single_step":
-                    # A main forward starts the step; a graphed MTP commit pass follows it.
+                    # A main forward starts the step; a graphed fused MTP forward follows it.
                     runtime["mtp-graphed-commit-rows"] = 0
                 elif getattr(context, "_nvls_dispatcher", False):
                     expected = None  # NVLS repoints the scalar at each MTP forward's row count.
                 elif runtime["mtp-graphed-commit-rows"]:
-                    # The fixed-shape MTP commit pass leaves the scalar at its own rows.
+                    # The fixed-shape fused MTP forward leaves the scalar at its own rows.
                     expected = runtime["mtp-graphed-commit-rows"]
                     runtime["cuda-graph-mtp-commit-rows-replays"] += 1
                 if expected is not None:
@@ -1871,18 +1943,19 @@ def _instrument_scenario_runtime(env, scenario, runtime, teacher_tokens=None):
             return result
 
         model.compute_mtp_single_step = traced_mtp
-        original_commit_graphed = getattr(controller, "_mtp_commit_pass_graphed", None)
+        original_commit_graphed = getattr(controller, "_mtp_fused_forward_fixed", None)
         if original_commit_graphed is not None:
 
             def traced_commit_graphed(*args, **kwargs):
-                result = original_commit_graphed(*args, **kwargs)
+                # Record the rows before the call: its own graph replay checks the real-token
+                # scalar against them.
                 runtime["mtp-graphed-commits"] += 1
-                runtime["mtp-graphed-commit-rows"] = (
-                    kwargs["active_request_count"] * controller.num_speculative_tokens
+                runtime["mtp-graphed-commit-rows"] = kwargs["active_request_count"] * (
+                    controller.num_speculative_tokens + 1
                 )
-                return result
+                return original_commit_graphed(*args, **kwargs)
 
-            controller._mtp_commit_pass_graphed = traced_commit_graphed
+            controller._mtp_fused_forward_fixed = traced_commit_graphed
 
     original_forward = controller._dynamic_step_forward_logits
 
@@ -2942,8 +3015,12 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
             assert runtime["weight-refit-mutations"] == runtime["suspend-resume"]
             assert runtime["weight-refit-values-changed"] == runtime["suspend-resume"]
             assert env.engine._weight_epoch == runtime["suspend-resume"]
-            expected_salts = {f"w{epoch}" for epoch in range(1, runtime["suspend-resume"] + 1)}
-            assert {request.block_hash_salt for request in env.requests} == expected_salts
+            expected_salts = {
+                ((0, f"weight_epoch_{epoch}"),) for epoch in range(1, runtime["suspend-resume"] + 1)
+            }
+            assert {
+                tuple(sorted(request.block_hash_salt.items())) for request in env.requests
+            } == expected_salts
         if "dp-offset" in signals:
             assert context.config.offset_sampling_seed_by_dp_rank
         if "last-logits" in signals:
@@ -3181,7 +3258,7 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
                 assert "compute_mtp_single_step" in owners
                 assert runtime["mtp-cuda-graph-invocations"] > 0
                 assert runtime["mtp-cuda-graph-replays"] == runtime["mtp-cuda-graph-invocations"]
-                if "mtp-accept-all" in signals and hasattr(controller, "_mtp_commit_pass_graphed"):
+                if "mtp-accept-all" in signals and hasattr(controller, "_mtp_fused_forward_fixed"):
                     assert runtime["mtp-graphed-commits"] > 0
                     assert runtime["cuda-graph-mtp-commit-rows-replays"] > 0
             if "mtp-accept-all" in signals:
@@ -4104,6 +4181,30 @@ def test_async_compaction_preserves_all_request_metadata(survivor_idxs, expected
     assert torch.equal(
         controller._async_sched_forward.token_row_indices, torch.tensor(expected_token_rows)
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_compaction_indices_reach_the_gpu_without_waiting_for_queued_work():
+    """Compaction's survivor indices go to the GPU through pinned staging: correct values, and the
+    host does not wait for kernels already queued (a pageable copy would wait for all of them)."""
+    controller = TextGenerationController.__new__(TextGenerationController)
+    controller._index_staging_pinned = [
+        torch.empty(16, dtype=torch.int64, pin_memory=True) for _ in range(4)
+    ]
+    controller._index_staging_slot = 0
+    torch.cuda.synchronize()
+    cycles = int(50e-3 * torch.cuda.get_device_properties(0).clock_rate * 1e3)  # ~50 ms kernel
+    torch.cuda._sleep(cycles)
+    start = time.perf_counter()
+    on_gpu = [controller._indices_to_device(torch.tensor([3, 1, i]), "cuda") for i in range(6)]
+    host_seconds = time.perf_counter() - start
+    torch.cuda.synchronize()
+    assert host_seconds < 25e-3, host_seconds
+    for i, t in enumerate(on_gpu[-4:], start=2):  # the last 4 slots were not reused since
+        assert t.is_cuda and t.tolist() == [3, 1, i]
+    # Indices larger than a slot, and CPU destinations, take the plain copy.
+    assert controller._indices_to_device(torch.arange(32), "cuda").tolist() == list(range(32))
+    assert controller._indices_to_device(torch.tensor([2]), "cpu").device.type == "cpu"
 
 
 def test_post_process_enforces_per_request_logprob_policy():

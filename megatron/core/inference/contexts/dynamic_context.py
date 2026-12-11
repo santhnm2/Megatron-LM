@@ -13,12 +13,14 @@ import torch.nn.functional as F  # type: ignore
 from torch import Tensor  # type: ignore
 
 from megatron.core import parallel_state
+from megatron.core.enums import Fp8Recipe
 from megatron.core.inference.batch_dimensions_utils import TOKEN_ROUNDER as _TOKEN_ROUNDER
 from megatron.core.inference.batch_dimensions_utils import (
     CUDAGraphBatchDimensionBuilder,
     InferenceBatchDimensions,
 )
 from megatron.core.inference.config import AsyncScheduleMode, InferenceConfig, KVCacheManagementMode
+from megatron.core.inference.disaggregation.transfer_memory import create_transfer_mem_pool
 from megatron.core.inference.inference_request import DynamicInferenceRequest
 from megatron.core.inference.moe import InferenceGroupedGemmBackend
 from megatron.core.inference.moe.vllm_fused_moe import VllmFusedMoeBuffers
@@ -38,6 +40,7 @@ from megatron.core.transformer.moe.token_dispatcher_inference import (
     InferenceAllGatherDispatcherBase,
     NCCLAllGatherDispatcher,
     NVLSAllGatherVDispatcher,
+    dispatched_row_bound,
 )
 from megatron.core.tuning import use_deterministic_mode
 from megatron.core.utils import deprecate_args
@@ -846,6 +849,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         self._offloadable_cpu_backups: dict[str, torch.Tensor] = {}
         self._offloadable_storage_sizes: dict[str, int] = {}
         self._uses_torch_memory_saver: bool = False
+        # VMM pool for the disaggregated transfer buffers (see initialize_all_tensors).
+        self._transfer_mem_pool: Optional[torch.cuda.MemPool] = None
 
         # Initialize block allocator.
         buffer_size_bytes = int(inference_config.buffer_size_gb * 1024**3)
@@ -1132,13 +1137,40 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             and model_config.transformer_impl == "transformer_engine"
         )
 
-        # The FlashInfer MXFP8 token bound (inference_flashinfer_mxfp8_token_capacity) covers
-        # the tokens of all EP ranks, so it is safe only when every EP rank is decoding. The
-        # NVLS dispatcher it requires does not sync that across EP, so sync it per step.
-        self._sync_ep_decode_only = (
-            model_config.inference_flashinfer_mxfp8_token_capacity is not None
+        # MoE row bound. The FlashInfer MXFP8/NVFP4 MoE kernels cost what the rows they are handed
+        # cost, so under NVLS they process only a host-known prefix of the gathered rows: the
+        # bound baked into the step's CUDA graph (InferenceBatchDimensions.moe_row_bound), or set
+        # per eager step. It derives from the CUDA-graph configuration
+        # (see _match_graph_and_moe_row_bound):
+        #   - every gathering rank decode-only: all replay the decode graph sized by their largest
+        #     batch, whose own rows are the bound ("tight");
+        #   - otherwise: the largest CUDA-graph token count on every rank ("loose"). When a rank's
+        #     step exceeds it (an eager step above the largest graph), every rank runs eager
+        #     under that step's bound.
+        # A PD decode engine has no loose decode graphs (its decode-only ranks run eager while a
+        # peer prefills); a PD prefill engine has no tight ones (it hands requests off after
+        # their first token).
+        self._moe_row_bound = (
+            self._nvls_dispatcher
+            and get_pg_size(self.expert_model_parallel_group) > 1
+            and InferenceGroupedGemmBackend.from_config(model_config.inference_grouped_gemm_backend)
+            == InferenceGroupedGemmBackend.FLASHINFER
+            and (
+                (bool(model_config.fp8) and model_config.fp8_recipe == Fp8Recipe.mxfp8)
+                or model_config.inference_moe_nvfp4_recipe is not None
+            )
         )
-        self._ep_decode_only = False
+        self._moe_tight_decode_graphs = inference_config.disaggregation_role != "prefill"
+        self._moe_step_row_bound: Optional[int] = None
+        # The bound also covers the expert-TP peers the all-gather-v spans. Without a
+        # communicator over the whole tp_ep group, sync over it with NCCL when it is larger
+        # than the EP group: an EP group need not reach every data-parallel replica of it.
+        self._moe_row_bound_sync_group = (
+            self.expert_tensor_and_model_parallel_group
+            if get_pg_size(self.expert_tensor_and_model_parallel_group)
+            > get_pg_size(self.expert_model_parallel_group)
+            else self.expert_model_parallel_group
+        )
 
         # We only allow non-decode cuda graphs for the nvls dispatcher
         force_disable_non_decode_cuda_graphs = (
@@ -1188,6 +1220,51 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             )
         )
 
+        # Largest padded token count of a decode-only step in this data-parallel replica.
+        self.max_decode_only_token_count = (
+            CUDAGraphBatchDimensionBuilder.max_decode_only_token_count(
+                self.cuda_graph_batch_dimensions_list,
+                max_requests=self.max_requests,
+                num_speculative_tokens=self.num_speculative_tokens,
+            )
+        )
+        # Capture only the graphs this disaggregation role needs: a PD prefill engine never holds a
+        # decode request, and a PD decode engine runs only its rare eviction-recovery prefills
+        # eager. Every other step matches the same graph as with the full list.
+        # `_role_graph_check` keeps both lists so that an eager step a dropped graph would have
+        # covered is reported. The MoE row bounds below are attached to the role's graphs.
+        full_graph_list = self.cuda_graph_batch_dimensions_list
+        self.cuda_graph_batch_dimensions_list = (
+            CUDAGraphBatchDimensionBuilder.graphs_for_disaggregation_role(
+                full_graph_list,
+                inference_config.disaggregation_role,
+                strict=self.is_hybrid_model,
+                num_speculative_tokens=self.num_speculative_tokens,
+            )
+        )
+        self._role_graph_check: Optional[Tuple[list, list]] = None
+        self._role_graph_check_warned = False
+        self._role_graph_recovery_logged = False
+        if len(self.cuda_graph_batch_dimensions_list) < len(full_graph_list):
+            self._role_graph_check = (full_graph_list, list(self.cuda_graph_batch_dimensions_list))
+            self.cuda_graph_token_counts = sorted(
+                {dims.token_count for dims in self.cuda_graph_batch_dimensions_list}, reverse=True
+            )
+            logging.info(
+                "PD %s engine: capturing %d of %d CUDA graphs (a PD prefill engine never runs "
+                "the others; a PD decode engine runs its eviction-recovery prefills eager)",
+                inference_config.disaggregation_role,
+                len(self.cuda_graph_batch_dimensions_list),
+                len(full_graph_list),
+            )
+
+        if self._moe_row_bound:
+            self._init_moe_row_bounds(
+                tp_size=tp_size,
+                sequence_parallel=getattr(model_config, "sequence_parallel", False),
+                loose_decode_graphs=inference_config.disaggregation_role != "decode",
+            )
+
         # Allocate per-step dispatcher buffers upfront so update_metadata never
         # triggers an allocation inside a captured CUDA graph.
         #
@@ -1210,6 +1287,11 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 hidden_size=moe_hidden_size,
                 tp_ep_group=self.expert_tensor_and_model_parallel_group,
                 ep_invariant_combine=model_config.moe_ep_invariant_combine,
+                combine_dtype=(
+                    torch.bfloat16
+                    if model_config.inference_moe_combine_precision == 'bf16'
+                    else torch.float32
+                ),
             )
 
         # Pre-allocate the vLLM fused-MoE intermediates so no allocation happens
@@ -2110,6 +2192,24 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 enable_cpu_backup=(self.kv_cache_management_mode == KVCacheManagementMode.OFFLOAD),
             )
             self._uses_torch_memory_saver = True
+        elif self.kv_cache_management_mode == KVCacheManagementMode.PERSIST:
+            # Disaggregated peers read these buffers through CUDA IPC handles; FABRIC
+            # handles (VMM pool) are importable across nodes of one NVLink domain.
+            if self._transfer_mem_pool is None:
+                self._transfer_mem_pool = create_transfer_mem_pool(
+                    self.config.kv_transfer_fabric_memory,
+                    self.config.disaggregation_role,
+                    self.config.kv_transport_backend,
+                )
+                if self._transfer_mem_pool is not None and (
+                    not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
+                ):
+                    logging.info(
+                        "Disaggregated transfer buffers use a CUDA VMM pool with FABRIC "
+                        "handles (cross-node NVLink reads)."
+                    )
+            if self._transfer_mem_pool is not None:
+                ctx_manager = torch.cuda.use_mem_pool(self._transfer_mem_pool)
         with ctx_manager:
             self._allocate_memory_buffer()
             self._allocate_mamba_states()
@@ -2302,21 +2402,240 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         num_prefill_requests which is always up-to-date regardless of where we
         are in the step lifecycle.
         """
-        # The MTP commit pass is a varlen forward even on a pure-decode step, so it says so
-        # rather than being inferred from the request counts.
+        # The varlen fused MTP forward is a varlen forward even on a pure-decode step, so it
+        # says so rather than being inferred from the request counts.
         if self.mtp_metadata.is_varlen_forward:
             return False
-        # The graphed commit pass is uniform (num_speculative_tokens rows per request) and is
-        # captured once per request count, so it takes the decode kernel even on a mixed step.
+        # The fixed-shape fused MTP forward is uniform (num_speculative_tokens + 1 rows per
+        # request), so it takes the decode kernel whatever the step's request counts.
         if self.mtp_metadata.is_graphed_commit_forward:
             return True
         if self._using_cuda_graph_this_step:
             return self.padded_batch_dimensions.prefill_req_count == 0
         return self.num_prefill_requests == 0
 
-    def is_ep_decode_only(self) -> bool:
-        """Return whether every expert-parallel rank runs a decode-only step."""
-        return self._ep_decode_only and self.is_decode_only()
+    def _init_moe_row_bounds(
+        self, tp_size: int, sequence_parallel: bool, loose_decode_graphs: bool
+    ) -> None:
+        """Derive the FlashInfer MoE row bounds from the CUDA-graph configuration.
+
+        Sets each graph's bound (`CUDAGraphBatchDimensionBuilder.with_moe_row_bounds`), the
+        loose bound of eager steps that fit the largest graph, and the eager decode-only bound.
+        A bound that reaches the dispatcher buffer is None (the full buffer).
+        """
+        tp_ep_size = get_pg_size(self.expert_tensor_and_model_parallel_group)
+        self._moe_rows_shape = (tp_size, sequence_parallel, tp_ep_size)
+        self._moe_full_rows = self.round_up_tokens(self.max_tokens, tp_size=tp_size) // tp_size
+        self._moe_full_rows *= tp_ep_size
+        # The varlen MTP forward adds a draft-0 row after a final chunk's seam; its fixed layout
+        # and the draft depths stay within the largest decode-only token count.
+        self._moe_seam_rows = int(self.num_speculative_tokens > 0)
+        self._moe_max_graph_tokens = max(
+            (dims.token_count for dims in self.cuda_graph_batch_dimensions_list), default=0
+        )
+        self._moe_eager_decode_row_bound = self._moe_rows_for_tokens(
+            self.max_decode_only_token_count
+        )
+        loose_row_bound = self._moe_rows_for_tokens(
+            max(self._moe_max_graph_tokens + self._moe_seam_rows, self.max_decode_only_token_count)
+        )
+        decode_graph_row_bounds = None
+        if self._moe_tight_decode_graphs:
+            decode_graph_row_bounds = {
+                dims: self._moe_rows_for_tokens(tokens)
+                for dims, tokens in CUDAGraphBatchDimensionBuilder.decode_only_graph_token_counts(
+                    self.cuda_graph_batch_dimensions_list,
+                    tp_size=tp_size,
+                    sequence_parallel=sequence_parallel,
+                    num_speculative_tokens=self.num_speculative_tokens,
+                ).items()
+            }
+        self.cuda_graph_batch_dimensions_list, self._moe_tight_graphs, self._moe_loose_graphs = (
+            CUDAGraphBatchDimensionBuilder.with_moe_row_bounds(
+                self.cuda_graph_batch_dimensions_list,
+                decode_graph_row_bounds,
+                loose_row_bound,
+                loose_decode_graphs,
+            )
+        )
+        self._moe_loose_row_bound = loose_row_bound
+        # Nothing to agree on when no step is ever bounded.
+        self._moe_row_bound_sync = self._moe_tight_decode_graphs or loose_row_bound is not None
+
+    def _moe_rows_for_tokens(self, max_tokens: int) -> Optional[int]:
+        """`dispatched_row_bound` of `max_tokens`, or None if it reaches the dispatcher buffer."""
+        tp_size, sequence_parallel, tp_ep_size = self._moe_rows_shape
+        rows = dispatched_row_bound(max(max_tokens, 1), tp_size, sequence_parallel, tp_ep_size)
+        return rows if rows < self._moe_full_rows else None
+
+    def _sync_moe_row_bound_dims(
+        self, local_batch_dims: InferenceBatchDimensions, local_padded_tokens: int = 0
+    ) -> Tuple[Optional[InferenceBatchDimensions], int]:
+        """All-reduce-max this step's batch dimensions over the ranks the MoE gathers from.
+
+        Args:
+            local_batch_dims: This rank's (unpadded) batch dimensions.
+            local_padded_tokens: Tokens this rank's step runs with, graphed or eager.
+
+        Returns:
+            (decode-only dimensions with the largest token and request counts, or None if any rank
+            has a prefill request; the largest `local_padded_tokens`). The dimensions are the same
+            on every rank, so matching a graph with them selects the same bucket everywhere. The
+            idle EP ranks' dummy step takes part.
+        """
+        group = self._moe_row_bound_sync_group
+        local_vals = (
+            local_batch_dims.token_count,
+            local_batch_dims.decode_req_count,
+            int(local_batch_dims.prefill_req_count > 0),
+            local_padded_tokens,
+        )
+        if get_pg_size(group) <= 1:
+            max_vals = local_vals
+        elif self._ep_zmq_communicator is not None and group is self.expert_model_parallel_group:
+            # CPU-only reduction over the EP group: no NCCL kernel on the compute stream.
+            max_vals = self._ep_zmq_communicator.sync_all_reduce_max(*local_vals)
+        else:
+            sync_tensor = torch.tensor(
+                local_vals, dtype=torch.int32, device=torch.cuda.current_device()
+            )
+            torch.distributed.all_reduce(
+                sync_tensor, op=torch.distributed.ReduceOp.MAX, group=group
+            )
+            max_vals = sync_tensor.tolist()
+        max_tokens, max_decode_requests, any_non_decode, max_padded_tokens = max_vals
+        if any_non_decode:
+            return None, max_padded_tokens
+        return (
+            InferenceBatchDimensions(
+                token_count=max_tokens, prefill_req_count=0, decode_req_count=max_decode_requests
+            ),
+            max_padded_tokens,
+        )
+
+    def _match_graph_and_moe_row_bound(
+        self, batch_dimensions: InferenceBatchDimensions
+    ) -> Tuple[Optional[InferenceBatchDimensions], Optional[int]]:
+        """This step's CUDA graph (None: eager) and FlashInfer MoE row bound (None: full rows).
+
+        - Every gathering rank decode-only (one EP agreement): every rank matches the decode
+          graph to the largest batch and runs it under its own bound; eager if none fits, under
+          the bound over all decode-only steps.
+        - Otherwise each rank runs its own loose graph, or eager, under the loose bound: no rank
+          feeds more rows than the largest graph's. When the loose bound is below the full buffer,
+          the agreement also carries every rank's padded token count; if one exceeds the largest
+          graph's, every rank runs eager under the bound of that count.
+        """
+        match = lambda dims, graphs: CUDAGraphBatchDimensionBuilder.match_graph_config(
+            dims,
+            graphs,
+            strict=self.is_hybrid_model,
+            match_ep_token_counts=False,
+            num_speculative_tokens=self.num_speculative_tokens,
+        )
+        local_graph = None
+        local_padded_tokens = 0
+        if self._moe_loose_row_bound is not None:
+            local_graph = match(batch_dimensions, self._moe_loose_graphs)
+            local_padded_tokens = (
+                local_graph.token_count
+                if local_graph is not None
+                else self._eager_padded_batch_dimensions(self.num_prefill_requests == 0).token_count
+            )
+        synced_decode_dims, max_padded_tokens = None, 0
+        if self._moe_row_bound_sync:
+            synced_decode_dims, max_padded_tokens = self._sync_moe_row_bound_dims(
+                batch_dimensions, local_padded_tokens
+            )
+        if synced_decode_dims is not None and self._moe_tight_decode_graphs:
+            graph = match(synced_decode_dims, self._moe_tight_graphs)
+            if graph is None:
+                return None, self._moe_eager_decode_row_bound
+            return graph, graph.moe_row_bound
+        if max_padded_tokens > self._moe_max_graph_tokens:
+            return None, self._moe_rows_for_tokens(
+                max(max_padded_tokens + self._moe_seam_rows, self.max_decode_only_token_count)
+            )
+        if self._moe_loose_row_bound is None:
+            local_graph = match(batch_dimensions, self._moe_loose_graphs)
+        return local_graph, self._moe_loose_row_bound
+
+    def _eager_padded_batch_dimensions(self, decode_only: bool) -> InferenceBatchDimensions:
+        """Padded batch dimensions of this step if it runs eager (no CUDA graph).
+
+        Args:
+            decode_only: Whether the step runs the decode-only implementation.
+        """
+        if decode_only:
+            if self.num_speculative_tokens > 0:
+                padded_decode_req_count = min(
+                    self.max_requests, self.round_up_requests(self.num_decode_requests)
+                )
+                padded_token_count = padded_decode_req_count * (self.num_speculative_tokens + 1)
+            else:
+                padded_token_count = min(
+                    self.max_tokens,
+                    self.max_requests,
+                    self.round_up_tokens(self.active_token_count),
+                )
+                padded_decode_req_count = padded_token_count
+            padded_prefill_req_count = 0
+        else:
+            padded_token_count = min(self.max_tokens, self.round_up_tokens(self.active_token_count))
+            target_padding_req_count = min(
+                self.max_requests,
+                self.round_up_requests(self.total_request_count - self.paused_request_count),
+            )
+            padded_decode_req_count = self.num_decode_requests
+            padded_prefill_req_count = target_padding_req_count - padded_decode_req_count
+        return InferenceBatchDimensions(
+            token_count=padded_token_count,
+            prefill_req_count=padded_prefill_req_count,
+            decode_req_count=padded_decode_req_count,
+        )
+
+    def moe_row_bound_this_step(self) -> Optional[int]:
+        """Rows the FlashInfer MoE kernels process this step (None: the full dispatcher buffer).
+
+        A graphed step's bound is the one its graph was captured with. See
+        `_match_graph_and_moe_row_bound`.
+        """
+        return self._moe_step_row_bound
+
+    def _check_role_graphs_cover_eager_step(self, batch_dimensions: InferenceBatchDimensions):
+        """Warn (once) if a graph dropped for this disaggregation role would match an eager step.
+
+        `CUDAGraphBatchDimensionBuilder.graphs_for_disaggregation_role` keeps every graph the
+        role's steps can match, so this does not happen; the check makes a step it missed
+        visible instead of silently running eager. A PD decode engine's eviction-recovery
+        prefills run eager by design (logged once).
+        """
+        if self._role_graph_check_warned:
+            return
+        if self.config.disaggregation_role == "decode" and batch_dimensions.prefill_req_count > 0:
+            if not self._role_graph_recovery_logged:
+                self._role_graph_recovery_logged = True
+                logging.info(
+                    "PD decode engine: eviction-recovery prefill step %s runs eager",
+                    batch_dimensions,
+                )
+            return
+        match = lambda graphs: CUDAGraphBatchDimensionBuilder.match_graph_config(
+            batch_dimensions,
+            graphs,
+            strict=self.is_hybrid_model,
+            match_ep_token_counts=False,
+            num_speculative_tokens=self.num_speculative_tokens,
+        )
+        full_graphs, role_graphs = self._role_graph_check
+        if match(full_graphs) != match(role_graphs):
+            self._role_graph_check_warned = True
+            logging.warning(
+                "PD %s engine ran a step eager that a CUDA graph dropped for its role would "
+                "cover: %s",
+                self.config.disaggregation_role,
+                batch_dimensions,
+            )
 
     def using_cuda_graph_this_step(self) -> bool:
         """Returns True if cuda graphs are being used for this step."""
@@ -3225,11 +3544,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             self.add_dummy_requests_for_cudagraph_capture(construct_graph_dimensions)
         elif is_expert_parallel_dummy_cuda_graph_step:
             self.add_dummy_requests_for_expert_parallel_step(
-                InferenceBatchDimensions(
-                    token_count=self.num_speculative_tokens + 1,
-                    prefill_req_count=0,
-                    decode_req_count=1,
-                )
+                InferenceBatchDimensions.expert_parallel_dummy(self.num_speculative_tokens)
             )
 
         batch_dimensions = InferenceBatchDimensions(
@@ -3240,30 +3555,28 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         self.batch_dimensions = batch_dimensions
 
-        best_graph = CUDAGraphBatchDimensionBuilder.match_graph_config(
-            batch_dimensions,
-            self.cuda_graph_batch_dimensions_list,
-            strict=self.is_hybrid_model,
-            ep_group=self.expert_model_parallel_group,
-            match_ep_token_counts=self._nccl_ep_dispatcher or self._training_ep_dispatcher,
-            ep_zmq_communicator=self._ep_zmq_communicator,
-            num_speculative_tokens=self.num_speculative_tokens,
-        )
-        if self._sync_ep_decode_only:
-            self._ep_decode_only = (
-                InferenceBatchDimensions.adjust_batch_dims_for_expert_parallelism(
-                    batch_dimensions,
-                    ep_group=self.expert_model_parallel_group,
-                    ep_zmq_communicator=self._ep_zmq_communicator,
-                )
-                is not None
+        if self._moe_row_bound and self.is_creating_cuda_graphs:
+            # Capture the requested graph itself: matching may pick its other MoE-row-bound
+            # variant. Every rank captures the same list in lockstep.
+            best_graph = construct_graph_dimensions
+            self._moe_step_row_bound = best_graph.moe_row_bound
+        elif self._moe_row_bound:
+            best_graph, self._moe_step_row_bound = self._match_graph_and_moe_row_bound(
+                batch_dimensions
             )
-            # Decode graphs may have been captured with the token bound, so a decode-only
-            # rank must not replay one while another EP rank is prefilling.
-            if not self._ep_decode_only and best_graph is not None:
-                if best_graph.prefill_req_count == 0:
-                    best_graph = None
+        else:
+            best_graph = CUDAGraphBatchDimensionBuilder.match_graph_config(
+                batch_dimensions,
+                self.cuda_graph_batch_dimensions_list,
+                strict=self.is_hybrid_model,
+                ep_group=self.expert_model_parallel_group,
+                match_ep_token_counts=self._nccl_ep_dispatcher or self._training_ep_dispatcher,
+                ep_zmq_communicator=self._ep_zmq_communicator,
+                num_speculative_tokens=self.num_speculative_tokens,
+            )
         self._using_cuda_graph_this_step = best_graph is not None
+        if best_graph is None and self._role_graph_check is not None:
+            self._check_role_graphs_cover_eager_step(batch_dimensions)
 
         if construct_graph_dimensions is not None:
             assert self._using_cuda_graph_this_step
@@ -3271,34 +3584,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         if self.using_cuda_graph_this_step():
             self.padded_batch_dimensions = best_graph
         else:
-            if self.is_decode_only():
-                if self.num_speculative_tokens > 0:
-                    padded_decode_req_count = min(
-                        self.max_requests, self.round_up_requests(self.num_decode_requests)
-                    )
-                    padded_token_count = padded_decode_req_count * (self.num_speculative_tokens + 1)
-                else:
-                    padded_token_count = min(
-                        self.max_tokens,
-                        self.max_requests,
-                        self.round_up_tokens(self.active_token_count),
-                    )
-                    padded_decode_req_count = padded_token_count
-                padded_prefill_req_count = 0
-            else:
-                padded_token_count = min(
-                    self.max_tokens, self.round_up_tokens(self.active_token_count)
-                )
-                target_padding_req_count = min(
-                    self.max_requests,
-                    self.round_up_requests(self.total_request_count - self.paused_request_count),
-                )
-                padded_decode_req_count = self.num_decode_requests
-                padded_prefill_req_count = target_padding_req_count - padded_decode_req_count
-            self.padded_batch_dimensions = InferenceBatchDimensions(
-                token_count=padded_token_count,
-                prefill_req_count=padded_prefill_req_count,
-                decode_req_count=padded_decode_req_count,
+            self.padded_batch_dimensions = self._eager_padded_batch_dimensions(
+                self.is_decode_only()
             )
         self.padded_active_token_count = self.padded_batch_dimensions.token_count
         self.padded_active_request_count = self.padded_batch_dimensions.req_count
@@ -3550,11 +3837,17 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         self._pending_mamba_restores.clear()
 
         # Batch-zero newly allocated Mamba slots.
+        # Sync-free: the slot list is staged in pinned memory and copied asynchronously, and
+        # `index_fill_` passes the zero as a kernel argument. Building the index on the device
+        # from a Python list, or assigning a Python scalar through an index tensor, is a blocking
+        # H2D that synchronizes the host with all queued work (every EP dummy step zeroes its
+        # dummy request's slot here).
         if self._pending_mamba_zeros:
             device = self.mamba_conv_states.device
-            indices = torch.tensor(self._pending_mamba_zeros, dtype=torch.long, device=device)
-            self.mamba_conv_states[:, indices] = 0.0
-            self.mamba_ssm_states[:, indices] = 0.0
+            indices = torch.tensor(self._pending_mamba_zeros, dtype=torch.long, pin_memory=True)
+            indices = indices.to(device, non_blocking=True)
+            self.mamba_conv_states.index_fill_(1, indices, 0.0)
+            self.mamba_ssm_states.index_fill_(1, indices, 0.0)
             self._pending_mamba_zeros.clear()
 
     def transfer_bookkeeping_to_gpu(
@@ -3674,7 +3967,10 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         return done_event
 
     def copy_async_sched_sample_to_forward(
-        self, sampled_tokens_cuda: Tensor, sampled_mtp_tokens_cuda: Optional[Tensor] = None
+        self,
+        sampled_tokens_cuda: Tensor,
+        sampled_mtp_tokens_cuda: Optional[Tensor] = None,
+        appended_request_count: int = 0,
     ) -> None:
         """Populate GPU input token IDs from sampled CUDA tokens for async scheduling.
 
@@ -3683,13 +3979,22 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         this direct GPU copy populates the live input-ID view without waiting
         for the sample's CPU copy.
 
+        Requests admitted after the pending forward (trailing rows, e.g. completed
+        disaggregated KV imports) take no sample: their input IDs were staged on the
+        CPU at admission and are copied from the pinned staging rows. The caller must
+        order this copy before the bookkeeping-publish event that guards the source.
+
         Args:
             sampled_tokens_cuda (Tensor): 1D CUDA tensor containing one sampled
-                token per active decode request.
+                token per sampled request.
             sampled_mtp_tokens_cuda (Optional[Tensor]): MTP draft tokens with shape
-                ``[num_speculative_tokens, active_request_count]``.
+                ``[num_speculative_tokens, sampled_request_count]``.
+            appended_request_count (int): Number of trailing active requests that
+                were admitted after the pending forward and are not sampled.
         """
-        active_request_count = self.total_request_count - self.paused_request_count
+        active_request_count = (
+            self.total_request_count - self.paused_request_count - appended_request_count
+        )
 
         if self.num_speculative_tokens > 0:
             expected_shape = (self.num_speculative_tokens, active_request_count)
@@ -3711,6 +4016,12 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         grouped_tokens[:, 0].copy_(sampled_tokens_cuda, non_blocking=True)
         if sampled_mtp_tokens_cuda is not None:
             grouped_tokens[:, 1:].copy_(sampled_mtp_tokens_cuda.transpose(0, 1), non_blocking=True)
+        if appended_request_count > 0:
+            appended_end = token_count + appended_request_count * tokens_per_request
+            self.gpu_view.token_to_input_ids[token_count:appended_end].copy_(
+                self.token_to_input_ids[token_count:appended_end], non_blocking=True
+            )
+            token_count = appended_end
         if token_count < self.padded_active_token_count:
             self.gpu_view.token_to_input_ids[token_count : self.padded_active_token_count].zero_()
 

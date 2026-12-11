@@ -359,6 +359,40 @@ def _unwrap_output(output) -> torch.Tensor:
     return output
 
 
+def _in_place_output(out: torch.Tensor | None, rows: int, hidden_size: int) -> torch.Tensor | None:
+    """``out[:rows]`` when the kernel can write it directly, else None.
+
+    The FlashInfer MoE kernels write a BF16 ``[rows, hidden_size]`` output. A BF16 buffer
+    (the NVLS combine buffer under inference_moe_combine_precision='bf16') whose rows are
+    that wide is written in place; an FP32 buffer gets a copy of the BF16 output.
+    """
+    if (
+        out is None
+        or out.dtype != torch.bfloat16
+        or out.dim() != 2
+        or out.shape[0] < rows
+        or out.shape[1] != hidden_size
+        or not out.is_contiguous()
+    ):
+        return None
+    return out[:rows]
+
+
+def _store_output(output: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor:
+    """Return ``out`` holding ``output`` in its leading rows (a no-op after an in-place
+    write), or ``output`` itself when there is no ``out``."""
+    if out is None:
+        return output
+    if output.data_ptr() == out.data_ptr():
+        return out
+    if out.shape[0] < output.shape[0] or out.shape[1:] != output.shape[1:]:
+        raise ValueError(
+            f"output buffer shape {tuple(out.shape)} cannot hold {tuple(output.shape)}"
+        )
+    out[: output.shape[0]].copy_(output)
+    return out
+
+
 def quantize_routed_mxfp8_input(
     hidden_states: torch.Tensor, padded_hidden_size: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -380,24 +414,35 @@ def quantize_routed_mxfp8_input(
     return quantized_hidden, hidden_scale
 
 
-def select_routed_mxfp8_active_rows(
-    full_rows: int, *, token_capacity: int | None, use_bounded_rows: bool
-) -> tuple[int, str]:
+def select_routed_mxfp8_active_rows(full_rows: int, bounded_rows: int | None) -> tuple[int, str]:
     """Select the graph-stable row count for one routed-MoE invocation.
 
-    The controller enables a bounded prefix only for a decode-only graph whose
-    static EP-wide token bound fits the configured capacity. All other graphs
-    retain the full dispatcher buffer so prompt tokens are never truncated.
+    ``bounded_rows`` is the step's host-known bound on the gathered rows
+    (``DynamicInferenceContext.moe_row_bound_this_step``, baked into its CUDA graph); every
+    row that can hold a real token lies below it. None processes the full buffer.
     """
     if full_rows <= 0:
         raise ValueError(f"full_rows must be positive; got {full_rows}")
-    if token_capacity is None:
+    if bounded_rows is None:
         return full_rows, "full"
-    if token_capacity <= 0:
-        raise ValueError(f"token_capacity must be positive; got {token_capacity}")
-    if use_bounded_rows:
-        return min(token_capacity, full_rows), "bounded-decode"
-    return full_rows, "full"
+    if bounded_rows <= 0:
+        raise ValueError(f"bounded_rows must be positive; got {bounded_rows}")
+    return min(bounded_rows, full_rows), "bounded"
+
+
+def log_routed_moe_token_policy(policy: str, active_rows: int, full_rows: int) -> None:
+    """Log each distinct bounded (active rows, full rows) choice once per process."""
+    if policy == "full":
+        return
+    policy_key = (policy, active_rows, full_rows)
+    if policy_key not in _LOGGED_TOKEN_POLICIES:
+        _LOGGED_TOKEN_POLICIES.add(policy_key)
+        logger.info(
+            "FlashInfer MXFP8 token policy: %s active_rows=%d full_rows=%d",
+            policy,
+            active_rows,
+            full_rows,
+        )
 
 
 def flashinfer_cutlass_mxfp8_moe(
@@ -457,23 +502,16 @@ def flashinfer_cutlass_mxfp8_moe(
             use_mxfp8_act_scaling=True,
             activation_type=activation_type,
             swizzled_input_sf=True,
+            output=_in_place_output(out, hidden_states.shape[0], fc2_weight.logical_rows),
         )
     )
-
-    if out is not None:
-        if out.shape[0] < output.shape[0] or out.shape[1:] != output.shape[1:]:
-            raise ValueError(
-                f"output buffer shape {tuple(out.shape)} cannot hold {tuple(output.shape)}"
-            )
-        out[: output.shape[0]].copy_(output)
-        return out
-    return output
+    return _store_output(output, out)
 
 
 def flashinfer_routed_mxfp8_moe_prequantized(
     quantized_hidden: torch.Tensor,
     hidden_scale: torch.Tensor,
-    packed_routing: torch.Tensor,
+    packed_routing: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     fc1_weight: FlashInferRoutedMXFP8Weight,
     fc2_weight: FlashInferRoutedMXFP8Weight,
     *,
@@ -481,8 +519,16 @@ def flashinfer_routed_mxfp8_moe_prequantized(
     local_expert_offset: int,
     top_k: int,
     activation_type: int,
+    activation_clamp_limit: torch.Tensor | None = None,
+    output: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Launch routed MXFP8 MoE with prequantized input and packed routing."""
+    """Launch routed MXFP8 MoE with prequantized input and precomputed routing.
+
+    ``output``, if given, is a BF16 ``[tokens, fc2 rows]`` tensor the kernel finalizes into;
+    it requires FC2 rows without padding (a multiple of 128).
+    """
+    if output is not None and fc2_weight.padded_rows != fc2_weight.logical_rows:
+        raise ValueError("an in-place routed MoE output needs unpadded FC2 rows")
     require_flashinfer_routed_mxfp8()
     output = trtllm_fp8_block_scale_routed_moe(
         topk_ids=packed_routing,
@@ -501,7 +547,7 @@ def flashinfer_routed_mxfp8_moe_prequantized(
         local_expert_offset=local_expert_offset,
         local_num_experts=fc1_weight.data.shape[0],
         routed_scaling_factor=None,
-        # Packed precomputed routing consumes these weights as-is; no routing
+        # Precomputed routing consumes these weights as-is; no routing
         # softmax or top-k renormalization is applied.
         routing_method_type=0,
         use_shuffled_weight=True,
@@ -510,6 +556,8 @@ def flashinfer_routed_mxfp8_moe_prequantized(
         tune_max_num_tokens=max(quantized_hidden.shape[0], 128),
         fp8_quantization_type=Fp8QuantizationType.MxFp8,
         activation_type=activation_type,
+        gemm1_clamp_limit=activation_clamp_limit,
+        output=output,
     )
     return _unwrap_output(output)[:, : fc2_weight.logical_rows]
 
@@ -525,15 +573,13 @@ def flashinfer_routed_mxfp8_moe(
     local_expert_offset: int,
     activation_type: int,
     out: torch.Tensor | None = None,
-    token_capacity: int | None = None,
-    use_bounded_rows: bool = False,
+    bounded_rows: int | None = None,
+    activation_clamp_limit: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run the FlashInfer TRT-LLM routed MXFP8 MoE kernel.
 
-    When token_capacity is set and the controller marks the current graph safe,
-    only that fixed prefix is processed. Prefill, mixed steps, and too-large decode
-    configurations process the full input.
-    Invalid rows in the bounded prefix must already have expert ID -1.
+    Only the first ``bounded_rows`` rows (the step's row bound) are processed; None
+    processes the full input. Invalid rows in that prefix must already have expert ID -1.
 
     The row choice is made when each CUDA graph is built, so graph replay sees fixed
     shapes/addresses.
@@ -553,21 +599,8 @@ def flashinfer_routed_mxfp8_moe(
         )
 
     full_rows = hidden_states.shape[0]
-    active_rows, policy = select_routed_mxfp8_active_rows(
-        full_rows, token_capacity=token_capacity, use_bounded_rows=use_bounded_rows
-    )
-    if token_capacity is not None:
-        policy_key = (policy, token_capacity, full_rows)
-        if policy_key not in _LOGGED_TOKEN_POLICIES:
-            _LOGGED_TOKEN_POLICIES.add(policy_key)
-            logger.info(
-                "FlashInfer MXFP8 token policy: %s active_rows=%d full_rows=%d "
-                "configured_capacity=%d",
-                policy,
-                active_rows,
-                full_rows,
-                token_capacity,
-            )
+    active_rows, policy = select_routed_mxfp8_active_rows(full_rows, bounded_rows)
+    log_routed_moe_token_policy(policy, active_rows, full_rows)
 
     selected_hidden_states = hidden_states[:active_rows]
     selected_routing_map = routing_map[:active_rows]
@@ -575,7 +608,17 @@ def flashinfer_routed_mxfp8_moe(
     quantized_hidden, hidden_scale = quantize_routed_mxfp8_input(
         selected_hidden_states, fc1_weight.padded_cols
     )
-    packed_routing = pack_routed_mxfp8_routing(selected_routing_map, selected_probabilities)
+    if activation_clamp_limit is not None:
+        # Preserve the FP32 routing probabilities used by the previous CUTLASS
+        # path. Packed routing rounds them to BF16. Padding must contribute zero.
+        invalid = selected_routing_map < 0
+        outside_expert = (local_expert_offset + fc1_weight.data.shape[0]) % num_experts
+        packed_routing = (
+            selected_routing_map.to(torch.int32).masked_fill(invalid, outside_expert),
+            selected_probabilities.masked_fill(invalid, 0),
+        )
+    else:
+        packed_routing = pack_routed_mxfp8_routing(selected_routing_map, selected_probabilities)
     output = flashinfer_routed_mxfp8_moe_prequantized(
         quantized_hidden,
         hidden_scale,
@@ -586,13 +629,11 @@ def flashinfer_routed_mxfp8_moe(
         local_expert_offset=local_expert_offset,
         top_k=selected_routing_map.shape[1],
         activation_type=activation_type,
+        activation_clamp_limit=activation_clamp_limit,
+        output=(
+            _in_place_output(out, active_rows, fc2_weight.logical_rows)
+            if fc2_weight.padded_rows == fc2_weight.logical_rows
+            else None
+        ),
     )
-
-    if out is not None:
-        if out.shape[0] < output.shape[0] or out.shape[1:] != output.shape[1:]:
-            raise ValueError(
-                f"output buffer shape {tuple(out.shape)} cannot hold {tuple(output.shape)}"
-            )
-        out[: output.shape[0]].copy_(output)
-        return out
-    return output
+    return _store_output(output, out)

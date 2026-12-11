@@ -108,10 +108,10 @@ from megatron.core.inference.moe.flashinfer_mxfp8 import (
     attach_routed_mxfp8_writeback,
     flashinfer_cutlass_mxfp8_moe,
     flashinfer_routed_mxfp8_moe,
-    prepare_cutlass_mxfp8_weights,
+    log_routed_moe_token_policy,
     prepare_routed_mxfp8_weights,
-    require_flashinfer_cutlass_mxfp8,
     require_flashinfer_routed_mxfp8,
+    select_routed_mxfp8_active_rows,
 )
 from megatron.core.inference.moe.flashinfer_nvfp4 import (
     flashinfer_routed_nvfp4_moe,
@@ -1436,6 +1436,21 @@ class TEGroupedMLP(MegatronModule):
         self.linear_fc1.backward_dw()
 
 
+def _bf16_combine_rows(combine_buffer: Optional[torch.Tensor], rows: int) -> Optional[torch.Tensor]:
+    """The first ``rows`` rows of a BF16 NVLS combine buffer, for an in-place kernel write.
+
+    None when there is no combine buffer, it is FP32 (inference_moe_combine_precision='fp32')
+    or it has fewer rows.
+    """
+    if (
+        combine_buffer is None
+        or combine_buffer.dtype != torch.bfloat16
+        or combine_buffer.shape[0] < rows
+    ):
+        return None
+    return combine_buffer[:rows]
+
+
 class InferenceGroupedMLP(TEGroupedMLP):
     """Inference-optimized GroupedMLP with GPU-resident offsets.
 
@@ -1490,7 +1505,6 @@ class InferenceGroupedMLP(TEGroupedMLP):
         # violating FlashInfer's FP32 ABI. Keep this graph-stable tensor unregistered.
         self._flashinfer_clamp_limit = None
         self._nvls_dispatcher = config.inference_moe_token_dispatcher_type == 'nvls'
-        self._flashinfer_mxfp8_token_capacity = config.inference_flashinfer_mxfp8_token_capacity
         self._nemotron_experts = None
         from megatron.core.inference.moe.flashinfer_nemotron import supports_flashinfer_nemotron
 
@@ -1504,7 +1518,10 @@ class InferenceGroupedMLP(TEGroupedMLP):
             and self._activation_clamp_scale is not None
         ):
             self._flashinfer_clamp_limit = torch.full(
-                (1,), self._activation_clamp_scale, dtype=torch.float32, device=device
+                (self.num_local_experts if self._uses_mxfp8_weights else 1,),
+                self._activation_clamp_scale,
+                dtype=torch.float32,
+                device=device,
             )
 
     def _resolve_flashinfer_activation_type(self):
@@ -1621,8 +1638,8 @@ class InferenceGroupedMLP(TEGroupedMLP):
     def _build_concatenated_mxfp8_weights(self):
         """Build contiguous expert stacks after checkpoint loading.
 
-        Torch, vLLM and FlashInfer CUTLASS rebind each per-expert MXFP8Tensor to
-        its stacked view. FlashInfer routed derives a shuffled Major-K stack and makes
+        Torch and vLLM rebind each per-expert MXFP8Tensor to its stacked view.
+        FlashInfer routed derives a shuffled Major-K stack and makes
         the canonical tensors write through to it, releasing their storage.
         """
 
@@ -1652,25 +1669,13 @@ class InferenceGroupedMLP(TEGroupedMLP):
                     weight.scale = stacked.scale[i]
             self._uses_mxfp8_weights = True
             return
-        use_flashinfer_cutlass = use_flashinfer and self._activation_clamp_scale is not None
         backend = resolve_mxfp8_backend(self.inference_grouped_gemm_backend)
-        if use_flashinfer_cutlass:
-            require_flashinfer_cutlass_mxfp8()
-        elif use_flashinfer:
+        if use_flashinfer:
             require_flashinfer_routed_mxfp8()
         for linear_name, buf_name in InferenceGroupedMLP._EXPERT_WEIGHT_GROUPS:
             linear = getattr(self, linear_name)
             stacked_weight = self._stack_mxfp8_linear_weight(linear_name, backend)
-            if use_flashinfer_cutlass:
-                concatenated_weight = prepare_cutlass_mxfp8_weights(stacked_weight)
-                logger.info(
-                    "Prepared FlashInfer CUTLASS MXFP8 %s weights: experts=%d shape=(%d, %d)",
-                    linear_name,
-                    self.num_local_experts,
-                    concatenated_weight.logical_rows,
-                    concatenated_weight.logical_cols,
-                )
-            elif use_flashinfer:
+            if use_flashinfer:
                 concatenated_weight = prepare_routed_mxfp8_weights(stacked_weight)
                 logger.info(
                     "Prepared FlashInfer routed MXFP8 %s weights: experts=%d "
@@ -1690,8 +1695,8 @@ class InferenceGroupedMLP(TEGroupedMLP):
             setattr(self, buf_name, concatenated_weight)
 
             # Preserve the wrappers referenced by refit plans; only redirect their
-            # storage. CUTLASS's packed-int32 scales view these same canonical bytes.
-            if not use_flashinfer or use_flashinfer_cutlass:
+            # storage; FlashInfer's writeback views were installed above.
+            if not use_flashinfer:
                 for i in range(self.num_local_experts):
                     w = getattr(linear, f'weight{i}')
                     if isinstance(w, MXFP8Tensor):
@@ -1843,13 +1848,14 @@ class InferenceGroupedMLP(TEGroupedMLP):
                 for tensor in tensors:
                     if tensor.is_cuda:
                         tensor.record_stream(torch.cuda.current_stream(tensor.device))
-        self._build_flashinfer_clamp_limit(self.linear_fc1.weight0.device)
+        weight_device = self.linear_fc1.weight0.device
         if InferenceGroupedMLP._expert_weights_use_mxfp8(self):
             self._build_concatenated_mxfp8_weights()
         else:
             self._build_concatenated_weights()
             if self._nvfp4_recipe is not None:
                 self._build_flashinfer_nvfp4_weights()
+        self._build_flashinfer_clamp_limit(weight_device)
         self._concatenated_weights_built = True
 
     def _flashinfer_forward(self, hidden_states, routing_map, probs):
@@ -1869,6 +1875,7 @@ class InferenceGroupedMLP(TEGroupedMLP):
                     hidden_states,
                     routing_map,
                     probs,
+                    bounded_rows=InferenceMode.moe_row_bound(),
                     out=NVLSAllGatherVDispatcher._get_rsv_tensor(),
                 ),
                 None,
@@ -1903,8 +1910,8 @@ class InferenceGroupedMLP(TEGroupedMLP):
                     local_expert_offset=self.ep_group.rank() * self.num_local_experts,
                     activation_type=self._flashinfer_activation_type.value,
                     out=out,
-                    token_capacity=self._flashinfer_mxfp8_token_capacity,
-                    use_bounded_rows=InferenceMode.use_bounded_mxfp8_rows(),
+                    bounded_rows=InferenceMode.moe_row_bound(),
+                    activation_clamp_limit=self._flashinfer_clamp_limit,
                 )
             return output, None
         if self._nvfp4_weights is not None:
@@ -1917,14 +1924,26 @@ class InferenceGroupedMLP(TEGroupedMLP):
                 local_expert_offset=self.ep_group.rank() * self.num_local_experts,
                 activation_type=self._flashinfer_activation_type.value,
                 out=(NVLSAllGatherVDispatcher._get_rsv_tensor() if self._nvls_dispatcher else None),
-                token_capacity=self._flashinfer_mxfp8_token_capacity,
-                use_bounded_rows=InferenceMode.use_bounded_mxfp8_rows(),
+                bounded_rows=InferenceMode.moe_row_bound(),
             )
             return output, None
+        # BF16 experts in an MXFP8 or NVFP4 model (e.g. an MTP block kept in BF16) take the
+        # step's bounded row prefix too: the bound covers every forward's gathered rows, whatever
+        # the expert precision. The bounded output goes straight into the reduce-scatter-v
+        # buffer, which reads back only the rows below the all-gather-v's valid count.
+        full_rows = hidden_states.shape[0]
+        active_rows, policy = select_routed_mxfp8_active_rows(
+            full_rows, InferenceMode.moe_row_bound()
+        )
+        rsv = NVLSAllGatherVDispatcher._get_rsv_tensor() if self._nvls_dispatcher else None
+        bounded = active_rows < full_rows and rsv is not None and rsv.shape[0] >= full_rows
+        rows = active_rows if bounded else full_rows
+        if bounded:
+            log_routed_moe_token_policy(policy, active_rows, full_rows)
         output = fused_moe.cutlass_fused_moe(
-            hidden_states,
-            routing_map.int(),
-            probs,
+            hidden_states[:rows],
+            routing_map[:rows].int(),
+            probs[:rows],
             self._fc1_weight,
             self._fc2_weight,
             hidden_states.dtype,
@@ -1937,11 +1956,16 @@ class InferenceGroupedMLP(TEGroupedMLP):
             ),
             ep_size=self.ep_group.size(),
             ep_rank=self.ep_group.rank(),
-            # FlashInfer's BF16 CUTLASS kernel requires a BF16 output, while the
-            # NVLS reduce-scatter buffer is FP32. Let the kernel return BF16;
-            # token_combine() copies it into the symmetric FP32 buffer.
-            output=None,
+            # FlashInfer's BF16 CUTLASS kernel requires a BF16 output. It writes a BF16
+            # NVLS combine buffer in place. With an FP32 one it returns BF16; a bounded
+            # prefix is copied into the buffer here, a full output by token_combine().
+            output=_bf16_combine_rows(rsv, rows),
         )[0]
+        if rsv is not None and output.data_ptr() == rsv.data_ptr():
+            return rsv, None
+        if bounded:
+            rsv[:rows].copy_(output)
+            return rsv, None
         return output, None
 
     def _batch_invariant_kwargs(self) -> Optional[EPInvariantCombineArgs]:

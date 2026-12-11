@@ -5,7 +5,6 @@ import concurrent.futures
 import functools
 import gc
 import logging
-import os
 import warnings
 from datetime import datetime
 from enum import Enum, auto
@@ -82,15 +81,18 @@ def _get_decode_only_log_state(
         Tuple[str, Optional[bool]]: Current step label, including the previous
             step when it differs, and whether to use decode coloring.
     """
-    if mode == AsyncScheduleMode.LEGACY:
-        is_decode_only = bool(decode_only)
-        return ("decode" if is_decode_only else "non-decode"), is_decode_only
-
     current_decode_only = (
         decode_only.launched if decode_only.launched is not None else decode_only.consumed
     )
     if current_decode_only is None:
+        # No forward was consumed or launched, in either mode: e.g. a rank without
+        # local work that joins its expert-parallel peers with a dummy forward.
         return "idle", None
+
+    if mode == AsyncScheduleMode.LEGACY:
+        # A legacy step consumes the forward it launches, so the two states must agree.
+        is_decode_only = bool(decode_only)
+        return ("decode" if is_decode_only else "non-decode"), is_decode_only
 
     step_type = "decode" if current_decode_only else "non-decode"
     if (
@@ -128,6 +130,13 @@ class EngineLoopMixin:
     )
     # CPython's collections per generation at the previous logged step; None before the first.
     _gc_collections_at_last_log: Optional[Tuple[int, ...]] = None
+    # Async-scheduling step ordering since the previous logged step: overlap steps, no-overlap
+    # steps, and the no-overlap steps that had a completed KV import ready to admit.
+    _async_overlap_steps: int = 0
+    _async_no_overlap_steps: int = 0
+    _async_no_overlap_import_steps: int = 0
+    # Completed KV imports admitted into overlapped steps since the previous logged step.
+    _async_overlap_import_admissions: int = 0
 
     async def wait_until(self, state: EngineState):
         """Wait until the engine reaches the given state.
@@ -146,6 +155,12 @@ class EngineLoopMixin:
         """Helper function to notify condition variable when a new request is added."""
         async with self._cond:
             self._cond.notify_all()
+
+    def _admit_kv_imports_into_overlap(self) -> int:
+        """Admit completed KV imports as trailing rows of the overlapped successor forward."""
+        admitted = self._admit_pending_kv_imports()
+        self._async_overlap_import_admissions += admitted
+        return admitted
 
     async def async_forward(self) -> Tuple[Optional[Dict], Dict, float]:
         """Uses `asyncio` for continuous generation.
@@ -177,10 +192,22 @@ class EngineLoopMixin:
         elif mode == AsyncScheduleMode.ASYNC:
             run_async_overlap = self._should_run_async_sched_overlap()
             step_nvtx_range = "AsyncOverlap" if run_async_overlap else "AsyncNoOverlap"
+            if run_async_overlap:
+                self._async_overlap_steps += 1
+            else:
+                self._async_no_overlap_steps += 1
+                self._async_no_overlap_import_steps += int(self.has_admittable_kv_import)
             controller_kwargs = {
                 "run_async_overlap": run_async_overlap,
                 "schedule_waiting_requests": (
                     None if run_async_overlap else self.schedule_waiting_requests
+                ),
+                # Completed KV imports join the overlapped successor forward instead of
+                # forcing a no-overlap step.
+                "admit_requests": (
+                    self._admit_kv_imports_into_overlap
+                    if run_async_overlap and self.has_admittable_kv_import
+                    else None
                 ),
             }
         else:
@@ -225,8 +252,18 @@ class EngineLoopMixin:
             pre_step_context_state,
             will_log_this_step,
         )
-        if will_log_this_step:
-            self.step_start_event.record()
+        # A logging step reports the GPU time of the step before it. That step's work has
+        # completed by the time this step's controller returns (this step consumes its outputs),
+        # so reading its end event does not stall the host on this step's own work. A logging
+        # step whose predecessor was not timed (e.g. an EP dummy step) times itself instead.
+        step_index = self.context.step_count
+        timing_slot = None
+        if self.logging_step_interval > 0 and (
+            (step_index + 2) % self.logging_step_interval == 0
+            or (will_log_this_step and self._timed_steps[(step_index - 1) % 2] != step_index - 1)
+        ):
+            timing_slot = step_index % 2
+            self._step_timing_events[timing_slot][0].record()
         controller_result: DynamicBatchControllerStepResult = (
             await self.controller.async_generate_output_tokens_dynamic_batch(**controller_kwargs)
         )
@@ -237,12 +274,17 @@ class EngineLoopMixin:
             result["completed_requests"] = completed_requests
         if dynamo_helper is not None:
             dynamo_helper.publish_pending_kv_stored_events()
+        if timing_slot is not None:
+            self._step_timing_events[timing_slot][1].record()
+            self._timed_steps[timing_slot] = step_index
+        step_time = 0.0
         if will_log_this_step:
-            self.step_end_event.record()
-            self.step_end_event.synchronize()
-            step_time = self.step_start_event.elapsed_time(self.step_end_event) / 1e3
-        else:
-            step_time = 0.0
+            timed_slot = (step_index - 1) % 2
+            if self._timed_steps[timed_slot] != step_index - 1:
+                timed_slot = step_index % 2
+            start_event, end_event = self._step_timing_events[timed_slot]
+            end_event.synchronize()
+            step_time = start_event.elapsed_time(end_event) / 1e3
         self.context.step_count += 1
         self.context.prefix_cache_lru_clock += 1
 
@@ -540,6 +582,21 @@ class EngineLoopMixin:
                         msa.max_slots,
                     )
             output_str += self._staging_log_suffix()
+            if self.context.config.async_sched_mode == AsyncScheduleMode.ASYNC:
+                output_str += (
+                    " ... async steps (interval): overlap %d, no-overlap %d (import %d), "
+                    "imports admitted in overlap %d"
+                    % (
+                        self._async_overlap_steps,
+                        self._async_no_overlap_steps,
+                        self._async_no_overlap_import_steps,
+                        self._async_overlap_import_admissions,
+                    )
+                )
+                self._async_overlap_import_admissions = 0
+                self._async_overlap_steps = 0
+                self._async_no_overlap_steps = 0
+                self._async_no_overlap_import_steps = 0
             # Collections per generation since the previous logged step;
             # with `gc_mode="defer_full"` the last item (full collections) stays 0 while serving.
             collections = tuple(stats["collections"] for stats in gc.get_stats())
@@ -750,12 +807,6 @@ class EngineLoopMixin:
         """
         self._loop = get_asyncio_loop(loop)
         self.use_coordinator = True
-        self._validate_ep_steps = os.environ.get("MCORE_INFERENCE_VALIDATE_EP_STEPS", "0") == "1"
-        if self._validate_ep_steps:
-            self._ep_passes_at_loop_start = (
-                self.controller._ep_base_passes,
-                self.controller._ep_mtp_passes,
-            )
 
         try:
             while True:
@@ -800,19 +851,10 @@ class EngineLoopMixin:
                         self.state = EngineState.PAUSED
                         self._state_events[EngineState.PAUSED].set()
                     elif global_work > 0:
-                        # At least one EP peer has work: all must participate.
-                        if local_schedulable > 0:
-                            await self.async_step()
-                        else:
-                            # Dummy forward to participate in the EP collective.
-                            self.step_start_event.record()
-                            nvtx_range_push("EP-dummy-forward")
-                            self.controller.dummy_forward()
-                            self.step_end_event.record()
-                            self.step_end_event.synchronize()
-                            nvtx_range_pop("EP-dummy-forward")
-                            self.context.step_count += 1
-                            self.context.prefix_cache_lru_clock += 1
+                        # At least one EP peer has work: all must participate. A step
+                        # that runs no forward, because this rank has no work or admits
+                        # none, joins the peers' collectives with a dummy forward.
+                        await self.async_step()
                     else:
                         # No work, but not all pausing means the engine has drained.
                         self._collect_gc_while_idle()

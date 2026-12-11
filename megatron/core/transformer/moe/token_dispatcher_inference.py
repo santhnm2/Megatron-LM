@@ -32,6 +32,10 @@ from megatron.core.inference.communication.torch_symm_triton import (
     multimem_all_gatherv_3tensor,
     multimem_reduce_scatter_v,
 )
+from megatron.core.inference.communication.torch_symm_triton.kernel_config import (
+    SYMM_MEM_KERNEL_CONFIG,
+    ep_collectives_max_num_blocks,
+)
 from megatron.core.inference.moe import InferenceGroupedGemmBackend, batch_invariant
 from megatron.core.inference.moe.metadata import fused_metadata_update
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
@@ -49,6 +53,64 @@ from megatron.core.transformer.moe.token_dispatcher import MoEAllGatherTokenDisp
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.typed_torch import apply_module
 from megatron.core.utils import get_pg_rank, get_pg_size
+
+
+def dispatched_row_bound(
+    max_tokens: int, tp_size: int, sequence_parallel: bool, tp_ep_size: int
+) -> int:
+    """Upper bound on the rows the NVLS dispatcher gathers when no rank feeds more than
+    ``max_tokens`` tokens.
+
+    The FlashInfer MXFP8/NVFP4 MoE kernels process only a fixed prefix of the gathered rows
+    (``DynamicInferenceContext._moe_row_bound``), and rows past that prefix are silently dropped,
+    so the prefix must cover every row of every rank that can hold a real token.
+
+    Derivation:
+
+    * Layout. The all-gather-v spans the expert tensor-and-model parallel group (``tp_ep_size``
+      = ETP x EP ranks), and every member contributes the rows it claims. ``fused_metadata_update``
+      all-gathers each rank's claimed row count ``n_r`` and places rank ``r``'s rows at offset
+      ``sum(n_j for j < r)``, so every real row lies below ``sum(n_r)``. A forward that refreshes
+      the metadata itself claims its MoE input rows; the MTP forwards claim the count set by
+      ``_mtp_refresh_nvls_metadata``, at most the dispatcher's per-rank slot.
+    * Rows per rank. ``n_r`` is this rank's share of its data-parallel replica's padded token
+      count ``T``. With sequence parallelism the embedding output is scattered over the attention
+      TP group, so ``n_r = ceil(T / tp_size)``. Without sequence parallelism nothing is sharded and
+      every TP rank feeds all ``T`` rows.
+    * ``T``. The caller passes the largest padded token count of any forward of the steps the
+      bound covers, the MTP forwards' claims included:
+      - a decode-only CUDA graph every gathering rank replays (the tight bound): the bucket's
+        token count, at least the fused MTP commit + draft-0 forward's rows for its request count
+        (``CUDAGraphBatchDimensionBuilder.decode_only_graph_token_counts``);
+      - an eager decode-only step: the largest decode-only token count;
+      - any other step (the loose bound): the largest CUDA-graph token count, plus the draft-0 row
+        the varlen MTP forward adds after a final chunk's seam, and at least the largest
+        decode-only token count (an MTP forward's fixed layout of a padded request count).
+
+    So the gathered rows never exceed ``tp_ep_size * n_max``. For example, attention TP8 with
+    sequence parallelism, ETP1, EP32, 128 requests and 2 speculative tokens give a decode-only
+    ``T <= 384``, ``n_max = 48`` and a bound of 1536 rows (4 data-parallel replicas x 384).
+
+    Args:
+        max_tokens: Largest padded token count of one data-parallel replica on the steps the
+            bound covers, before any sequence-parallel scatter.
+        tp_size: Attention tensor-parallel size.
+        sequence_parallel: Whether sequence parallelism scatters tokens over ``tp_size``.
+        tp_ep_size: Size of the expert tensor-and-model parallel group that the dispatcher
+            gathers over (ETP x EP).
+
+    Returns:
+        The maximum number of gathered rows.
+    """
+    if max_tokens <= 0 or tp_size <= 0 or tp_ep_size <= 0:
+        raise ValueError(
+            "dispatched_row_bound needs positive sizes; got "
+            f"max_tokens={max_tokens}, tp_size={tp_size}, tp_ep_size={tp_ep_size}"
+        )
+    rows_per_rank = max_tokens
+    if sequence_parallel and tp_size > 1:
+        rows_per_rank = -(-max_tokens // tp_size)
+    return rows_per_rank * tp_ep_size
 
 
 class InferenceAllGatherDispatcherBase(MoEAllGatherTokenDispatcher):
@@ -329,13 +391,16 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
     _real_token_count_tensor: Optional[torch.Tensor] = None
 
     # ── Class-level symmetric buffer handles (allocated once at model init) ───────
-    # Dtypes: hidden=bf16, routing=int64, probs=fp32, rsv=fp32.
+    # Dtypes: hidden=bf16, routing=int64, probs=fp32,
+    # rsv=fp32 or bf16 (config.inference_moe_combine_precision).
     _symm_agv_hidden: Optional[dict] = None  # {"tensor": ..., "handle": ...}
     _symm_agv_routing: Optional[dict] = None
     _symm_agv_probs: Optional[dict] = None
     _symm_rsv: Optional[dict] = None
     # moe_ep_invariant_combine: the RSV combine finishes the EP-invariant combine tree.
     _ep_invariant_combine: bool = False
+    # Grid cap of the NVLS all-gather-v / reduce-scatter-v (see ep_collectives_max_num_blocks).
+    _ep_max_num_blocks: int = SYMM_MEM_KERNEL_CONFIG.max_num_blocks
 
     @classmethod
     def _get_rsv_tensor(cls) -> Optional[torch.Tensor]:
@@ -385,6 +450,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         cls._symm_agv_probs = None
         cls._symm_rsv = None
         cls._ep_invariant_combine = False
+        cls._ep_max_num_blocks = SYMM_MEM_KERNEL_CONFIG.max_num_blocks
         cls._symm_metadata = None
         cls._real_token_count_tensor = None
 
@@ -396,6 +462,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         hidden_size: int,
         tp_ep_group: torch.distributed.ProcessGroup,
         ep_invariant_combine: bool = False,
+        combine_dtype: torch.dtype = torch.float32,
     ) -> None:
         """Allocate all symmetric buffers and initialize class-level metadata.
 
@@ -412,10 +479,18 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
                 group when expert tensor parallelism is 1).
             ep_invariant_combine: ``moe_ep_invariant_combine``: token_combine sums the
                 rank partials as the top of the EP-invariant combine tree.
+            combine_dtype: Dtype of the RSV (combine) buffer that the experts write their
+                per-rank partial outputs into (config.inference_moe_combine_precision).
+                The reduce-scatter-v reduces in the buffer's dtype (bf16x2 multimem for bf16).
         """
+        assert combine_dtype in (torch.float32, torch.bfloat16), combine_dtype
         tp_ep_size = get_pg_size(tp_ep_group)
         cls._ep_invariant_combine = ep_invariant_combine
         cls._per_rank_worst_case_token_count = per_rank_worst_case_token_count
+        cls._ep_max_num_blocks = ep_collectives_max_num_blocks(
+            torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count,
+            tp_ep_size,
+        )
         global_max = per_rank_worst_case_token_count * tp_ep_size
         device = torch.cuda.current_device()
 
@@ -447,8 +522,8 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         ).maybe_get_tensor(agv_p_shape, dtype=torch.float32)
 
         cls._symm_rsv = SymmetricMemoryManager.get_buffer(
-            "ep_rsv", process_group=tp_ep_group, size_mb=_size_mb(rsv_shape, torch.float32)
-        ).maybe_get_tensor(rsv_shape, dtype=torch.float32)
+            "ep_rsv", process_group=tp_ep_group, size_mb=_size_mb(rsv_shape, combine_dtype)
+        ).maybe_get_tensor(rsv_shape, dtype=combine_dtype)
 
         # Small scratch buffer for fused metadata allgather (WORLD_SIZE int32s).
         cls._symm_metadata = SymmetricMemoryManager.get_buffer(
@@ -628,6 +703,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
             rank_token_offset=rank_token_offset,
             ep_max_tokens=ep_max_tokens,
             per_rank_max_tokens=per_rank_max,
+            max_num_blocks=self.__class__._ep_max_num_blocks,
         )
 
         topk = probs.shape[1]
@@ -655,8 +731,9 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         rather than a hardware multimem reduction.
 
         Args:
-            hidden_states: [global_max, hidden_size] expert outputs (fp32
-                when written directly to the RSV buffer, bf16 otherwise).
+            hidden_states: [global_max, hidden_size] expert outputs: the RSV buffer
+                itself when the experts wrote into it (fp32 or bf16, per
+                inference_moe_combine_precision), else a tensor copied into it.
 
         Returns:
             [local_tokens, hidden_size] bf16 local token outputs.
@@ -686,9 +763,12 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         # bitwise-equal to an fp64 reference), deterministic and
         # batch-invariant; "ordered" (default) uses the explicit fixed
         # rank-order fp32 kernel, deterministic by construction anywhere.
-        reduce_scatter_v = (
-            batch_invariant.ordered_reduce_scatter_v if use_ordered else multimem_reduce_scatter_v
-        )
+        if use_ordered:
+            # symm_mem_sync kernel: its grid stays within the signal pads (default cap).
+            reduce_scatter_v, grid_kwargs = batch_invariant.ordered_reduce_scatter_v, {}
+        else:
+            reduce_scatter_v = multimem_reduce_scatter_v
+            grid_kwargs = {"max_num_blocks": self.__class__._ep_max_num_blocks}
         reduce_scatter_v(
             output,
             rsv["tensor"],
@@ -697,6 +777,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
             ep_max_tokens=self._ep_max_tokens(),
             per_rank_max_tokens=self._per_rank_worst_case_token_count,
             pairwise_tree=ep_invariant,
+            **grid_kwargs,
         )
         return output.to(torch.bfloat16)
 

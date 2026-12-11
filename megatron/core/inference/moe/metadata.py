@@ -38,7 +38,10 @@ try:
 except ImportError:
     _SymmetricMemory = MagicMock()
 
-from megatron.core.inference.communication.torch_symm_triton.barrier import symm_mem_sync
+from megatron.core.inference.communication.torch_symm_triton.barrier import (
+    barrier_ptrs,
+    symm_mem_sync_end,
+)
 from megatron.core.inference.communication.torch_symm_triton.multimem_asm import st_32
 from megatron.core.inference.communication.torch_symm_triton.utils import sync_threads
 
@@ -48,7 +51,8 @@ def _fused_metadata_kernel(
     local_tokens,
     local_buf_ptr,
     multicast_ptr,
-    signal_pad_ptrs,
+    barrier_mc_ptr,
+    barrier_local_ptr,
     step_metadata_ptr,
     RANK: tl.constexpr,
     WORLD_SIZE: tl.constexpr,
@@ -63,7 +67,7 @@ def _fused_metadata_kernel(
         local_tokens: scalar int32, this rank's token count.
         local_buf_ptr: pointer to the local symmetric memory buffer (for reads).
         multicast_ptr: multicast pointer to the symmetric memory buffer (for writes).
-        signal_pad_ptrs: signal pads for barrier synchronization.
+        barrier_mc_ptr, barrier_local_ptr: the buffer's barrier state (barrier_ptrs).
         step_metadata_ptr: pointer to the 3-element int32 output tensor.
         RANK: this rank's index (constexpr).
         WORLD_SIZE: total number of ranks (constexpr).
@@ -79,20 +83,14 @@ def _fused_metadata_kernel(
     val = tl.full([], local_tokens, dtype=tl.uint32)
     st_32(mc_ptr, val, mask, multicast_op=True)
 
-    # 2. Barrier — wait for all ranks to have written.
-    sync_threads()
-    symm_mem_sync(
-        signal_pad_ptrs,
-        None,
-        RANK,
-        WORLD_SIZE,
-        hasPreviousMemAccess=True,
-        hasSubsequentMemAccess=True,
-    )
+    # 2. Barrier — wait for all ranks to have written. The single block is the last block to
+    # reach it, so its threads below WORLD_SIZE wait (acquire) and the sync below orders the
+    # other threads' loads after them.
+    symm_mem_sync_end(barrier_mc_ptr, barrier_local_ptr, 1, RANK, WORLD_SIZE)
     # Triton 3.9 changed the semantics of tl.max here: it now reduces over all 32 threads of the
     # warp (redux.sync.max), including the threads that hold replicated copies of the loaded
     # values, where 3.6 reduced over threads 0..WORLD_SIZE-1 only. Only those threads acquire in
-    # symm_mem_sync, so without this sync the other threads can load a stale token count and
+    # the barrier, so without this sync the other threads can load a stale token count and
     # ep_max_tokens can differ across ranks, which hangs the next EP collective's barrier.
     sync_threads()
 
@@ -122,7 +120,7 @@ def fused_metadata_update(
         local_buf: the local symmetric memory buffer tensor ([WORLD_SIZE] int32).
             Used for reads after the barrier.
         symm_mem_hdl: symmetric memory handle for the metadata buffer.
-            Provides the multicast pointer for writes and signal pads for barrier.
+            Provides the multicast pointer for writes and the barrier state.
         step_metadata: [3] int32 CUDA tensor to write
             [valid_tokens, rank_token_offset, ep_max_tokens] into.
     """
@@ -132,7 +130,7 @@ def fused_metadata_update(
         local_tokens,
         local_buf,
         symm_mem_hdl.multicast_ptr,
-        symm_mem_hdl.signal_pad_ptrs_dev,
+        *barrier_ptrs(symm_mem_hdl),
         step_metadata,
         RANK=symm_mem_hdl.rank,
         WORLD_SIZE=symm_mem_hdl.world_size,

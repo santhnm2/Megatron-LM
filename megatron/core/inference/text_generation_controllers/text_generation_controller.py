@@ -2,6 +2,7 @@
 
 import asyncio
 import concurrent
+import contextlib
 import copy
 import functools
 import logging
@@ -185,6 +186,23 @@ class _AsyncScheduleSampleResult:
 
 
 @dataclass(frozen=True)
+class _AsyncScheduleAppendedRows:
+    """Requests admitted as trailing rows of the successor forward during prepare.
+
+    They are not part of the pending forward: they take no sample from it and are
+    not resolved against it. Their first inputs (the token sampled by the engine that
+    ran their prefill, plus any MTP drafts) were staged on the CPU at admission.
+
+    Attributes:
+        count: Number of trailing request rows.
+        input_ids_cpu: Their staged input IDs, ``[count, num_speculative_tokens + 1]``.
+    """
+
+    count: int
+    input_ids_cpu: Tensor
+
+
+@dataclass(frozen=True)
 class DecodeOnly:
     """Decode-only state for the consumed and launched forwards.
 
@@ -228,6 +246,11 @@ class DynamicBatchControllerStepResult:
     decode_only: DecodeOnly
     output: Optional[Dict] = None
     primer_only: bool = False
+
+    @property
+    def no_op(self) -> bool:
+        """Whether the step ran no forward: it produced no output and launched no primer."""
+        return self.output is None and not self.primer_only
 
 
 @dataclass
@@ -293,10 +316,6 @@ class TextGenerationController(MTPControllerMixin):
     # this set for scalar `in` checks, `extra_eos_token_id_tensor` (a cached view of
     # it) for batched `torch.isin`. Empty => the model declares a single eos.
     extra_eos_token_id_set: frozenset = frozenset()
-
-    # Base forwards (real or dummy) issued since construction. Each runs the base model's
-    # expert-parallel collectives, so EP peers must issue the same sequence.
-    _ep_base_passes: int = 0
 
     # Inference consumes logits in fp32, so they are held and broadcast in fp32.
     # The LM head emits them in fp32 when it can; otherwise they are upcast out of the model.
@@ -451,6 +470,16 @@ class TextGenerationController(MTPControllerMixin):
         self._async_sched_selected_log_probs_cpu_buffer = torch.empty(
             context.max_tokens, dtype=torch.float32, device="cpu", pin_memory=True
         )
+        # Pinned staging for the CPU row indices that compaction sends to the GPU whenever a
+        # request finishes. A pageable host-to-device copy first waits for every kernel already
+        # queued on the stream -- the in-flight successor forward -- so the host would stall for
+        # the rest of that forward. Slots rotate; a slot is rewritten only after a later sample
+        # event has been synchronized, by which point its earlier copy has run.
+        self._index_staging_pinned = [
+            torch.empty(max(max_logits, max_requests), dtype=torch.int64, pin_memory=True)
+            for _ in range(4)
+        ]
+        self._index_staging_slot = 0
         self._async_sched_top_n_log_probs_cpu_buffer = None
         self._async_sched_top_n_token_ids_cpu_buffer = None
         self._async_sched_top_n_capacity = 0
@@ -872,7 +901,6 @@ class TextGenerationController(MTPControllerMixin):
 
         # Remove Float16Module wrapper if it exists
         unwrapped_model = unwrap_model(self.inference_wrapped_model.model)
-        model_config = get_model_config(unwrapped_model)
         set_moe_metadata_sync(unwrapped_model)
 
         # Initialize attention state and optionally publish CPU bookkeeping to GPU.
@@ -911,12 +939,9 @@ class TextGenerationController(MTPControllerMixin):
                 "moe_pad_experts_for_cuda_graph_inference cannot be True when "
                 "transformer_impl is 'inference_optimized'"
             )
-        if moe_pad_experts_for_cuda_graph_inference:
-            if context.using_cuda_graph_this_step():
-                capacity_factor = model_config.num_moe_experts / model_config.moe_router_topk
-                set_decode_expert_padding(unwrapped_model, True, capacity_factor=capacity_factor)
-            else:
-                set_decode_expert_padding(unwrapped_model, False)
+        self._set_expert_padding_for_graph_decision(
+            context.using_cuda_graph_this_step(), unwrapped_model
+        )
 
         if nccl_all_reduce_for_prefill and symmetric_ar_type is not None:
             if context.is_decode_only():
@@ -963,20 +988,10 @@ class TextGenerationController(MTPControllerMixin):
             input_ids (Tensor): The input token IDs.
             position_ids (Tensor): The position IDs.
         """
-        self._ep_base_passes += 1
         context = self.inference_wrapped_model.inference_context
-        token_capacity = self.model_config.inference_flashinfer_mxfp8_token_capacity
-        decode_token_upper_bound = (
-            context.max_requests
-            * (self.num_speculative_tokens + 1)
-            * self.model_config.expert_model_parallel_size
-        )
-        # The bound covers the tokens of all EP ranks, so every EP rank must be decoding.
-        InferenceMode.set_bounded_mxfp8_rows(
-            context.is_ep_decode_only()
-            and token_capacity is not None
-            and decode_token_upper_bound <= token_capacity
-        )
+        # The step's FlashInfer MoE row bound, chosen with its CUDA graph (which bakes it in);
+        # it covers the rows every gathering rank feeds, MTP forwards of this step included.
+        InferenceMode.set_moe_row_bound(context.moe_row_bound_this_step())
         if context.config.materialize_only_last_token_logits:
             logits_seq_len = context.num_last_token_logits
         else:
@@ -1813,35 +1828,80 @@ class TextGenerationController(MTPControllerMixin):
 
         self._run_dummy_serial_mtp_forward()
 
-    def _run_dummy_async_sched_step(self, input_ids: Tensor, position_ids: Tensor) -> None:
-        """Run an async-scheduling dummy step in MTP then base-forward order.
+    def _set_expert_padding_for_graph_decision(self, graphed: bool, unwrapped_model=None) -> None:
+        """Turn MoE expert padding on for a CUDA-graphed step and off for an eager one.
+
+        The graphs were captured with drop-and-pad on. The choice also changes the MoE
+        collectives (a dropless dispatcher gathers per-expert token counts, a padded one does
+        not), so every EP rank must take it from the same EP-synced graph decision.
 
         Args:
-            input_ids (Tensor): Dummy input token IDs.
-            position_ids (Tensor): Dummy input position IDs.
+            graphed (bool): Whether the step the MoE passes belong to uses CUDA graphs.
+            unwrapped_model: The model whose MoE layers to update (default: this controller's).
         """
-        context = self.inference_wrapped_model.inference_context
-        if self.model_config.moe_pad_experts_for_cuda_graph_inference:
-            if not context.using_cuda_graph_this_step():
-                set_decode_expert_padding(self._unwrapped_model, False)
+        if not self.model_config.moe_pad_experts_for_cuda_graph_inference:
+            return
+        if unwrapped_model is None:
+            unwrapped_model = self._unwrapped_model
+        if graphed:
+            model_config = get_model_config(unwrapped_model)
+            capacity_factor = model_config.num_moe_experts / model_config.moe_router_topk
+            set_decode_expert_padding(unwrapped_model, True, capacity_factor=capacity_factor)
+        else:
+            set_decode_expert_padding(unwrapped_model, False)
 
+    def _run_dummy_async_sched_mtp(self) -> None:
+        """Run the MTP half of an async-scheduling dummy step.
+
+        An async-scheduling step with a pending forward runs that forward's MTP passes before
+        this step's context initialization (``MTP -> init -> forward``). The initialization
+        can issue blocking host-side expert-parallel collectives: the batch-dimension sync
+        with the NCCL dispatcher, and the FlashInfer MoE row-bound agreement
+        (``DynamicInferenceContext._match_graph_and_moe_row_bound``). Every rank must reach
+        those at the same point relative to the MTP passes' MoE collectives, else a rank blocked in the
+        host sync never issues the MoE collectives a peer's MTP pass is waiting on. Dummy and
+        primer steps therefore run their MTP mirror before their context initialization too,
+        with the graph decision of the previous initialization, as the real ranks' MTP does.
+
+        That decision is `_mtp_resolved_padded_count` (None iff the previous step was eager),
+        which also sizes the mirror. It sets the MoE expert padding too, as the previous
+        initialization did on every rank. The context's own graph flag cannot be used: an idle
+        rank's previous dummy step reset it, so it reads eager after a graphed step.
+        """
+        self._set_expert_padding_for_graph_decision(
+            getattr(self, "_mtp_resolved_padded_count", None) is not None
+        )
         self._run_dummy_serial_mtp_forward()
-        self._run_dummy_base_forward(input_ids, position_ids)
 
     @torch.inference_mode()
     def dummy_forward(self) -> None:
-        """Run the mode-specific dummy step used by idle expert-parallel ranks."""
+        """Run the mode-specific dummy step used by idle expert-parallel ranks.
+
+        Collective order matches the real steps of the same mode: legacy steps run
+        ``init -> forward -> MTP``, async-scheduling steps ``MTP -> init -> forward``.
+
+        Returns once the step's work is queued and its bookkeeping H2D has landed, without
+        waiting for its forwards. The H2D waits behind the previous step's work, so the host runs
+        at most one step ahead of its GPU, and the pinned bookkeeping buffers are free to
+        restage for the next step.
+        """
         context = self.inference_wrapped_model.inference_context
-        input_ids, position_ids, _ = self._dynamic_step_context_init(is_dummy_forward=True)
+        async_sched = context.config.async_sched_mode == AsyncScheduleMode.ASYNC
+        if async_sched:
+            self._run_dummy_async_sched_mtp()
+        input_ids, position_ids, bookkeeping_done_event = self._dynamic_step_context_init(
+            is_dummy_forward=True, record_bookkeeping_done_event=True
+        )
 
         if context.config.async_sched_mode == AsyncScheduleMode.LEGACY:
             self._run_dummy_legacy_step(input_ids, position_ids)
-        elif context.config.async_sched_mode == AsyncScheduleMode.ASYNC:
-            self._run_dummy_async_sched_step(input_ids, position_ids)
+        elif async_sched:
+            self._run_dummy_base_forward(input_ids, position_ids)
         else:
             raise AssertionError(
                 f"Unexpected async scheduling mode: {context.config.async_sched_mode}"
             )
+        self._synchronize_async_sched_event(bookkeeping_done_event)
 
         # Clear temporary dummy state while preserving reusable prefix state and counters.
         context.reset(preserve_prefix_cache=True, preserve_counters=True)
@@ -2208,6 +2268,23 @@ class TextGenerationController(MTPControllerMixin):
         finally:
             routing_record.release()
 
+    def _indices_to_device(self, idxs: Tensor, device) -> Tensor:
+        """Copy CPU indices to `device` through a pinned staging slot, without the stream sync a
+        pageable host-to-device copy performs."""
+        staging = getattr(self, "_index_staging_pinned", None)
+        count = idxs.numel()
+        if (
+            staging is None
+            or idxs.device.type != "cpu"
+            or torch.device(device).type != "cuda"
+            or count > staging[0].numel()
+        ):
+            return idxs.to(device)
+        slot = staging[self._index_staging_slot]
+        self._index_staging_slot = (self._index_staging_slot + 1) % len(staging)
+        slot[:count].copy_(idxs)
+        return slot[:count].to(device, non_blocking=True)
+
     def _compact_async_sched_forward(self, survivor_idxs: Tensor) -> None:
         """Compact pending forward outputs into survivor order.
 
@@ -2246,7 +2323,9 @@ class TextGenerationController(MTPControllerMixin):
             self._async_sched_forward.token_row_indices = survivor_token_row_indices
             return
 
-        survivor_token_idxs_cuda = survivor_token_idxs.to(self._all_logits_cuda.device)
+        survivor_token_idxs_cuda = self._indices_to_device(
+            survivor_token_idxs, self._all_logits_cuda.device
+        )
         survivor_token_row_indices = (
             pending_token_row_indices[survivor_token_idxs_cuda]
             if pending_token_row_indices is not None
@@ -2263,7 +2342,7 @@ class TextGenerationController(MTPControllerMixin):
         gpu_view = context.gpu_view
         survivor_count = survivor_idxs.numel()
         survivor_idxs_cpu = survivor_idxs.to("cpu")
-        survivor_idxs_cuda = survivor_idxs.to(gpu_view.temperature.device)
+        survivor_idxs_cuda = self._indices_to_device(survivor_idxs, gpu_view.temperature.device)
         for metadata in context.active_request_metadata.values():
             compacted_metadata = metadata[survivor_idxs_cpu]
             metadata[:survivor_count].copy_(compacted_metadata)
@@ -2334,8 +2413,8 @@ class TextGenerationController(MTPControllerMixin):
         sampled_mtp_tokens_cpu = None
         if sampled_mtp_tokens_gpu is not None:
             sampled_mtp_tokens_cpu = self._async_sched_sampled_mtp_tokens_cpu_buffer[
-                :, : sampled_tokens_gpu.numel()
-            ]
+                : sampled_mtp_tokens_gpu.numel()
+            ].view(sampled_mtp_tokens_gpu.shape)
         accepted_tokens_cpu = None
         if accepted_tokens_gpu is not None:
             accepted_tokens_cpu = self._async_sched_accepted_tokens_cpu_buffer[
@@ -2830,23 +2909,69 @@ class TextGenerationController(MTPControllerMixin):
 
         return log_probs, top_n_logprobs or None
 
-    def _run_async_sched_prepare(self) -> Tuple[Tensor, Tensor]:
+    def _run_async_sched_prepare(
+        self, admit_requests: Optional[Callable[[], int]] = None
+    ) -> Tuple[Tensor, Tensor, Optional[_AsyncScheduleAppendedRows]]:
         """Prepare decode requests and return live GPU forward-input views.
 
         The returned views have their final shape and stable backing storage,
         but their contents are populated later. Sampling updates the input-ID
         view, and deferred bookkeeping publication updates the position-ID view.
 
+        Args:
+            admit_requests (Optional[Callable[[], int]]): Engine callback that
+                admits ready decode requests (completed disaggregated KV imports)
+                as trailing rows of the successor forward. Such a request's first
+                inputs are already known (its prefill engine sampled them), so it
+                needs nothing from the pending forward.
+
         Returns:
-            Tuple[Tensor, Tensor]: Live GPU input-ID and position-ID views for
-                the speculative forward.
+            Tuple[Tensor, Tensor, Optional[_AsyncScheduleAppendedRows]]: Live GPU
+                input-ID and position-ID views for the speculative forward, and the
+                rows `admit_requests` appended, if any.
         """
         context = self.inference_wrapped_model.inference_context
         context.prepare_requests()
+        appended = None
+        if admit_requests is not None:
+            rows_before = context.total_request_count
+            tokens_before = context.active_token_count
+            admit_requests()
+            appended_count = context.total_request_count - rows_before
+            if appended_count > 0:
+                tokens_per_request = self.num_speculative_tokens + 1
+                assert context.active_token_count - tokens_before == (
+                    appended_count * tokens_per_request
+                ), "Admitted decode requests must each add one decode query."
+                appended = _AsyncScheduleAppendedRows(
+                    count=appended_count,
+                    input_ids_cpu=context.token_to_input_ids[
+                        tokens_before : context.active_token_count
+                    ]
+                    .view(appended_count, tokens_per_request)
+                    .clone(),
+                )
         input_ids, position_ids, _ = self._dynamic_step_context_init(
             transfer_bookkeeping_to_gpu=False
         )
-        return input_ids, position_ids
+        return input_ids, position_ids, appended
+
+    @contextlib.contextmanager
+    def _excluding_appended_rows(self, appended_count: int):
+        """Scope work on the pending forward's request rows only.
+
+        Rows that `_run_async_sched_prepare` appended for the successor forward are
+        trailing rows; hiding them from the active request count limits sampling,
+        scoring and resolution to the rows the pending forward computed. An exception
+        is fatal to the engine, so the count is not restored on that path.
+
+        Args:
+            appended_count (int): Number of trailing rows to exclude.
+        """
+        context = self.inference_wrapped_model.inference_context
+        context.total_request_count -= appended_count
+        yield
+        context.total_request_count += appended_count
 
     def _run_async_sched_publish_bookkeeping(self) -> Optional[torch.cuda.Event]:
         """Publish prepared bookkeeping without overwriting GPU input token IDs.
@@ -2919,13 +3044,15 @@ class TextGenerationController(MTPControllerMixin):
         if self._async_sched_forward.is_valid:
             return False, None
 
-        # Initialize, forward, and record the pending logits state.
+        # Initialize, forward, and record the pending logits state. The MTP mirror runs
+        # before the initialization, in the order of a step with a pending forward
+        # (see `_run_dummy_async_sched_mtp`).
         with torch.inference_mode():
+            if self.num_speculative_tokens > 0 and self._moe_dispatch_spans_ranks():
+                self._run_dummy_async_sched_mtp()
             input_ids_gpu_view, position_ids_gpu_view, bookkeeping_done_event = (
                 self._dynamic_step_context_init(record_bookkeeping_done_event=True)
             )
-            if self.num_speculative_tokens > 0 and self._moe_dispatch_spans_ranks():
-                self._run_dummy_serial_mtp_forward()
             self._run_async_sched_forward(input_ids_gpu_view, position_ids_gpu_view)
 
         return True, bookkeeping_done_event
@@ -2983,6 +3110,7 @@ class TextGenerationController(MTPControllerMixin):
         *,
         finalize_requests=None,
         log_probs_transfer=None,
+        appended_count: int = 0,
     ) -> _AsyncScheduleRequestResult:
         """Resolve request state and compact speculative forward logits.
 
@@ -2992,6 +3120,9 @@ class TextGenerationController(MTPControllerMixin):
                 current output and before preparing unverified successor tokens.
             finalize_requests: Engine callback assembling finished results before release.
             log_probs_transfer: Pending selected and top-n score transfer.
+            appended_count (int): Trailing rows admitted into the successor forward
+                (see `_run_async_sched_prepare`). The pending output covers only the
+                rows before them; they stay active and join row resolution.
 
         Returns:
             _AsyncScheduleRequestResult: Sampled tokens, resolved request row
@@ -3007,9 +3138,11 @@ class TextGenerationController(MTPControllerMixin):
             if sample_result.accepted_tokens_cpu_view is not None
             else None
         )
-        active_request_ids, finished_request_ids, active_request_mask = (
-            self._build_async_sched_request_state(sampled_tokens_cpu, resolved_sequence_lengths)
-        )
+        # The consumed output covers the rows before any appended ones.
+        with self._excluding_appended_rows(appended_count):
+            active_request_ids, finished_request_ids, active_request_mask = (
+                self._build_async_sched_request_state(sampled_tokens_cpu, resolved_sequence_lengths)
+            )
         range_pop()
 
         # Publish consumed routing while the successor forward remains in flight.
@@ -3038,7 +3171,11 @@ class TextGenerationController(MTPControllerMixin):
             result, sample_result, log_probs_transfer, finalize_requests
         )
 
-        # Resolve CPU request lifecycle state.
+        # Resolve CPU request lifecycle state, appended rows included (always active).
+        if appended_count > 0:
+            active_request_mask = torch.cat(
+                [active_request_mask, active_request_mask.new_ones(appended_count)]
+            )
         range_push("resolve_requests")
         resolved_finished_request_ids, survivor_idxs = context.resolve_requests(active_request_mask)
         range_pop()
@@ -3261,13 +3398,14 @@ class TextGenerationController(MTPControllerMixin):
                     assert primer_launched, "Initial no-overlap step must launch a forward primer."
                     launched_decode_only = context.is_decode_only()
                     self._synchronize_async_sched_event(bookkeeping_done_event)
+            elif had_pending_forward and self._moe_dispatch_spans_ranks():
+                self._run_dummy_async_sched_base_step()
 
         decode_only = DecodeOnly(consumed=consumed_decode_only, launched=launched_decode_only)
         if not had_pending_forward:
             if active_request_count == 0:
                 # An admission callback may resolve queued work without adding
-                # anything that requires a model forward. The caller issues the
-                # step's expert-parallel dummy passes.
+                # anything that requires a model forward.
                 return DynamicBatchControllerStepResult(decode_only=decode_only)
             return DynamicBatchControllerStepResult(decode_only=decode_only, primer_only=True)
 
@@ -3286,12 +3424,14 @@ class TextGenerationController(MTPControllerMixin):
         return result
 
     async def _run_async_sched_step_overlap(
-        self, *, finalize_requests=None
+        self, *, finalize_requests=None, admit_requests=None
     ) -> DynamicBatchControllerStepResult:
         """Run ``prepare -> sample -> forward -> resolve`` with one token per request.
 
         Args:
             finalize_requests: Engine callback assembling finished results before release.
+            admit_requests: Engine callback admitting ready decode requests as trailing
+                rows of the successor forward (see `_run_async_sched_prepare`).
 
         Returns:
             DynamicBatchControllerStepResult: Completed sampled-step result.
@@ -3310,8 +3450,11 @@ class TextGenerationController(MTPControllerMixin):
             # -------------------------------------------------------------------------
             # Prepare CPU state and live GPU views without publishing bookkeeping yet.
             range_push("prepare_requests")
-            input_ids_gpu_view, position_ids_gpu_view = self._run_async_sched_prepare()
+            input_ids_gpu_view, position_ids_gpu_view, appended = self._run_async_sched_prepare(
+                admit_requests
+            )
             range_pop()
+            appended_count = appended.count if appended is not None else 0
             launched_decode_only = context.is_decode_only()
             decode_only = DecodeOnly(consumed=consumed_decode_only, launched=launched_decode_only)
             assert (
@@ -3322,15 +3465,20 @@ class TextGenerationController(MTPControllerMixin):
             # Sample
             # -------------------------------------------------------------------------
             # Prepare has advanced the live lengths; sample using the positions
-            # of the pending logits, not those of the successor forward.
-            sample_result = self._run_async_sched_sample(
-                sequence_lengths=resolved_sequence_lengths - 1
-            )
+            # of the pending logits, not those of the successor forward. Rows appended
+            # by admission are not part of the pending forward.
+            with self._excluding_appended_rows(appended_count):
+                sample_result = self._run_async_sched_sample(
+                    sequence_lengths=resolved_sequence_lengths - 1
+                )
 
             # Populate the next forward's input-ID view directly from GPU samples.
-            context.copy_async_sched_sample_to_forward(sample_result.sampled_tokens_gpu)
+            context.copy_async_sched_sample_to_forward(
+                sample_result.sampled_tokens_gpu, appended_request_count=appended_count
+            )
 
-            log_probs_gpu_result = self._run_async_sched_log_probs(sample_result)
+            with self._excluding_appended_rows(appended_count):
+                log_probs_gpu_result = self._run_async_sched_log_probs(sample_result)
             log_probs_transfer = self._copy_async_sched_log_probs_to_cpu(log_probs_gpu_result)
 
             # -------------------------------------------------------------------------
@@ -3358,12 +3506,15 @@ class TextGenerationController(MTPControllerMixin):
                 resolved_sequence_lengths,
                 finalize_requests=finalize_requests,
                 log_probs_transfer=log_probs_transfer,
+                appended_count=appended_count,
             )
 
-            # Commit CPU input IDs in the resolved survivor order.
-            context.commit_sampled_tokens(
-                resolve_result.sampled_tokens_cpu[resolve_result.survivor_idxs]
-            )
+            # Commit CPU input IDs in the resolved survivor order. Appended rows keep
+            # the inputs staged at admission.
+            committed_tokens = resolve_result.sampled_tokens_cpu
+            if appended is not None:
+                committed_tokens = torch.cat([committed_tokens, appended.input_ids_cpu[:, 0]])
+            context.commit_sampled_tokens(committed_tokens[resolve_result.survivor_idxs])
 
         self._finalize_async_sched_log_probs(resolve_result, sample_result, log_probs_transfer)
         log_probs, top_n_logprobs = resolve_result.log_probs_result
@@ -3381,12 +3532,19 @@ class TextGenerationController(MTPControllerMixin):
         return result
 
     async def _run_async_sched_step_overlap_mtp(
-        self, *, finalize_requests=None
+        self, *, finalize_requests=None, admit_requests=None
     ) -> DynamicBatchControllerStepResult:
         """Run ``sample/MTP -> prepare -> forward -> resolve`` with MTP.
 
+        Requests admitted during prepare join the successor forward as trailing rows
+        with the sampled token and MTP drafts their prefill engine produced. Sampling,
+        verification and drafting of the pending forward have already run, so only the
+        input-ID population, resolution and commit distinguish them.
+
         Args:
             finalize_requests: Engine callback assembling finished results before release.
+            admit_requests: Engine callback admitting ready decode requests as trailing
+                rows of the successor forward (see `_run_async_sched_prepare`).
 
         Returns:
             DynamicBatchControllerStepResult: Completed sampled-step result.
@@ -3413,17 +3571,23 @@ class TextGenerationController(MTPControllerMixin):
             # -------------------------------------------------------------------------
             # Prepare CPU state and live GPU views using the verified sequence lengths.
             range_push("prepare_requests")
-            input_ids_gpu_view, position_ids_gpu_view = self._run_async_sched_prepare()
+            input_ids_gpu_view, position_ids_gpu_view, appended = self._run_async_sched_prepare(
+                admit_requests
+            )
             range_pop()
+            appended_count = appended.count if appended is not None else 0
             launched_decode_only = context.is_decode_only()
             decode_only = DecodeOnly(consumed=consumed_decode_only, launched=launched_decode_only)
             assert (
                 consumed_decode_only and launched_decode_only
             ), "Async MTP overlap requires decode-only consumed and launched work."
 
-            # Populate the next forward with the sampled base and draft tokens.
+            # Populate the next forward with the sampled base and draft tokens, and the
+            # appended rows with their staged inputs.
             context.copy_async_sched_sample_to_forward(
-                sample_result.sampled_tokens_gpu, sample_result.sampled_mtp_tokens_gpu
+                sample_result.sampled_tokens_gpu,
+                sample_result.sampled_mtp_tokens_gpu,
+                appended_request_count=appended_count,
             )
 
             # -------------------------------------------------------------------------
@@ -3450,17 +3614,26 @@ class TextGenerationController(MTPControllerMixin):
                 resolved_sequence_lengths,
                 finalize_requests=finalize_requests,
                 log_probs_transfer=log_probs_transfer,
+                appended_count=appended_count,
             )
 
-            # Commit CPU input IDs in the resolved survivor order.
+            # Commit CPU input IDs in the resolved survivor order. Appended rows keep
+            # the inputs staged at admission.
             survivor_idxs = resolve_result.survivor_idxs
-            sampled_mtp_tokens_cpu = (
-                sample_result.sampled_mtp_tokens_cpu_view[:, survivor_idxs]
-                if sample_result.sampled_mtp_tokens_cpu_view is not None
-                else None
-            )
+            committed_tokens = resolve_result.sampled_tokens_cpu
+            committed_mtp_tokens = sample_result.sampled_mtp_tokens_cpu_view
+            if appended is not None:
+                committed_tokens = torch.cat([committed_tokens, appended.input_ids_cpu[:, 0]])
+                committed_mtp_tokens = torch.cat(
+                    [committed_mtp_tokens, appended.input_ids_cpu[:, 1:].transpose(0, 1)], dim=1
+                )
             context.commit_sampled_tokens(
-                resolve_result.sampled_tokens_cpu[survivor_idxs], sampled_mtp_tokens_cpu
+                committed_tokens[survivor_idxs],
+                (
+                    committed_mtp_tokens[:, survivor_idxs]
+                    if committed_mtp_tokens is not None
+                    else None
+                ),
             )
 
         self._finalize_async_sched_log_probs(resolve_result, sample_result, log_probs_transfer)
@@ -3644,9 +3817,7 @@ class TextGenerationController(MTPControllerMixin):
                 "top_n_logprobs": top_n_logprobs,
                 "cuda_graph_request_count": cuda_graph_request_count,
             }
-            if self.num_speculative_tokens > 0:
-                self._accepted_tokens_per_request.fill_(-1)
-                self._accepted_token_counts_per_request.fill_(0)
+            self._reset_mtp_step_state()
             ret.update(request_bookkeeping)
             return DynamicBatchControllerStepResult(
                 decode_only=DecodeOnly(consumed=is_decode_only, launched=is_decode_only), output=ret
@@ -3659,12 +3830,9 @@ class TextGenerationController(MTPControllerMixin):
         run_async_overlap: bool = True,
         schedule_waiting_requests: Optional[Callable[[], None]] = None,
         finalize_requests: Optional[Callable[..., None]] = None,
+        admit_requests: Optional[Callable[[], int]] = None,
     ) -> DynamicBatchControllerStepResult:
         """Forward step the model and update the inference context.
-
-        Under expert parallelism, every call issues exactly one step's EP collectives (the MTP
-        phase, when enabled, and the base forward), whichever path the step takes. The engine
-        counts each call as one step on every EP peer, and idle peers run `dummy_forward` for it.
 
         Args:
             skip_bookkeeping (Optional[bool]): If true, skip context bookkeeping
@@ -3673,56 +3841,45 @@ class TextGenerationController(MTPControllerMixin):
             schedule_waiting_requests (Optional[Callable[[], None]]): Engine callback
                 used by the no-overlap path to admit eligible prefill requests.
             finalize_requests: Engine callback assembling finished results before release.
+            admit_requests (Optional[Callable[[], int]]): Engine callback used by the
+                overlap path to admit ready decode requests (completed disaggregated
+                KV imports) into the successor forward.
 
         Returns:
             DynamicBatchControllerStepResult: One controller-step result.
         """
-        base_passes, mtp_passes = self._ep_base_passes, self._ep_mtp_passes
-        result = await self._generate_output_tokens_dynamic_batch_step(
+        result = await self._run_dynamic_batch_step(
             skip_bookkeeping,
             run_async_overlap=run_async_overlap,
             schedule_waiting_requests=schedule_waiting_requests,
             finalize_requests=finalize_requests,
+            admit_requests=admit_requests,
         )
-        self._complete_expert_parallel_step(
-            ran_base=self._ep_base_passes > base_passes, ran_mtp=self._ep_mtp_passes > mtp_passes
-        )
+        # The step ran no forward: this rank has no active request and admitted none,
+        # either because it has no work or because, e.g., pending KV handoffs hold every
+        # recurrent-state slot. The engine steps whenever an EP peer has work, and that
+        # peer's forward waits on this rank's MoE collectives: join it.
+        if result.no_op and self._moe_dispatch_spans_ranks():
+            nvtx_range_push("EP-dummy-forward")
+            # Returns without waiting for its forwards; the host stays at most one step ahead
+            # (see `dummy_forward`).
+            self.dummy_forward()
+            nvtx_range_pop("EP-dummy-forward")
         return result
 
-    def _complete_expert_parallel_step(self, *, ran_base: bool, ran_mtp: bool) -> None:
-        """Issue the dummy passes of a step that ended without its base forward.
-
-        A step can end with no live row before its forward: when it starts with no active
-        request, or when admission resolves its only work without adding a row (an imported
-        handoff that its transferred token already finishes, or a cancelled or failed import).
-        Its EP peers still run this step's collectives, so it must issue them too; otherwise
-        it falls one collective step behind, and the peers deadlock at the next consensus.
-
-        Args:
-            ran_base (bool): Whether the step issued its base forward.
-            ran_mtp (bool): Whether the step issued its MTP phase.
-        """
-        if ran_base or not self._moe_dispatch_spans_ranks():
-            return
-        context = self.inference_wrapped_model.inference_context
-        mtp_expected = self.num_speculative_tokens > 0 and self.num_mtp_depths > 0
-        if context.config.async_sched_mode == AsyncScheduleMode.ASYNC and (
-            ran_mtp or not mtp_expected
-        ):
-            # Async steps run the MTP phase before the base forward; only the latter is missing.
-            self._run_dummy_async_sched_base_step()
-        else:
-            self.dummy_forward()
-
-    async def _generate_output_tokens_dynamic_batch_step(
+    async def _run_dynamic_batch_step(
         self,
         skip_bookkeeping: Optional[bool] = False,
         *,
         run_async_overlap: bool = True,
         schedule_waiting_requests: Optional[Callable[[], None]] = None,
         finalize_requests: Optional[Callable[..., None]] = None,
+        admit_requests: Optional[Callable[[], int]] = None,
     ) -> DynamicBatchControllerStepResult:
-        """Run one controller step; see `async_generate_output_tokens_dynamic_batch`."""
+        """Dispatch one step to the legacy or async-scheduling path.
+
+        See `async_generate_output_tokens_dynamic_batch` for the arguments.
+        """
         context = self.inference_wrapped_model.inference_context
         mode = context.config.async_sched_mode
 
@@ -3753,8 +3910,12 @@ class TextGenerationController(MTPControllerMixin):
                 finalize_requests=finalize_requests,
             )
         if self.num_speculative_tokens > 0:
-            return await self._run_async_sched_step_overlap_mtp(finalize_requests=finalize_requests)
-        return await self._run_async_sched_step_overlap(finalize_requests=finalize_requests)
+            return await self._run_async_sched_step_overlap_mtp(
+                finalize_requests=finalize_requests, admit_requests=admit_requests
+            )
+        return await self._run_async_sched_step_overlap(
+            finalize_requests=finalize_requests, admit_requests=admit_requests
+        )
 
     @torch.inference_mode()
     def generate_output_tokens_dynamic_batch(

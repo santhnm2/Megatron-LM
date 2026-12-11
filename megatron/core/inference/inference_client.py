@@ -10,9 +10,10 @@ import torch
 
 from megatron.core.inference.async_stream import AsyncStream
 from megatron.core.inference.config import routes_on_prefix
+from megatron.core.inference.disaggregation.handoff_wire_protocol import pack_handoff_prompt
 from megatron.core.inference.inference_request import (
     DynamicInferenceRequest,
-    compute_block_hashes_batched,
+    compute_routing_block_hashes,
     serialize_multimodal_data,
     split_multimodal_data,
 )
@@ -148,15 +149,14 @@ class InferenceClient:
         self.block_size_tokens = block_size_tokens
         self.prefix_caching_coordinator_policy = prefix_caching_coordinator_policy
 
-    def _block_hashes(self, prompt, media_meta):
+    def _block_hashes(self, prompt, expandable_token_ids=None):
         """Hash the prompt into per-block routing hashes for the coordinator.
 
         Hashed here rather than at the coordinator because clients are many
-        against its one serial loop, and because this is the only place holding
-        both inputs at once: the tokens, and -- for multimodal -- the media key
-        that must salt them, which serialize_multimodal_data has just derived.
-        Salting is what stops two requests whose media placeholders tokenize
-        identically from sharing KV computed for different images.
+        against its one serial loop. These compact-prompt hashes represent text
+        affinity only; media affinity is scored independently by the coordinator.
+        The engine computes authoritative KV hashes after media expansion and
+        salts them at each media item's first embedding position.
 
         Returns None to mean "this client did not hash", which tells the
         coordinator to hash the prompt itself. Deliberately distinct from an
@@ -178,11 +178,7 @@ class InferenceClient:
         if isinstance(prompt, str):
             # Hashing needs token ids and there is no tokenizer here.
             return None
-        tokens = prompt.tolist() if isinstance(prompt, torch.Tensor) else list(prompt)
-        cache_salt = media_meta.get("media_cache_key") if isinstance(media_meta, dict) else None
-        return compute_block_hashes_batched(
-            torch.tensor(tokens, dtype=torch.int64), self.block_size_tokens, cache_salt=cache_salt
-        )
+        return compute_routing_block_hashes(prompt, self.block_size_tokens, expandable_token_ids)
 
     def add_request(
         self,
@@ -276,7 +272,7 @@ class InferenceClient:
         0 metadata
             Decoded and repacked by the coordinator on every request, so
             everything in it must be bounded. Carries the sampling params and
-            the media descriptor, whose ``media_cache_key`` the coordinator
+            the media descriptor, whose ``media_hash_keychain`` the coordinator
             reads for media affinity and, when nobody hashed upstream, as the
             salt for hashing there.
         1 prompt
@@ -307,10 +303,14 @@ class InferenceClient:
         Returns:
             list: The frames to send, in wire order.
         """
-        media_meta, media_payload = split_multimodal_data(
-            # If multi_modal_data is already serialized, then this is an identity function.
-            serialize_multimodal_data(multi_modal_data)
+        # If multi_modal_data is already serialized, then this is an identity function.
+        serialized_multi_modal_data = serialize_multimodal_data(multi_modal_data)
+        expandable_token_ids = (
+            serialized_multi_modal_data.pop("expandable_token_ids", None)
+            if serialized_multi_modal_data
+            else None
         )
+        media_meta, media_payload = split_multimodal_data(serialized_multi_modal_data)
         return [
             msgpack.packb(
                 [Headers.SUBMIT_REQUEST.value, request_id, sampling_params.serialize(), media_meta],
@@ -321,7 +321,7 @@ class InferenceClient:
             # not, and the coordinator hashes the prompt itself -- deliberately
             # distinct from an empty list, which means the caller hashed and the
             # prompt was shorter than one block.
-            msgpack.packb(self._block_hashes(prompt, media_meta), use_bin_type=True),
+            msgpack.packb(self._block_hashes(prompt, expandable_token_ids), use_bin_type=True),
             msgpack.packb(media_payload, use_bin_type=True),
             msgpack.packb(offload_params, use_bin_type=True),
         ]
@@ -350,7 +350,8 @@ class InferenceClient:
     ) -> tuple[int, list]:
         """Allocate an ID and build a decode request carrying remote KV metadata.
 
-        Framed as [metadata, prompt, src_block_ids].
+        Framed as [metadata, prompt, src_block_ids]; the prompt travels as raw int64
+        token bytes (see ``pack_handoff_prompt``).
 
         Nothing whose size follows the sequence length belongs in the metadata
         frame, since that frame is the only one the coordinator decodes.
@@ -371,7 +372,9 @@ class InferenceClient:
                 ],
                 use_bin_type=True,
             ),
-            self._pack_prompt(prompt),
+            # Raw int64 token bytes: the decode engine rebuilds the prompt tensor with one copy
+            # instead of unpacking a Python int per token on its arrival path.
+            pack_handoff_prompt(prompt),
             msgpack.packb(list(src_block_ids), use_bin_type=True),
         ]
         return request_id, frames
@@ -581,6 +584,37 @@ class InferenceClient:
         self.request_submission_times[request_id] = time.perf_counter()
         return stream
 
+    def _handle_engine_reply(self, request_id: int, body: bytes) -> None:
+        """Deliver one finished request to its stream or completion future."""
+        self._mark_source_safe(request_id)
+        if request_id in self.aborted_request_ids:
+            self.aborted_request_ids.discard(request_id)
+            return
+        reply = msgpack.unpackb(body, raw=False)
+        submitted = self.request_submission_times.pop(request_id, None)
+        if submitted is not None:
+            reply['latency'] = time.perf_counter() - submitted
+        # Streaming path: deliver final reply + sentinel and stop.
+        if request_id in self.streams:
+            stream = self.streams.pop(request_id)
+            completed_request = (
+                DynamicInferenceRequest.deserialize(reply) if self.deserialize else reply
+            )
+            stream.put({"final": completed_request})
+            stream.finish()
+            return
+        completion_future = self.completion_futures.pop(request_id, None)
+        if completion_future is None:
+            logging.warning("Client: ignoring late ENGINE_REPLY for request %d", request_id)
+            return
+        if completion_future.done():
+            logging.warning(f"Client: The future for {request_id} has been cancelled!")
+            return
+        completed_request = (
+            DynamicInferenceRequest.deserialize(reply) if self.deserialize else reply
+        )
+        completion_future.set_result(completed_request)
+
     @trace_async_exceptions
     async def _recv_task(self):
         """
@@ -601,44 +635,16 @@ class InferenceClient:
                 data = msgpack.unpackb(frames[0], raw=False)
                 header = Headers(data[0])
                 if header == Headers.ENGINE_REPLY:
-                    request_id = data[1]
-                    self._mark_source_safe(request_id)
-                    if request_id in self.aborted_request_ids:
-                        self.aborted_request_ids.discard(request_id)
-                        continue
-                    reply = msgpack.unpackb(frames[1], raw=False)
-                    submitted = self.request_submission_times.pop(request_id, None)
-                    if submitted is not None:
-                        reply['latency'] = time.perf_counter() - submitted
-                    # Streaming path: deliver final reply + sentinel and stop.
-                    if request_id in self.streams:
-                        stream = self.streams.pop(request_id)
-                        completed_request = (
-                            DynamicInferenceRequest.deserialize(reply)
-                            if self.deserialize
-                            else reply
-                        )
-                        stream.put({"final": completed_request})
-                        stream.finish()
-                        continue
-                    completion_future = self.completion_futures.pop(request_id, None)
-                    if completion_future is None:
-                        logging.warning(
-                            "Client: ignoring late ENGINE_REPLY for request %d", request_id
-                        )
-                        continue
-                    if completion_future.done():
-                        logging.warning(f"Client: The future for {request_id} has been cancelled!")
-                        continue
-                    completed_request = (
-                        DynamicInferenceRequest.deserialize(reply) if self.deserialize else reply
-                    )
-                    completion_future.set_result(completed_request)
+                    # One message carries this client's finished requests of an engine step:
+                    # data[1] lists their ids, in the order of the body frames.
+                    for request_id, body in zip(data[1], frames[1:]):
+                        self._handle_engine_reply(request_id, body)
                 elif header == Headers.ENGINE_REPLY_PARTIAL:
-                    request_id = data[1]
-                    stream = self.streams.get(request_id)
-                    if stream is not None:
-                        stream.put({"partial": msgpack.unpackb(frames[1], raw=False)})
+                    # Like ENGINE_REPLY: one message per engine step, one body per request.
+                    for request_id, body in zip(data[1], frames[1:]):
+                        stream = self.streams.get(request_id)
+                        if stream is not None:
+                            stream.put({"partial": msgpack.unpackb(body, raw=False)})
                 elif header == Headers.REQUEST_ERROR:
                     request_id, reason, source_safe = data[1:]
                     self.request_submission_times.pop(request_id, None)

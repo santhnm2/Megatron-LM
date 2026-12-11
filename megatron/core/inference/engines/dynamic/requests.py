@@ -5,7 +5,7 @@ import logging
 import math
 import warnings
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -45,31 +45,26 @@ logger.setLevel(logging.INFO)
 _PROMPT_PREPARATION_ERROR_FIELD = "_request_prompt_preparation_error"
 
 
-def _weight_scoped_salt(weight_epoch: int, media_cache_key: Optional[str]) -> Optional[str]:
-    """Scope a request's block hashes to the weight generation that will serve it.
+def _weight_scoped_salt(
+    weight_epoch: int, block_salt_index: Optional[dict[int, str]]
+) -> Optional[dict[int, str]]:
+    """Prevent prefix-cache reuse across weight refits.
 
-    Under KVCacheManagementMode.PERSIST the prefix cache survives a refit:
-    reinitialize_inference_state_buffers() only resets metadata on the RECOMPUTE
-    path, so the KV and Mamba hash tables outlive suspend/resume and a request
-    admitted afterwards can match blocks whose KV the previous weights computed.
-    Staleness is then bounded only by eviction pressure, since the engine-side
-    allocator has no TTL.
-
-    Mixing the weight generation into the salt makes chains from different
-    generations disjoint, so stale blocks become unmatchable rather than being
-    freed -- nothing is mutated at refit time, leaving live requests, chunked
-    prefill and pending Mamba restores untouched.
-
-    Composed with the media key rather than replacing it: multimodal requests
-    still need equal token placeholders backed by different media to stay
-    unmatchable. Epoch 0 returns the media key unchanged, so an engine that never
-    resumes hashes exactly as before.
+    A nonzero weight epoch salts the first block, changing its entire hash chain.
+    Existing media salts are preserved; epoch zero leaves them unchanged.
     """
     if weight_epoch == 0:
-        return media_cache_key
-    if media_cache_key is None:
-        return f"w{weight_epoch}"
-    return f"w{weight_epoch}\x00{media_cache_key}"
+        return block_salt_index
+    if block_salt_index is None:
+        # Salt the weight epoch at the very first block.
+        # All blocks are effectively invalid after refit.
+        return {0: f"weight_epoch_{weight_epoch}"}
+    else:
+        weight_epoch_key = f"weight_epoch_{weight_epoch}"
+        if 0 in block_salt_index:
+            # Merge the weight epoch with the block salt index at position 0.
+            weight_epoch_key += f",{block_salt_index[0]}"
+        return {0: weight_epoch_key, **{k: v for k, v in block_salt_index.items() if k != 0}}
 
 
 @dataclass(kw_only=True)
@@ -453,7 +448,7 @@ class RequestIntakeMixin:
         video_fps: Optional[List[float]] = None,
         media_tokens_preexpanded: bool = False,
         offload_params: Optional[Dict] = None,
-        media_cache_key: Optional[str] = None,
+        media_hash_keychain: Optional[Tuple[str, ...]] = None,
     ) -> asyncio.Future[DynamicInferenceRequest]:
         """Add request to inference context.
 
@@ -474,7 +469,8 @@ class RequestIntakeMixin:
             sampling_params (Optional[SamplingParams]): Sampling parameters for the request.
             precomputed_block_hashes (Optional[List[int]]): Prefix-cache hashes already
                 computed for the prompt's complete blocks. Values must match
-                ``compute_block_hashes_batched(prompt_tokens, block_size_tokens)``.
+                ``compute_block_hashes_batched`` over the final, media-expanded prompt tokens
+                with the request's ``block_hash_salt``.
             imgs (Optional[Tensor]): Image tensor [num_tiles, C, H, W] or
                 [1, total_patches, patch_features] (or None).
             num_tiles (Optional[Tensor]): Number of tiles per image (1-D tensor, or None).
@@ -490,7 +486,7 @@ class RequestIntakeMixin:
             media_tokens_preexpanded (bool): Whether prompt token IDs already contain
                 one model token per projected media embedding.
             offload_params (Optional[Dict]): Opaque metadata forwarded to the payload stager.
-            media_cache_key (Optional[str]): Media identity computed by the submitting
+            media_hash_keychain (Optional[Tuple[str, ...]]): Media identities computed by the submitting
                 inference client. Direct callers may omit it and let the engine derive
                 an identity from the resolved media tensors.
 
@@ -503,7 +499,7 @@ class RequestIntakeMixin:
             sampling_params = SamplingParams()
 
         input_modalities = ["text"]
-        cached_vision_entry = self._get_cached_vision_entry(media_cache_key)
+        cached_vision_entry = self._get_cached_vision_entry(media_hash_keychain)
         if cached_vision_entry is not None:
             input_modalities.append(cached_vision_entry.modality)
         elif num_frames is not None:
@@ -532,9 +528,10 @@ class RequestIntakeMixin:
             # Convert List[int] -> Tensor.
             tokens = torch.tensor(prompt, dtype=torch.int64, device=torch.cuda.current_device())
         elif isinstance(prompt, torch.Tensor):
-            # Prompt already tokenized.
+            # Prompt already tokenized. A CPU tensor stays on the CPU: a disaggregated decode
+            # import hands its prompt over this way, since it is never prefilled here.
             assert prompt.dtype == torch.int64, prompt.dtype
-            assert prompt.device == torch.device(
+            assert prompt.device.type == "cpu" or prompt.device == torch.device(
                 f"cuda:{torch.cuda.current_device()}"
             ), prompt.device
             tokens = prompt
@@ -548,7 +545,7 @@ class RequestIntakeMixin:
             or num_img_embeddings_per_tile != 0
             or imgs_sizes is not None
             or num_frames is not None
-            or media_cache_key is not None
+            or media_hash_keychain is not None
         ):
             nvtx_range = "megatron.inference.multimodal.build_vlm_request"
             nvtx_range_push(nvtx_range)
@@ -568,7 +565,7 @@ class RequestIntakeMixin:
                     video_fps=video_fps,
                     media_tokens_preexpanded=media_tokens_preexpanded,
                     offload_params=offload_params,
-                    media_cache_key=media_cache_key,
+                    media_hash_keychain=media_hash_keychain,
                 )
             finally:
                 nvtx_range_pop(nvtx_range)
@@ -715,9 +712,16 @@ class RequestIntakeMixin:
         The step capacity is `context.max_tokens`. Batch-invariant hybrid models also
         bound the prefill tokens alone by `context.max_prefill_tokens`, which leaves
         the rest of the capacity to this step's decode tokens.
+
+        With the MTP KV cache one token of the capacity stays free: the step's fused MTP
+        commit + draft-0 forward gives a final continuation chunk one row more than the
+        main forward (the seam row of the previous chunk plus its draft-0 row), and its
+        rows must fit the `max_tokens`-sized token maps.
         """
         context = self.context
         token_budget = context.max_tokens - context.active_token_count
+        if getattr(context, "enable_mtp_kv_cache", False):
+            token_budget -= 1
         if context.max_prefill_tokens < context.max_tokens:
             assert context.batch_invariant_mode, (
                 "max_prefill_tokens below max_tokens is set only for batch-invariant hybrid "
@@ -760,7 +764,10 @@ class RequestIntakeMixin:
         # lifecycle bookkeeping before preparing the next batch.
         if not self.context.can_prepare_requests():
             return False
-        if self.has_admittable_kv_import:
+        # A completed KV import joins the overlapped successor forward as a trailing row
+        # (the controller's `admit_requests` callback). That needs a pending forward; an
+        # engine without one (e.g. an idle decode engine) admits through no-overlap.
+        if self.has_admittable_kv_import and not self.controller._async_sched_forward.is_valid:
             return False
         if not self.waiting_request_ids:
             return True

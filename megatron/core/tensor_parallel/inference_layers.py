@@ -1,13 +1,16 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+from contextlib import nullcontext
 from typing import Callable, Optional, Tuple, Union
 
 import torch
 import torch.distributed as dist
 
+from megatron.core.enums import Fp8Recipe
 from megatron.core.extensions.transformer_engine import (
     TEColumnParallelLinear,
     TELayerNormColumnParallelLinear,
     TELinear,
+    TENorm,
     TERowParallelLinear,
 )
 from megatron.core.inference.communication.torch_symm_triton import (
@@ -16,8 +19,9 @@ from megatron.core.inference.communication.torch_symm_triton import (
     multimem_all_gather,
     multimem_reduce_scatter,
 )
+from megatron.core.inference.quantization.mxfp8_quantize import MXFP8_BLOCK_SIZE
 from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
-from megatron.core.inference.quantization.utils import mm_mxfp8
+from megatron.core.inference.quantization.utils import MCORE_MXFP8_DEFERRED_ATTR, mm_mxfp8
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.model_parallel_config import ModelParallelConfig
 from megatron.core.ops.collectives.ordered_reduce import (
@@ -41,20 +45,64 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import get_tensor_model_parallel_group_if_none
 
 try:
+    import transformer_engine as te
     import transformer_engine.pytorch.cpp_extensions as tex
     from transformer_engine.pytorch.constants import TE_DType
     from transformer_engine.pytorch.distributed import (
         gather_along_first_dim,
         reduce_scatter_along_first_dim,
     )
+    from transformer_engine.pytorch.fp8 import FP8GlobalStateManager, fp8_model_init
 
     HAVE_TE = True
 except ImportError:
     HAVE_TE = False
 
 
-def _te_rms_norm_kernel(x: torch.Tensor, weight: torch.Tensor, eps: float):
-    # Use the same RMSNorm kernel as the training recompute.
+try:
+    from flashinfer.norm import rmsnorm as flashinfer_rmsnorm
+
+    HAVE_FLASHINFER_RMSNORM = True
+except ImportError:
+    HAVE_FLASHINFER_RMSNORM = False
+
+
+def _flashinfer_rms_norm_eligible(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Whether FlashInfer's RMSNorm computes exactly what the TE path would.
+
+    The checks read tensor metadata only (no device synchronization), so they are safe inside
+    CUDA-graph capture. FlashInfer's kernel takes one dtype for input, weight and output, so an
+    input in another dtype than the weight (an fp32 residual stream) keeps the TE path, which
+    normalizes in the input's precision. Batch-invariant mode keeps its own kernels.
+    """
+    return (
+        HAVE_FLASHINFER_RMSNORM
+        and not is_batch_invariant_mode_enabled()
+        and x.is_cuda
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and weight.dtype == x.dtype
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        # 16-byte vector loads.
+        and x.size(-1) % 8 == 0
+    )
+
+
+def _flashinfer_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """FlashInfer RMSNorm over the last dimension of ``x`` (any leading shape)."""
+    x_shape = x.shape
+    out = flashinfer_rmsnorm(x.view(-1, x_shape[-1]), weight, eps=eps)
+    return out.view(x_shape)
+
+
+def _inference_rms_norm_kernel(x: torch.Tensor, weight: torch.Tensor, eps: float):
+    """RMSNorm (no zero-centered gamma) of the inference-optimized layers.
+
+    FlashInfer's kernel when it applies (about 3x faster than TE's at decode row counts),
+    otherwise the TE kernel the training recompute uses. Batch-invariant mode keeps its kernels.
+    """
+    if _flashinfer_rms_norm_eligible(x, weight):
+        return _flashinfer_rms_norm(x, weight, eps)
     if is_batch_invariant_mode_enabled() and get_batch_invariant_backend() != "te_native":
         # te_native keeps the native TE RMSNorm: the 64-multiple alignment
         # discipline holds its M%32 reduction bit-class constant, so kernel
@@ -67,6 +115,128 @@ def _te_rms_norm_kernel(x: torch.Tensor, weight: torch.Tensor, eps: float):
     )
     out = out.view(*x_shape[:-1], -1)
     return out.to(x.dtype)
+
+
+if HAVE_TE:
+
+    class _InferenceTERMSNorm(te.pytorch.RMSNorm):
+        """TE RMSNorm that runs FlashInfer's RMSNorm outside training when it applies.
+
+        Only created by `InferenceTENorm`, which re-classes a constructed ``te.pytorch.RMSNorm``,
+        so its parameters, attributes and state dict are exactly TENorm's. Training, and inputs
+        FlashInfer does not cover (e.g. an fp32 residual stream with bf16 weights), run TE.
+        """
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            """Forward pass."""
+            if not self.training and _flashinfer_rms_norm_eligible(x, self.weight):
+                return _flashinfer_rms_norm(x, self.weight, self.inference_eps)
+            return super().forward(x)
+
+
+class InferenceTENorm:
+    """TENorm for the inference-optimized layers.
+
+    Builds exactly the module TENorm builds. A plain TE RMSNorm (no zero-centered gamma, no
+    fused residual) runs FlashInfer's RMSNorm outside training (`_InferenceTERMSNorm`); any
+    other norm is returned unchanged.
+    """
+
+    def __new__(
+        cls,
+        config: TransformerConfig,
+        hidden_size: int,
+        eps: float = 1e-5,
+        has_residual: bool = False,
+    ):
+        instance = TENorm(
+            config=config, hidden_size=hidden_size, eps=eps, has_residual=has_residual
+        )
+        if (
+            HAVE_TE
+            and HAVE_FLASHINFER_RMSNORM
+            and type(instance) is te.pytorch.RMSNorm
+            and not config.layernorm_zero_centered_gamma
+            and not getattr(instance, "returns_residual", False)
+        ):
+            instance.__class__ = _InferenceTERMSNorm
+            instance.inference_eps = eps
+        return instance
+
+
+def _deferred_mxfp8_storage_context(
+    config: TransformerConfig,
+    input_size: int,
+    output_size: int,
+    parallel_mode: Optional[str],
+    tp_group: Optional[torch.distributed.ProcessGroup],
+    is_expert: bool,
+) -> Tuple[object, bool]:
+    """Return the build context for a linear whose local weight TE cannot store in MXFP8.
+
+    TE MXFP8 parameter storage needs both local weight dimensions to be multiples of the
+    MXFP8 block (32). A tensor-parallel shard of a fused projection need not be: an SSM
+    in_proj of 18528 rows gives 4632 rows per rank at TP4 and 2316 at TP8. Such a weight is
+    built in high precision instead; if the MXFP8 storage policy selects it,
+    ``_defer_mxfp8_weight`` marks it and ``quantize_model_to_mxfp8`` quantizes it to MCore
+    MXFP8 storage (row-padded for the GEMM) after the checkpoint loads. MCore MXFP8 only
+    blocks the input dimension, so that one must still be a multiple of 32.
+
+    Args:
+        config: The module's config; only MXFP8 storage under an enclosing model-init
+            context that stores quantized parameters is affected.
+        input_size: Global input size of the linear.
+        output_size: Global output size of the linear.
+        parallel_mode: "column" or "row" when the weight is tensor-parallel sharded.
+        tp_group: Tensor-parallel group, or None for the default group.
+        is_expert: Whether the linear belongs to an expert.
+
+    Returns:
+        The context to build the TE module in, and whether the weight is a deferral
+        candidate.
+    """
+    if not (
+        HAVE_TE
+        and config.fp8
+        and config.fp8_recipe == Fp8Recipe.mxfp8
+        and FP8GlobalStateManager.with_fp8_parameters()
+    ):
+        return nullcontext(), False
+    out_features, in_features = output_size, input_size
+    if parallel_mode in ("column", "row"):
+        tp_size = dist.get_world_size(
+            get_tensor_model_parallel_group_if_none(tp_group, is_expert=is_expert)
+        )
+        if parallel_mode == "column":
+            out_features //= tp_size
+        else:
+            in_features //= tp_size
+    if out_features % MXFP8_BLOCK_SIZE == 0 and in_features % MXFP8_BLOCK_SIZE == 0:
+        return nullcontext(), False
+    return fp8_model_init(enabled=False), in_features % MXFP8_BLOCK_SIZE == 0
+
+
+def _defer_mxfp8_weight(module: torch.nn.Module, candidate: bool) -> None:
+    """Mark a high-precision weight for MCore MXFP8 quantization at load time.
+
+    Called after construction with ``candidate`` from ``_deferred_mxfp8_storage_context``.
+    The weight is marked only when the module's storage policy selects MXFP8: the enclosing
+    model-init context (already checked by the candidate) unless a per-module precision
+    recipe overrides it.
+    """
+    if not candidate or getattr(module, "weight", None) is None:
+        return
+    qparams = getattr(module, "te_quant_params", None)
+    if qparams is not None:
+        recipe = qparams.training_recipe
+        if not torch.is_grad_enabled() and qparams.evaluation_recipe is not None:
+            recipe = qparams.evaluation_recipe
+        if not (
+            recipe.inherit_model_init_context
+            or (recipe.fp8_quantization_recipe == Fp8Recipe.mxfp8 and recipe.fp8_param)
+        ):
+            return
+    setattr(module.weight, MCORE_MXFP8_DEFERRED_ATTR, True)
 
 
 def _apply_linear(
@@ -106,23 +276,28 @@ class InferenceLinear(TELinear):
         pg_collection: Optional[ProcessGroupCollection] = None,
     ):
         assert HAVE_TE, "--transformer-impl=inference_optimized requires transformer engine"
-        super().__init__(
-            input_size,
-            output_size,
-            parallel_mode=parallel_mode,
-            config=config,
-            init_method=init_method,
-            bias=bias,
-            skip_bias_add=skip_bias_add,
-            skip_weight_param_allocation=skip_weight_param_allocation,
-            tp_comm_buffer_name=tp_comm_buffer_name,
-            is_expert=is_expert,
-            symmetric_ar_type=symmetric_ar_type,
-            tp_group=tp_group,
-            name=name,
-            # TELinear takes the resolved group rather than the collection.
-            gtp_remat_group=resolve_gtp_remat_group(pg_collection, is_expert),
+        storage_context, defer_mxfp8 = _deferred_mxfp8_storage_context(
+            config, input_size, output_size, parallel_mode, tp_group, is_expert
         )
+        with storage_context:
+            super().__init__(
+                input_size,
+                output_size,
+                parallel_mode=parallel_mode,
+                config=config,
+                init_method=init_method,
+                bias=bias,
+                skip_bias_add=skip_bias_add,
+                skip_weight_param_allocation=skip_weight_param_allocation,
+                tp_comm_buffer_name=tp_comm_buffer_name,
+                is_expert=is_expert,
+                symmetric_ar_type=symmetric_ar_type,
+                tp_group=tp_group,
+                name=name,
+                # TELinear takes the resolved group rather than the collection.
+                gtp_remat_group=resolve_gtp_remat_group(pg_collection, is_expert),
+            )
+        _defer_mxfp8_weight(self, defer_mxfp8)
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, None]:
         """Forward pass."""
@@ -157,22 +332,27 @@ class InferenceLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
         pg_collection: Optional[ProcessGroupCollection] = None,
     ):
         assert HAVE_TE, "--transformer-impl=inference_optimized requires transformer engine"
-        super().__init__(
-            input_size,
-            output_size,
-            config=config,
-            init_method=init_method,
-            gather_output=gather_output,
-            bias=bias,
-            skip_bias_add=skip_bias_add,
-            is_expert=is_expert,
-            stride=stride,
-            skip_weight_param_allocation=skip_weight_param_allocation,
-            tp_comm_buffer_name=tp_comm_buffer_name,
-            tp_group=tp_group,
-            name=name,
-            pg_collection=pg_collection,
+        storage_context, defer_mxfp8 = _deferred_mxfp8_storage_context(
+            config, input_size, output_size, "column", tp_group, is_expert
         )
+        with storage_context:
+            super().__init__(
+                input_size,
+                output_size,
+                config=config,
+                init_method=init_method,
+                gather_output=gather_output,
+                bias=bias,
+                skip_bias_add=skip_bias_add,
+                is_expert=is_expert,
+                stride=stride,
+                skip_weight_param_allocation=skip_weight_param_allocation,
+                tp_comm_buffer_name=tp_comm_buffer_name,
+                tp_group=tp_group,
+                name=name,
+                pg_collection=pg_collection,
+            )
+        _defer_mxfp8_weight(self, defer_mxfp8)
         self.tp_group = get_tensor_model_parallel_group_if_none(tp_group, is_expert=is_expert)
         self.tp_size = dist.get_world_size(self.tp_group)
 
@@ -269,7 +449,7 @@ class InferenceLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
             x = x.to(self.layer_norm_weight.dtype)
 
         if self.tp_size == 1:
-            x = _te_rms_norm_kernel(x=x, weight=self.layer_norm_weight, eps=self.eps)
+            x = _inference_rms_norm_kernel(x=x, weight=self.layer_norm_weight, eps=self.eps)
             x = _apply_linear(x, self.weight, self.config)
             return x, None
 
@@ -282,7 +462,7 @@ class InferenceLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
         if is_in_fused_mode:
             x = symm_mem_buffer["tensor"]
         else:
-            x = _te_rms_norm_kernel(x=x, weight=self.layer_norm_weight, eps=self.eps)
+            x = _inference_rms_norm_kernel(x=x, weight=self.layer_norm_weight, eps=self.eps)
             x = self._all_gather(x, symm_mem_buffer)
 
         x = _apply_linear(x, self.weight, self.config)
@@ -314,22 +494,27 @@ class InferenceColumnParallelLinear(TEColumnParallelLinear):
         pg_collection: Optional[ProcessGroupCollection] = None,
     ):
         assert HAVE_TE, "--transformer-impl=inference_optimized requires transformer engine"
-        super().__init__(
-            input_size,
-            output_size,
-            config=config,
-            init_method=init_method,
-            gather_output=gather_output,
-            bias=bias,
-            skip_bias_add=skip_bias_add,
-            is_expert=is_expert,
-            stride=stride,
-            skip_weight_param_allocation=skip_weight_param_allocation,
-            tp_comm_buffer_name=tp_comm_buffer_name,
-            tp_group=tp_group,
-            name=name,
-            pg_collection=pg_collection,
+        storage_context, defer_mxfp8 = _deferred_mxfp8_storage_context(
+            config, input_size, output_size, "column", tp_group, is_expert
         )
+        with storage_context:
+            super().__init__(
+                input_size,
+                output_size,
+                config=config,
+                init_method=init_method,
+                gather_output=gather_output,
+                bias=bias,
+                skip_bias_add=skip_bias_add,
+                is_expert=is_expert,
+                stride=stride,
+                skip_weight_param_allocation=skip_weight_param_allocation,
+                tp_comm_buffer_name=tp_comm_buffer_name,
+                tp_group=tp_group,
+                name=name,
+                pg_collection=pg_collection,
+            )
+        _defer_mxfp8_weight(self, defer_mxfp8)
         self.tp_group = get_tensor_model_parallel_group_if_none(tp_group, is_expert=is_expert)
         self.tp_size = dist.get_world_size(self.tp_group)
 
@@ -436,20 +621,25 @@ class InferenceRowParallelLinear(TERowParallelLinear):
         pg_collection: Optional[ProcessGroupCollection] = None,
     ):
         assert HAVE_TE, "--transformer-impl=inference_optimized requires transformer engine"
-        super().__init__(
-            input_size,
-            output_size,
-            config=config,
-            init_method=init_method,
-            bias=bias,
-            input_is_parallel=input_is_parallel,
-            skip_bias_add=skip_bias_add,
-            is_expert=is_expert,
-            tp_comm_buffer_name=tp_comm_buffer_name,
-            tp_group=tp_group,
-            name=name,
-            pg_collection=pg_collection,
+        storage_context, defer_mxfp8 = _deferred_mxfp8_storage_context(
+            config, input_size, output_size, "row", tp_group, is_expert
         )
+        with storage_context:
+            super().__init__(
+                input_size,
+                output_size,
+                config=config,
+                init_method=init_method,
+                bias=bias,
+                input_is_parallel=input_is_parallel,
+                skip_bias_add=skip_bias_add,
+                is_expert=is_expert,
+                tp_comm_buffer_name=tp_comm_buffer_name,
+                tp_group=tp_group,
+                name=name,
+                pg_collection=pg_collection,
+            )
+        _defer_mxfp8_weight(self, defer_mxfp8)
         self.tp_group = get_tensor_model_parallel_group_if_none(tp_group, is_expert=is_expert)
         self.tp_size = dist.get_world_size(self.tp_group)
         assert (

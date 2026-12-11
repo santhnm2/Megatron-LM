@@ -40,6 +40,7 @@ from megatron.core.inference.text_generation_controllers.text_generation_control
     DecodeOnly,
     DynamicBatchControllerStepResult,
     TextGenerationController,
+    _AsyncScheduleAppendedRows,
     _AsyncScheduleRoutingBufferSlot,
     _AsyncScheduleRoutingRecord,
 )
@@ -838,12 +839,13 @@ def test_run_async_sched_prepare_stops_before_bookkeeping_h2d():
         or (input_ids, position_ids, None)
     )
 
-    returned_input_ids, returned_position_ids = controller._run_async_sched_prepare()
+    returned_input_ids, returned_position_ids, appended = controller._run_async_sched_prepare()
 
     context.prepare_requests.assert_called_once_with()
     controller._dynamic_step_context_init.assert_called_once_with(transfer_bookkeeping_to_gpu=False)
     assert torch.equal(returned_input_ids, input_ids)
     assert torch.equal(returned_position_ids, position_ids)
+    assert appended is None
     assert call_order == ["prepare", "context_init:False"]
 
 
@@ -1055,17 +1057,31 @@ def test_run_async_sched_forward_primer(is_valid):
 
 @pytest.mark.parametrize(
     "mode, expected_order",
-    [(AsyncScheduleMode.LEGACY, ["base", "mtp"]), (AsyncScheduleMode.ASYNC, ["mtp", "base"])],
+    [
+        (AsyncScheduleMode.LEGACY, ["init", "base", "mtp"]),
+        (AsyncScheduleMode.ASYNC, ["mtp", "init", "base"]),
+    ],
 )
 def test_dummy_forward_matches_mode_forward_order(mode, expected_order):
-    """Real and idle EP ranks issue MTP and base collectives in the same order."""
+    """Real and idle EP ranks issue MTP, init and base collectives in the same order.
+
+    Context init can run blocking host-side EP collectives (the NCCL dispatcher's batch
+    sync, the token-capacity decode-only sync), so its position relative to the MTP
+    passes' MoE collectives must match the real step's: legacy steps run
+    init -> forward -> MTP, async steps run the pending forward's MTP before init.
+    """
     context = _make_async_sched_context()
     context.config.async_sched_mode = mode
     controller = _make_async_sched_controller(context)
     input_ids = torch.tensor([[1]])
     position_ids = torch.tensor([[0]])
     order = []
-    controller._dynamic_step_context_init = mock.Mock(return_value=(input_ids, position_ids, None))
+
+    def init(**_):
+        order.append("init")
+        return input_ids, position_ids, None
+
+    controller._dynamic_step_context_init = mock.Mock(side_effect=init)
     controller._run_dummy_base_forward = mock.Mock(side_effect=lambda *_: order.append("base"))
     controller._run_dummy_serial_mtp_forward = mock.Mock(side_effect=lambda: order.append("mtp"))
 
@@ -1077,32 +1093,103 @@ def test_dummy_forward_matches_mode_forward_order(mode, expected_order):
 
 @pytest.mark.parametrize(
     "num_speculative_tokens, ep_size, expected_order",
-    [(0, 2, ["base"]), (2, 1, ["base"]), (2, 2, ["mtp", "base"])],
+    [(0, 2, ["init", "base"]), (2, 1, ["init", "base"]), (2, 2, ["mtp", "init", "base"])],
 )
 def test_async_sched_primer_matches_dummy_mtp_order(
     num_speculative_tokens, ep_size, expected_order
 ):
-    """An EP primer inserts dummy MTP collectives only when its peers do."""
+    """An EP primer inserts dummy MTP collectives only when its peers do, before init.
+
+    Peers with a pending forward run its MTP before their init, so the primer's mirror
+    must also precede its init (and any host-side EP sync the init issues).
+    """
     context = _make_async_sched_context(total_request_count=1)
     model_config = SimpleNamespace(
         params_dtype=torch.float32,
         expert_model_parallel_size=ep_size,
         num_moe_experts=4 if ep_size > 1 else None,
         moe_enable_routing_replay=False,
+        moe_pad_experts_for_cuda_graph_inference=False,
     )
     controller = _make_async_sched_controller(context, model_config)
     controller.num_speculative_tokens = num_speculative_tokens
     controller._async_sched_forward = AsyncScheduleForwardState()
-    controller._dynamic_step_context_init = mock.Mock(
-        return_value=(torch.tensor([[1]]), torch.tensor([[0]]), "bookkeeping")
-    )
     order = []
+
+    def init(**_):
+        order.append("init")
+        return torch.tensor([[1]]), torch.tensor([[0]]), "bookkeeping"
+
+    controller._dynamic_step_context_init = mock.Mock(side_effect=init)
     controller._run_dummy_serial_mtp_forward = mock.Mock(side_effect=lambda: order.append("mtp"))
     controller._run_async_sched_forward = mock.Mock(side_effect=lambda *_: order.append("base"))
 
     controller._run_async_sched_forward_primer()
 
     assert order == expected_order
+
+
+@pytest.mark.parametrize("graphed", [True, False], ids=["graphed", "eager"])
+def test_async_sched_mtp_mirror_pads_experts_by_previous_graph_decision(graphed):
+    """Consecutive dummy steps and a primer pad experts as the previous step's init did.
+
+    The mirror runs before its step's init and stands in for the previous forward's MTP,
+    which a serving peer runs with the expert padding of its previous init. Padded and
+    dropless MoE dispatch issue different collectives (only dropless gathers token counts),
+    so the mirror must follow the saved graph decision, not the context's graph flag, which
+    the previous dummy step's reset cleared.
+    """
+    context = _make_async_sched_context(total_request_count=1)
+    graph_flag = [False]
+    context.using_cuda_graph_this_step = lambda: graph_flag[0]
+    context.reset = mock.Mock(side_effect=lambda **_: graph_flag.__setitem__(0, False))
+    model_config = SimpleNamespace(
+        params_dtype=torch.float32,
+        expert_model_parallel_size=2,
+        num_moe_experts=4,
+        moe_router_topk=2,
+        moe_enable_routing_replay=False,
+        moe_pad_experts_for_cuda_graph_inference=True,
+    )
+    controller = _make_async_sched_controller(context, model_config)
+    controller._unwrapped_model = SimpleNamespace(config=model_config)
+    controller.num_speculative_tokens = 2
+    controller._moe_dispatch_spans_ranks = lambda: True
+    expert_padding = [not graphed]  # Stale, opposite to the decision.
+    mirror_padding = []
+
+    def init(**_):
+        # As the real init: an EP-synced graph decision, and padding set from it.
+        graph_flag[0] = graphed
+        controller._mtp_resolved_padded_count = 8 if graphed else None
+        expert_padding[0] = graphed
+        return torch.tensor([[1]]), torch.tensor([[0]]), None
+
+    controller._dynamic_step_context_init = mock.Mock(side_effect=init)
+    controller._run_dummy_base_forward = mock.Mock()
+    controller._run_async_sched_forward = mock.Mock()
+    controller._run_dummy_serial_mtp_forward = mock.Mock(
+        side_effect=lambda: mirror_padding.append(expert_padding[0])
+    )
+    controller._mtp_resolved_padded_count = 8 if graphed else None
+
+    def set_padding(model, set_to=False, capacity_factor=None):
+        assert model is controller._unwrapped_model
+        assert capacity_factor == (2.0 if set_to else None)
+        expert_padding[0] = set_to
+
+    with mock.patch(
+        "megatron.core.inference.text_generation_controllers.text_generation_controller."
+        "set_decode_expert_padding",
+        side_effect=set_padding,
+    ):
+        controller.dummy_forward()
+        controller.dummy_forward()
+        assert not graph_flag[0]  # The real reset clears the flag after every dummy step.
+        controller._async_sched_forward = AsyncScheduleForwardState()
+        controller._run_async_sched_forward_primer()
+
+    assert mirror_padding == [graphed] * 3
 
 
 def test_async_sched_router_returns_empty_result_without_active_requests():
@@ -1122,6 +1209,60 @@ def test_async_sched_router_returns_empty_result_without_active_requests():
     assert not controller._async_sched_forward.is_valid
     assert controller._async_sched_forward.cuda_graph_request_count is None
     controller._validate_async_sched_support_for_step.assert_called_once_with(True)
+
+
+@pytest.mark.parametrize("dispatch_spans_ranks", [True, False])
+@pytest.mark.parametrize(
+    "mode, run_async_overlap",
+    [
+        (AsyncScheduleMode.LEGACY, True),
+        (AsyncScheduleMode.ASYNC, True),
+        # The no-overlap path runs the admission callback, which admits nothing here.
+        (AsyncScheduleMode.ASYNC, False),
+    ],
+)
+def test_step_without_forward_joins_ep_peers_with_dummy_forward(
+    mode, run_async_overlap, dispatch_spans_ranks
+):
+    """A step that admits nothing still issues the MoE collectives its EP peers wait on."""
+    context = _make_async_sched_context(total_request_count=0)
+    context.active_token_count = 0
+    context.config.async_sched_mode = mode
+    controller = _make_async_sched_controller(context)
+    controller._async_sched_forward = AsyncScheduleForwardState()
+    controller._validate_async_sched_support_for_step = mock.Mock()
+    controller._moe_dispatch_spans_ranks = mock.Mock(return_value=dispatch_spans_ranks)
+    controller.dummy_forward = mock.Mock()
+    admit_nothing = mock.Mock()
+
+    result = asyncio.run(
+        controller.async_generate_output_tokens_dynamic_batch(
+            run_async_overlap=run_async_overlap, schedule_waiting_requests=admit_nothing
+        )
+    )
+
+    assert result.output is None and not result.primer_only
+    assert controller.dummy_forward.call_count == int(dispatch_spans_ranks)
+    if mode == AsyncScheduleMode.ASYNC and not run_async_overlap:
+        admit_nothing.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "step_result",
+    [
+        DynamicBatchControllerStepResult(decode_only=DecodeOnly(True, True), output={}),
+        DynamicBatchControllerStepResult(decode_only=DecodeOnly(None, False), primer_only=True),
+    ],
+)
+def test_step_with_forward_skips_dummy_forward(step_result):
+    """A step that ran a forward already joined its peers' collectives; a dummy would desync."""
+    controller = _make_async_sched_controller()
+    controller._run_dynamic_batch_step = mock.AsyncMock(return_value=step_result)
+    controller._moe_dispatch_spans_ranks = mock.Mock(return_value=True)
+    controller.dummy_forward = mock.Mock()
+
+    assert asyncio.run(controller.async_generate_output_tokens_dynamic_batch()) is step_result
+    controller.dummy_forward.assert_not_called()
 
 
 @pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16])
@@ -1589,7 +1730,7 @@ def test_async_sched_step_overlap_order():
         side_effect=lambda event: call_order.append(f"wait:{event}")
     )
     controller._run_async_sched_prepare = mock.Mock(
-        side_effect=lambda: call_order.append("prepare") or (input_ids, position_ids)
+        side_effect=lambda _admit: call_order.append("prepare") or (input_ids, position_ids, None)
     )
     controller._run_async_sched_sample = mock.Mock(
         side_effect=lambda **_kwargs: call_order.append("sample")
@@ -1603,7 +1744,7 @@ def test_async_sched_step_overlap_order():
         )
     )
     context.copy_async_sched_sample_to_forward = mock.Mock(
-        side_effect=lambda _: call_order.append("copy_input")
+        side_effect=lambda *_, **_kwargs: call_order.append("copy_input")
     )
     log_probs_gpu_result = object()
     log_probs_transfer = SimpleNamespace(cpu_ready_event="log_probs")
@@ -1711,7 +1852,7 @@ def test_async_sched_step_wires_sampling_through_resolution(
     input_ids_gpu_view = torch.empty(3, dtype=torch.int64)
     position_ids_gpu_view = torch.empty(3, dtype=torch.int64)
     controller._run_async_sched_prepare = mock.Mock(
-        return_value=(input_ids_gpu_view, position_ids_gpu_view)
+        return_value=(input_ids_gpu_view, position_ids_gpu_view, None)
     )
     controller._run_async_sched_publish_bookkeeping = mock.Mock(return_value=None)
     controller._synchronize_async_sched_event = mock.Mock()
@@ -1736,6 +1877,183 @@ def test_async_sched_step_wires_sampling_through_resolution(
     assert context.resolve_requests.call_args.args[0].tolist() == expected_mask
     assert context.async_sched_step_count == 1
     assert context.async_sched_compaction_step_count == expected_compaction_count
+
+
+def test_run_async_sched_prepare_stages_admitted_rows_before_context_init():
+    """Requests admitted during prepare are appended after the prepared rows, before the
+    successor's attention state is built, and their staged inputs are snapshotted."""
+    context = _make_async_sched_context(total_request_count=2)
+    controller = _make_async_sched_controller(context)
+    controller.num_speculative_tokens = 2
+    context.active_token_count = 6
+    context.token_to_input_ids = torch.zeros(16, dtype=torch.int64)
+    call_order = []
+
+    def admit():
+        call_order.append("admit")
+        # Two imports, each with its prefill-sampled token and two MTP drafts.
+        context.token_to_input_ids[6:12] = torch.tensor([40, 41, 42, 50, 51, 52])
+        context.total_request_count += 2
+        context.active_token_count += 6
+        return 2
+
+    context.prepare_requests = mock.Mock(side_effect=lambda: call_order.append("prepare"))
+    controller._dynamic_step_context_init = mock.Mock(
+        side_effect=lambda **_kwargs: call_order.append("context_init")
+        or (torch.empty(12), torch.empty(12), None)
+    )
+
+    _, _, appended = controller._run_async_sched_prepare(admit)
+
+    assert call_order == ["prepare", "admit", "context_init"]
+    assert appended.count == 2
+    assert appended.input_ids_cpu.tolist() == [[40, 41, 42], [50, 51, 52]]
+    # A snapshot: the commit after resolution reorders the staging rows.
+    context.token_to_input_ids.zero_()
+    assert appended.input_ids_cpu.tolist() == [[40, 41, 42], [50, 51, 52]]
+
+
+def test_run_async_sched_prepare_without_admission_appends_nothing():
+    context = _make_async_sched_context(total_request_count=2)
+    controller = _make_async_sched_controller(context)
+    controller._dynamic_step_context_init = mock.Mock(return_value=(None, None, None))
+
+    assert controller._run_async_sched_prepare(lambda: 0)[2] is None
+
+
+def test_async_sched_overlap_step_admits_trailing_rows_without_sampling_them():
+    """An admitted request rides the successor forward: the pending forward's two rows are
+    sampled and resolved, the appended row is not sampled, stays active through resolution,
+    and keeps its staged input in the committed order."""
+    context = _make_async_sched_context(total_request_count=3)
+    context.total_request_count = 2
+    context.active_token_count = 2
+    context.get_active_sequence_lengths = mock.Mock(
+        side_effect=lambda: torch.full((context.total_request_count,), 3, dtype=torch.int32)
+    )
+    context.get_max_sequence_lengths = mock.Mock(
+        side_effect=lambda: torch.full((context.total_request_count,), 10, dtype=torch.int32)
+    )
+    # Row 0 samples its termination id and finishes; the appended row 2 fills its hole.
+    context.request_metadata["termination_id"] = torch.tensor([1, 99, 99])
+    context.resolve_requests.side_effect = lambda mask: (
+        context.request_ids[mask == 0].clone(),
+        torch.tensor([2, 1], dtype=torch.long),
+    )
+    controller = _make_async_sched_controller(context)
+    controller._all_logits_cuda = torch.zeros(1, 3, 5)
+    for row, token in enumerate([1, 2, 4]):
+        controller._all_logits_cuda[0, row, token] = 10.0
+    staged = torch.tensor([[42]])
+
+    def prepare(admit_requests):
+        assert admit_requests is admit
+        context.total_request_count += 1
+        context.active_token_count += 1
+        return (
+            torch.empty(3, dtype=torch.int64),
+            torch.empty(3, dtype=torch.int64),
+            _AsyncScheduleAppendedRows(count=1, input_ids_cpu=staged),
+        )
+
+    admit = mock.Mock()
+    controller._run_async_sched_prepare = mock.Mock(side_effect=prepare)
+    controller._run_async_sched_publish_bookkeeping = mock.Mock(return_value=None)
+    controller._synchronize_async_sched_event = mock.Mock()
+    controller._run_async_sched_forward = mock.Mock(
+        side_effect=lambda *_: controller._async_sched_forward.set_pending(None)
+    )
+
+    result = asyncio.run(controller._run_async_sched_step_overlap(admit_requests=admit)).output
+
+    # Only the pending forward's rows are sampled and reported.
+    assert controller._sampling.sample_kernel.call_args.args[1] == 2
+    assert result["sample"].tolist() == [1, 2]
+    assert result["active_request_ids"].tolist() == [10, 11]
+    assert result["finished_request_ids"].tolist() == [10]
+    copy = context.copy_async_sched_sample_to_forward
+    assert copy.call_args.args[0].tolist() == [1, 2]
+    assert copy.call_args.kwargs == {"appended_request_count": 1}
+    # The appended row joins resolution as active and keeps its staged input.
+    assert context.resolve_requests.call_args.args[0].tolist() == [0, 1, 1]
+    assert context.commit_sampled_tokens.call_args.args[0].tolist() == [42, 2]
+    assert context.total_request_count == 3
+
+
+def test_async_sched_mtp_overlap_step_admits_trailing_rows():
+    """With MTP, verification and drafting of the pending forward precede admission; the
+    appended row gets its staged token and drafts for the successor and commit."""
+    context = _make_async_sched_context(total_request_count=3)
+    context.total_request_count = 2
+    controller = _make_async_sched_controller(context)
+    controller.num_speculative_tokens = 2
+    controller._async_sched_forward = AsyncScheduleForwardState(
+        is_valid=True, cuda_graph_request_count=7
+    )
+    sampled_tokens = torch.tensor([1, 4])
+    sampled_mtp_tokens = torch.tensor([[2, 5], [3, 6]])
+    sample_result = SimpleNamespace(
+        sampled_tokens_gpu=sampled_tokens,
+        sampled_tokens_cpu_view=sampled_tokens,
+        sampled_mtp_tokens_gpu=sampled_mtp_tokens,
+        sampled_mtp_tokens_cpu_view=sampled_mtp_tokens,
+        accepted_tokens_cpu_view=torch.tensor([9, 10]),
+        accepted_counts_cpu_view=torch.tensor([1, 1]),
+        sample_cpu_ready_event="sample",
+    )
+    resolve_result = SimpleNamespace(
+        sampled_tokens_cpu=sampled_tokens,
+        accepted_tokens_cpu=torch.tensor([9, 10]),
+        active_request_ids=context.request_ids[:2].long(),
+        finished_request_ids=torch.tensor([10], dtype=torch.int32),
+        survivor_idxs=torch.tensor([2, 1]),
+        newly_paused_request_ids=None,
+        evict_request_ids=None,
+        finished_handoff_block_ids={},
+        finished_handoff_ssm_slots={},
+        finished_handoff_decode_tokens={},
+        finished_routing_block_ids={},
+        log_probs_result=([[0.1], [0.2]], None),
+    )
+    call_order = []
+
+    def prepare(_admit_requests):
+        call_order.append("prepare")
+        context.total_request_count += 1
+        return (
+            torch.empty(9, dtype=torch.int64),
+            torch.empty(9, dtype=torch.int64),
+            _AsyncScheduleAppendedRows(count=1, input_ids_cpu=torch.tensor([[70, 71, 72]])),
+        )
+
+    controller._run_async_sched_sample_mtp = mock.Mock(
+        side_effect=lambda: call_order.append("sample_mtp") or sample_result
+    )
+    controller._run_async_sched_mtp_rewind = mock.Mock()
+    controller._run_async_sched_log_probs = mock.Mock(return_value=None)
+    controller._copy_async_sched_log_probs_to_cpu = mock.Mock(return_value=None)
+    controller._run_async_sched_prepare = mock.Mock(side_effect=prepare)
+    context.copy_async_sched_sample_to_forward = mock.Mock(
+        side_effect=lambda *_, **_kwargs: call_order.append("copy_input")
+    )
+    controller._run_async_sched_publish_bookkeeping = mock.Mock(return_value=None)
+    controller._run_async_sched_forward = mock.Mock(
+        side_effect=lambda *_: call_order.append("forward")
+    )
+    controller._synchronize_async_sched_event = mock.Mock()
+    controller._run_async_sched_resolve = mock.Mock(return_value=resolve_result)
+
+    result = asyncio.run(controller._run_async_sched_step_overlap_mtp(admit_requests=mock.Mock()))
+
+    assert call_order == ["sample_mtp", "prepare", "copy_input", "forward"]
+    copy_args = context.copy_async_sched_sample_to_forward.call_args
+    assert copy_args.args[0] is sampled_tokens and copy_args.args[1] is sampled_mtp_tokens
+    assert copy_args.kwargs == {"appended_request_count": 1}
+    assert controller._run_async_sched_resolve.call_args.kwargs["appended_count"] == 1
+    committed_tokens, committed_mtp_tokens = context.commit_sampled_tokens.call_args.args
+    assert committed_tokens.tolist() == [70, 4]
+    assert committed_mtp_tokens.tolist() == [[71, 5], [72, 6]]
+    assert result.output["sample"].tolist() == [1, 4]
 
 
 @pytest.mark.single_rank
@@ -1772,9 +2090,9 @@ def test_async_overlap_seed_uses_pending_logits_positions():
     )
     sampler.sample_kernel = mock.Mock(wraps=sampler.sample_kernel)
 
-    def prepare_successor():
+    def prepare_successor(_admit_requests):
         context.request_kv_length_offsets.add_(context.request_query_lengths)
-        return torch.empty(3, dtype=torch.int64), torch.empty(3, dtype=torch.int64)
+        return torch.empty(3, dtype=torch.int64), torch.empty(3, dtype=torch.int64), None
 
     controller._run_async_sched_prepare = mock.Mock(side_effect=prepare_successor)
     controller._run_async_sched_publish_bookkeeping = mock.Mock(return_value=None)
@@ -1794,7 +2112,7 @@ def test_async_sched_step_yields_after_resolution_outside_inference_mode():
     controller = _make_async_sched_controller(context)
     sampled_tokens = torch.tensor([1], dtype=torch.int64)
     controller._run_async_sched_prepare = mock.Mock(
-        return_value=(torch.empty(1, dtype=torch.int64), torch.empty(1, dtype=torch.int64))
+        return_value=(torch.empty(1, dtype=torch.int64), torch.empty(1, dtype=torch.int64), None)
     )
     controller._run_async_sched_sample = mock.Mock(
         return_value=SimpleNamespace(
@@ -2044,85 +2362,17 @@ def test_async_sched_no_overlap_updates_before_admission(
     context.commit_sampled_tokens.assert_not_called()
 
 
-def _make_ep2_step_controller(context, num_speculative_tokens=0):
-    """Async-scheduling controller whose MoE dispatch spans two EP ranks, dummy passes mocked."""
+def test_async_sched_no_overlap_finishes_with_matching_ep_base_forward():
+    """A rank that resolves its last request still matches the peer base collective."""
+    context = _make_async_sched_context(total_request_count=1)
+    context.num_prefill_requests = 1
     model_config = SimpleNamespace(
         params_dtype=torch.float32,
         expert_model_parallel_size=2,
         num_moe_experts=4,
         moe_enable_routing_replay=False,
-        moe_pad_experts_for_cuda_graph_inference=False,
     )
     controller = _make_async_sched_controller(context, model_config)
-    controller.num_speculative_tokens = num_speculative_tokens
-    controller.num_mtp_depths = num_speculative_tokens
-    controller.dummy_forward = mock.Mock()
-    controller._run_dummy_async_sched_base_step = mock.Mock()
-    controller._run_async_sched_forward = mock.Mock()
-    return controller
-
-
-@pytest.mark.parametrize("num_speculative_tokens", [0, 2])
-@pytest.mark.parametrize(
-    "mode, run_async_overlap",
-    [
-        # No live row: admission resolves the step's only work (an imported handoff finished
-        # by its transferred token, or a cancelled or failed import) without adding a row.
-        (AsyncScheduleMode.ASYNC, False),
-        # No live row and the overlap ordering requested: the step returns before admission.
-        (AsyncScheduleMode.ASYNC, True),
-        (AsyncScheduleMode.LEGACY, None),
-    ],
-)
-def test_ep_step_without_a_live_row_issues_the_peer_step_passes(
-    mode, run_async_overlap, num_speculative_tokens
-):
-    """EP peers count every step call as one collective step, so a step that ends with no live
-    row before its forward runs the dummy passes; otherwise the rank falls one EP step behind
-    and the peers deadlock at the next consensus."""
-    context = _make_async_sched_context(total_request_count=0)
-    context.config.async_sched_mode = mode
-    controller = _make_ep2_step_controller(context, num_speculative_tokens)
-    controller._async_sched_forward = AsyncScheduleForwardState()
-    admit = mock.Mock()
-    kwargs = (
-        {}
-        if run_async_overlap is None
-        else {"run_async_overlap": run_async_overlap, "schedule_waiting_requests": admit}
-    )
-
-    asyncio.run(controller.async_generate_output_tokens_dynamic_batch(**kwargs))
-
-    assert admit.call_count == int(run_async_overlap is False)
-    controller._run_async_sched_forward.assert_not_called()
-    # Async steps run the MTP phase before the base forward; without MTP only the base one is
-    # missing. Legacy steps and MTP async steps miss both.
-    base_only = mode == AsyncScheduleMode.ASYNC and num_speculative_tokens == 0
-    assert controller._run_dummy_async_sched_base_step.call_count == int(base_only)
-    assert controller.dummy_forward.call_count == int(not base_only)
-
-
-def test_ep_step_without_expert_parallel_peers_issues_no_dummy_passes():
-    context = _make_async_sched_context(total_request_count=0)
-    controller = _make_ep2_step_controller(context, num_speculative_tokens=2)
-    controller.model_config.expert_model_parallel_size = 1
-    controller._async_sched_forward = AsyncScheduleForwardState()
-
-    asyncio.run(
-        controller.async_generate_output_tokens_dynamic_batch(
-            run_async_overlap=False, schedule_waiting_requests=mock.Mock()
-        )
-    )
-
-    controller.dummy_forward.assert_not_called()
-    controller._run_dummy_async_sched_base_step.assert_not_called()
-
-
-def test_async_sched_no_overlap_finishes_with_matching_ep_base_forward():
-    """A rank that resolves its last request still matches the peer base collective."""
-    context = _make_async_sched_context(total_request_count=1)
-    context.num_prefill_requests = 1
-    controller = _make_ep2_step_controller(context)
     controller._async_sched_forward = AsyncScheduleForwardState(is_valid=True)
     sampled_tokens = torch.tensor([1])
     sample_result = SimpleNamespace(
@@ -2156,16 +2406,15 @@ def test_async_sched_no_overlap_finishes_with_matching_ep_base_forward():
         return request_result
 
     controller._run_async_sched_update_requests = mock.Mock(side_effect=update_last_request)
+    controller._run_dummy_async_sched_base_step = mock.Mock()
+    controller._run_async_sched_forward = mock.Mock()
 
     result = asyncio.run(
-        controller.async_generate_output_tokens_dynamic_batch(
-            run_async_overlap=False, schedule_waiting_requests=None
-        )
+        controller._run_async_sched_step_no_overlap(schedule_waiting_requests=None)
     )
 
     assert result.output["finished_request_ids"].tolist() == [10]
     controller._run_dummy_async_sched_base_step.assert_called_once_with()
-    controller.dummy_forward.assert_not_called()
     controller._run_async_sched_forward.assert_not_called()
 
 
@@ -2226,10 +2475,10 @@ def test_async_sched_mtp_overlap_step_order():
         or ([[0.1], [0.2], [0.3]], None)
     )
     controller._run_async_sched_prepare = mock.Mock(
-        side_effect=lambda: call_order.append("prepare") or (input_ids, position_ids)
+        side_effect=lambda _admit: call_order.append("prepare") or (input_ids, position_ids, None)
     )
     context.copy_async_sched_sample_to_forward = mock.Mock(
-        side_effect=lambda *_: call_order.append("copy_input")
+        side_effect=lambda *_, **_kwargs: call_order.append("copy_input")
     )
     controller._run_async_sched_publish_bookkeeping = mock.Mock(
         side_effect=lambda: call_order.append("publish") or "bookkeeping"

@@ -9,8 +9,8 @@ and matching CUDA graph batch dimensions.
 """
 
 import math
-from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple
+from dataclasses import dataclass, field, replace
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -33,6 +33,9 @@ class InferenceBatchDimensions:
         token_count : number of total input tokens
         prefill_req_count : number of prefill requests
         decode_req_count : number of decode requests
+        moe_row_bound : rows the FlashInfer MoE kernels process when a CUDA graph of these
+            dimensions runs, baked in at capture (None: the full dispatcher buffer). Graphs that
+            differ only in it are distinct (see DynamicInferenceContext._moe_row_bound).
 
     The batch dimensions are ordered by token_count, then by prefill_req_count,
     then by decode_req_count.
@@ -42,12 +45,16 @@ class InferenceBatchDimensions:
     token_count: int = 0
     prefill_req_count: int = 0
     decode_req_count: int = 0
+    moe_row_bound: Optional[int] = field(default=None, compare=False)
 
     def __str__(self):
         """
         Returns a string representation of the batch dimensions.
         """
-        return f"[{self.token_count}]: {self.prefill_req_count} P + {self.decode_req_count} D"
+        dims = f"[{self.token_count}]: {self.prefill_req_count} P + {self.decode_req_count} D"
+        if self.moe_row_bound is not None:
+            dims += f" | moe rows {self.moe_row_bound}"
+        return dims
 
     def is_applicable_for_batch_dim(
         self,
@@ -134,7 +141,9 @@ class InferenceBatchDimensions:
         Returns a hash of the batch dimension.
         In cuda graph quick matching, the batch dimension is used as a key in a dictionary.
         """
-        return hash((self.token_count, self.prefill_req_count, self.decode_req_count))
+        return hash(
+            (self.token_count, self.prefill_req_count, self.decode_req_count, self.moe_row_bound)
+        )
 
     def __eq__(self, other: "InferenceBatchDimensions") -> bool:
         """
@@ -142,10 +151,16 @@ class InferenceBatchDimensions:
         """
         if other is None:
             return False
-        return (self.token_count, self.prefill_req_count, self.decode_req_count) == (
+        return (
+            self.token_count,
+            self.prefill_req_count,
+            self.decode_req_count,
+            self.moe_row_bound,
+        ) == (
             other.token_count,
             other.prefill_req_count,
             other.decode_req_count,
+            other.moe_row_bound,
         )
 
     @property
@@ -154,6 +169,14 @@ class InferenceBatchDimensions:
         Returns the total number of requests.
         """
         return self.prefill_req_count + self.decode_req_count
+
+    @staticmethod
+    def expert_parallel_dummy(num_speculative_tokens: int) -> "InferenceBatchDimensions":
+        """Batch dimensions of the dummy step an idle expert-parallel rank runs: one decode
+        request."""
+        return InferenceBatchDimensions(
+            token_count=num_speculative_tokens + 1, prefill_req_count=0, decode_req_count=1
+        )
 
     @staticmethod
     def adjust_batch_dims_for_expert_parallelism(
@@ -771,6 +794,144 @@ class CUDAGraphBatchDimensionBuilder:
             cuda_graph_token_counts = sorted(list(token_counts_set), reverse=True)
 
         return cuda_graph_batch_dimensions_list, cuda_graph_token_counts
+
+    @staticmethod
+    def max_decode_only_token_count(
+        cuda_graph_batch_dimensions_list: List[InferenceBatchDimensions],
+        max_requests: int,
+        num_speculative_tokens: int,
+    ) -> int:
+        """Largest padded token count a decode-only step can run with.
+
+        An eager decode-only step pads its requests to at most ``max_requests``, each with
+        ``num_speculative_tokens + 1`` tokens (without speculation the token count is also
+        capped by ``max_requests``). A graphed one runs a decode-only bucket, which can be
+        larger: batch-invariant mode aligns bucket token counts up.
+        """
+        return max(
+            [max_requests * (num_speculative_tokens + 1)]
+            + [
+                dims.token_count
+                for dims in cuda_graph_batch_dimensions_list
+                if dims.prefill_req_count == 0
+            ]
+        )
+
+    @staticmethod
+    def decode_only_graph_token_counts(
+        cuda_graph_batch_dimensions_list: List[InferenceBatchDimensions],
+        tp_size: int,
+        sequence_parallel: bool,
+        num_speculative_tokens: int = 0,
+    ) -> Dict[InferenceBatchDimensions, int]:
+        """Largest padded token count of any forward of a step that replays a decode-only
+        bucket's graphs.
+
+        A graphed decode-only step runs its bucket's main graph, keyed by the bucket, and the
+        MTP graphs, keyed by the bucket's request count n (rounded up to a TP multiple under
+        sequence parallelism). Graphs keyed by that count are captured once, for the first
+        bucket that has it, and replayed for every bucket that shares it, so a bucket's value
+        is the largest token count among the decode-only buckets sharing its MTP request
+        count. (Normally no two decode-only buckets share one.) The fused MTP commit + draft-0
+        forward runs `n * (num_speculative_tokens + 1)` rows, which exceeds the bucket's token
+        count when the TP rounding pads n, so the value covers it too.
+        """
+        shard = tp_size if sequence_parallel and tp_size > 1 else 1
+        decode_buckets = [
+            dims for dims in cuda_graph_batch_dimensions_list if dims.prefill_req_count == 0
+        ]
+        group_tokens: Dict[int, int] = {}
+        for dims in decode_buckets:
+            n = round_up_to_nearest_multiple(dims.req_count, shard)
+            mtp_rows = n * (num_speculative_tokens + 1) if num_speculative_tokens else 0
+            group_tokens[n] = max(group_tokens.get(n, 0), dims.token_count, mtp_rows)
+        return {
+            dims: group_tokens[round_up_to_nearest_multiple(dims.req_count, shard)]
+            for dims in decode_buckets
+        }
+
+    @staticmethod
+    def graphs_for_disaggregation_role(
+        cuda_graph_batch_dimensions_list: List[InferenceBatchDimensions],
+        role: Optional[str],
+        strict: bool,
+        num_speculative_tokens: int,
+    ) -> List[InferenceBatchDimensions]:
+        """The CUDA graphs an engine with this prefill/decode disaggregation role captures.
+
+        A prefill engine hands each request off when its prefill completes, so it never holds a
+        decode request: its steps have prefill requests, except the dummy step of an idle
+        expert-parallel rank (one decode request). A step with prefill requests never matches a
+        decode-only graph, so the prefill engine keeps every graph with prefill requests plus
+        the decode-only graph the dummy step matches; every step matches the same graph as
+        with the full list. A decode engine admits handed-off requests ready to decode, so it
+        keeps the decode-only graphs, which every decode-only step matches as with the full
+        list; the rare steps that re-prefill evicted requests (eviction recovery) run eager.
+        Aggregated engines (role None) keep every graph.
+
+        Args:
+            cuda_graph_batch_dimensions_list: Every CUDA graph of the engine's configuration.
+            role: "prefill", "decode", or None (aggregated).
+            strict: Strict matching (hybrid models), as in `match_graph_config`.
+            num_speculative_tokens: Speculative tokens per decode request.
+
+        Returns:
+            The graphs to capture, in the order of the full list.
+        """
+        if role == "decode":
+            return [
+                dims for dims in cuda_graph_batch_dimensions_list if dims.prefill_req_count == 0
+            ]
+        if role != "prefill":
+            return list(cuda_graph_batch_dimensions_list)
+        dummy_graph = CUDAGraphBatchDimensionBuilder.match_graph_config(
+            InferenceBatchDimensions.expert_parallel_dummy(num_speculative_tokens),
+            cuda_graph_batch_dimensions_list,
+            strict=strict,
+            match_ep_token_counts=False,
+            num_speculative_tokens=num_speculative_tokens,
+        )
+        return [
+            dims
+            for dims in cuda_graph_batch_dimensions_list
+            if dims.prefill_req_count > 0 or dims == dummy_graph
+        ]
+
+    @staticmethod
+    def with_moe_row_bounds(
+        cuda_graph_batch_dimensions_list: List[InferenceBatchDimensions],
+        decode_graph_row_bounds: Optional[Dict[InferenceBatchDimensions, Optional[int]]],
+        loose_row_bound: Optional[int],
+        loose_decode_graphs: bool,
+    ) -> Tuple[List["InferenceBatchDimensions"], ...]:
+        """Attach the FlashInfer MoE row bound each CUDA graph is captured with.
+
+        A decode-only graph replayed by every rank the MoE gathers from (the "tight" variant)
+        takes its own bound, ``decode_graph_row_bounds[dims]``. Every other graph (the "loose"
+        variant) takes ``loose_row_bound``, which covers any step whose rows fit the largest
+        graph. A decode-only rank replays a loose decode graph while a peer prefills.
+
+        Args:
+            cuda_graph_batch_dimensions_list: The CUDA graph batch dimensions.
+            decode_graph_row_bounds: Bound of each decode-only graph's tight variant; None
+                captures no tight variants.
+            loose_row_bound: Bound of the loose variants (None: the full dispatcher buffer).
+            loose_decode_graphs: Whether decode-only graphs also get a loose variant.
+
+        Returns:
+            (every graph to capture, the tight decode-only graphs, the loose graphs).
+        """
+        graphs, tight, loose = [], [], []
+        for dims in cuda_graph_batch_dimensions_list:
+            decode_only = dims.prefill_req_count == 0
+            if decode_only and decode_graph_row_bounds is not None:
+                tight.append(replace(dims, moe_row_bound=decode_graph_row_bounds[dims]))
+                graphs.append(tight[-1])
+            if not decode_only or loose_decode_graphs:
+                loose.append(replace(dims, moe_row_bound=loose_row_bound))
+                if loose[-1] not in graphs:
+                    graphs.append(loose[-1])
+        return graphs, tight, loose
 
     @staticmethod
     def match_graph_config(

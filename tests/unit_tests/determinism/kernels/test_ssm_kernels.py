@@ -23,6 +23,7 @@ workspace when the explicit deterministic policy (or ``torch.use_deterministic_a
 Each kernel is replayed in that mode, including with Triton's autotune cache enabled.
 """
 
+import itertools
 from types import SimpleNamespace
 
 import pytest
@@ -838,7 +839,35 @@ def test_chunk_gated_delta_product_varlen_is_pinned(monkeypatch):
     fn, args = _gdp_case()
     fn(*args)
     torch.cuda.synchronize()
-    _assert_pinned(*tuners)
+    # On Blackwell a launch of the inter-chunk kernel names its config, past its autotuner.
+    _assert_pinned(*(tuners[1:] if chunk_h.IS_NVIDIA_BLACKWELL else tuners))
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.single_rank
+def test_gdp_inter_chunk_launch_config(monkeypatch):
+    """A Blackwell launch takes four warps up to 288 programs, to the bits of two warps."""
+    from megatron.core.ssm.ops.gdp import chunk_h
+
+    def config(sequences, key_dim=128, dtype=torch.bfloat16):
+        chosen = chunk_h._launch_config(sequences, 12, 48, key_dim, dtype)
+        return chosen["BV"], chosen["num_warps"]
+
+    four_warps = chunk_h._FOUR_WARPS
+    monkeypatch.setattr(chunk_h, "_FOUR_WARPS", True)
+    # 12 heads of 48 values: 3 programs a (sequence, head) at BV 16, 2 at BV 32.
+    assert [config(n) for n in (8, 9, 12, 13)] == [(16, 4), (32, 4), (32, 4), (32, 2)]
+    assert config(8, key_dim=96) == config(8, dtype=torch.float16) == (32, 2)
+    # Before Triton 3.9 every launch keeps two warps.
+    monkeypatch.setattr(chunk_h, "_FOUR_WARPS", False)
+    assert config(8) == (32, 2)
+    if chunk_h.IS_NVIDIA_BLACKWELL and four_warps:
+        # Each replay of the scan takes the next form.
+        two, four = dict(num_warps=2, num_stages=2), dict(num_warps=4, num_stages=3)
+        forms = itertools.cycle([dict(BV=32, **two), dict(BV=16, **four), dict(BV=32, **four)])
+        monkeypatch.setattr(chunk_h, "_launch_config", lambda *_: next(forms))
+        fn, args = _gdp_case()
+        assert_replays_bit_exact(fn, args, replays=40, backward=False, what="GDP scan forms")
 
 
 @pytest.mark.xfail(
@@ -855,6 +884,57 @@ def test_chunk_gated_delta_product_varlen_replays(M):
     fn, args = _gdp_case(M)
     assert_replays_bit_exact(
         fn, args, replays=4, backward=False, what=f"chunk_gated_delta_product_varlen (M={M})"
+    )
+
+
+@pytest.mark.single_rank
+def test_chunk_gated_delta_product_varlen_row_past_2pow31():
+    """A row whose keys start past 2^31 elements of a packed launch replays to the bits of the
+    same row launched alone. Needs ~19 GiB of GPU memory."""
+    from megatron.core.ssm.ops.gdp.chunk import chunk_gated_delta_product_varlen
+
+    if torch.cuda.mem_get_info()[0] < 21 * 2**30:
+        pytest.skip("not enough free GPU memory")
+    seeded()
+    H, K, V, T = 8, 256, 64, 133  # T: two chunks and a partial one
+    lead = 2**31 // (H * K)
+    qk = torch.nn.functional.normalize(torch.randn(1, T, H, K, device="cuda"), dim=-1).bfloat16()
+    v = torch.randn(1, T, H, V, device="cuda", dtype=torch.bfloat16)
+    g = -torch.rand(1, T, H, device="cuda") * 0.1
+    beta = torch.rand(1, T, H, device="cuda", dtype=torch.bfloat16)
+    initial_state = 0.1 * torch.randn(1, H, K, V, device="cuda")
+    replays = []
+
+    def fn(qk, v, g, beta, initial_state):
+        # Every other replay packs the row behind `lead` tokens of zeros, a sequence of their own.
+        skip = lead * (len(replays) % 2)
+        replays.append(skip)
+
+        def packed(x):
+            full = x.new_zeros(1, skip + T, *x.shape[2:])
+            full[:, skip:] = x
+            return full
+
+        lengths = [skip, T] if skip else [T]
+        cu_seqlens = torch.tensor([0, *lengths], device="cuda").cumsum(0).to(torch.int32)
+        states = initial_state.new_zeros(len(lengths), H, K, V)
+        states[-1] = initial_state[0]
+        key = packed(qk)
+        o, final_state = chunk_gated_delta_product_varlen(
+            key,
+            key,
+            packed(v),
+            packed(g),
+            packed(beta),
+            1,
+            cu_seqlens,
+            initial_state=states,
+            output_final_state=True,
+        )
+        return o[:, skip:].clone(), final_state[-1].clone()
+
+    assert_replays_bit_exact(
+        fn, (qk, v, g, beta, initial_state), replays=4, backward=False, what="GDP row past 2^31"
     )
 
 

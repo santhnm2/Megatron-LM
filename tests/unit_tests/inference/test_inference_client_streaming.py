@@ -10,6 +10,7 @@ import pytest
 import zmq
 
 from megatron.core.inference.async_stream import AsyncStream
+from megatron.core.inference.disaggregation.handoff_wire_protocol import unpack_handoff_prompt
 from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_client import InferenceClient, InferenceRequestAborted
 from megatron.core.inference.sampling_params import SamplingParams
@@ -34,20 +35,20 @@ async def test_add_request_streaming_emits_partials_then_final():
     recv_queue = [
         [msgpack.packb([Headers.CONNECT_ACK.value], use_bin_type=True)],
         [
-            msgpack.packb([Headers.ENGINE_REPLY_PARTIAL.value, 0], use_bin_type=True),
+            msgpack.packb([Headers.ENGINE_REPLY_PARTIAL.value, [0]], use_bin_type=True),
             msgpack.packb(
                 {"request_id": 0, "new_tokens": [1, 2], "new_log_probs": [-0.1, -0.2]},
                 use_bin_type=True,
             ),
         ],
         [
-            msgpack.packb([Headers.ENGINE_REPLY_PARTIAL.value, 0], use_bin_type=True),
+            msgpack.packb([Headers.ENGINE_REPLY_PARTIAL.value, [0]], use_bin_type=True),
             msgpack.packb(
                 {"request_id": 0, "new_tokens": [3], "new_log_probs": [-0.3]}, use_bin_type=True
             ),
         ],
         [
-            msgpack.packb([Headers.ENGINE_REPLY.value, 0], use_bin_type=True),
+            msgpack.packb([Headers.ENGINE_REPLY.value, [0]], use_bin_type=True),
             msgpack.packb({"request_id": 0, "generated_tokens": [1, 2, 3]}, use_bin_type=True),
         ],
     ]
@@ -106,7 +107,7 @@ async def test_streaming_partial_for_unknown_request_is_dropped():
     recv_queue = [
         [msgpack.packb([Headers.CONNECT_ACK.value], use_bin_type=True)],
         [
-            msgpack.packb([Headers.ENGINE_REPLY_PARTIAL.value, 42], use_bin_type=True),
+            msgpack.packb([Headers.ENGINE_REPLY_PARTIAL.value, [42]], use_bin_type=True),
             msgpack.packb({"request_id": 42, "new_tokens": [9]}, use_bin_type=True),
         ],
     ]
@@ -184,7 +185,7 @@ async def test_add_request_with_kv_handoff_streaming_returns_stream():
     assert metadata[1] == 0
     assert metadata[2]["streaming"] is True
     assert metadata[3] == {"agent": "prefill"}
-    assert msgpack.unpackb(prompt_frame, raw=False) == [1, 2, 3]
+    assert unpack_handoff_prompt(prompt_frame).tolist() == [1, 2, 3]
     assert msgpack.unpackb(blocks_frame, raw=False) == [10, 11]
 
     await stream.aclose()

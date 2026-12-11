@@ -74,12 +74,31 @@ class SymmetricMemoryBuffer:
             self.symm_buffer = None
             self.symm_mem_hdl = None
         else:
+            # Imported here to avoid the import cycle described in _ensure_signal_pad_size.
+            from megatron.core.inference.communication.torch_symm_triton.barrier import (
+                barrier_state_bytes,
+                register_barrier_state,
+            )
+
             numel = int(size_in_mb * 1024 * 1024)  # size in bytes
             try:
                 symm_mem.enable_symm_mem_for_group(process_group.group_name)
                 _ensure_signal_pad_size(process_group.size())
-                self.symm_buffer = symm_mem.empty(numel, dtype=torch.uint8, device='cuda')
-                self.symm_mem_hdl = symm_mem.rendezvous(self.symm_buffer, process_group)
+                # Data in [0, numel), then the state of the once-per-rank barriers
+                # (symm_mem_sync_start / _end), so tensor byte offsets stay relative to the
+                # start of the buffer. The state must be zero on every rank before any kernel
+                # uses it.
+                allocation = symm_mem.empty(
+                    numel + barrier_state_bytes(process_group.size()),
+                    dtype=torch.uint8,
+                    device='cuda',
+                )
+                self.symm_mem_hdl = symm_mem.rendezvous(allocation, process_group)
+                allocation[numel:].zero_()
+                torch.cuda.synchronize()
+                torch.distributed.barrier(group=process_group)
+                self.symm_buffer = allocation[:numel]
+                register_barrier_state(self.symm_mem_hdl, numel)
             except RuntimeError as e:
                 self.init_failure_reason = f"{type(e).__name__}: {e}"
                 self.symm_buffer = None
@@ -206,12 +225,16 @@ class SymmetricMemoryManager:
         Args:
             key: If provided, destroy only that buffer. Otherwise destroy all.
         """
-        if key is not None:
-            cls._buffers.pop(key, None)
-            cls._retired_buffers.pop(key, None)
-        else:
-            cls._buffers.clear()
-            cls._retired_buffers.clear()
+        from megatron.core.inference.communication.torch_symm_triton.barrier import (
+            unregister_barrier_state,
+        )
+
+        keys = [key] if key is not None else list(cls._buffers.keys() | cls._retired_buffers.keys())
+        for k in keys:
+            buffers = [cls._buffers.pop(k, None), *cls._retired_buffers.pop(k, [])]
+            for buffer in buffers:
+                if buffer is not None and buffer.symm_mem_hdl is not None:
+                    unregister_barrier_state(buffer.symm_mem_hdl)
 
     @classmethod
     def is_initialized(cls, key: str) -> bool:

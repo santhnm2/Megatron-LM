@@ -541,21 +541,28 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
         unwrapped = controller._unwrapped_model
         real_mtp = unwrapped.compute_mtp_single_step
         mtp = context.mtp_metadata
-        real_write_metadata = mtp.write_commit_step_metadata
+        real_setup_commit = context._mtp_setup_commit_graphed
         dummy = context.kv_block_allocator.dummy_block_idx
         block_size = context.block_size_tokens
         slots = controller.num_speculative_tokens + 1
         published = {}
         stats = {"replays": 0, "layouts": set(), "padded_replays": 0, "all_replays": 0}
 
-        def write_metadata(gpu_view, accepted_counts, base_positions, num_slots):
-            # The inputs this forward actually publishes. Dummy and capture forwards publish
-            # the all-zero capture counts, not the controller's.
-            n = mtp.active_request_count
-            published["dummy"] = accepted_counts is mtp.capture_accepted_counts
-            published["accepted"] = accepted_counts[:n].clone()
-            published["base"] = base_positions[:n].clone()
-            return real_write_metadata(gpu_view, accepted_counts, base_positions, num_slots)
+        def setup_commit(active_request_count, padded_count, accepted_counts=None, **kwargs):
+            # The inputs this forward actually publishes (its metadata may replay as a captured
+            # graph, so they are taken here). Dummy and capture forwards publish the all-zero
+            # capture counts, not the controller's.
+            published["dummy"] = accepted_counts is None
+            if accepted_counts is None:
+                published["accepted"] = mtp.capture_accepted_counts[:padded_count].clone()
+                published["base"] = mtp.capture_base_positions[:padded_count].clone()
+            else:
+                n = active_request_count
+                published["accepted"] = accepted_counts[:n].clone()
+                published["base"] = kwargs["base_positions"][:n].clone()
+            return real_setup_commit(
+                active_request_count, padded_count, accepted_counts=accepted_counts, **kwargs
+            )
 
         def checked_mtp(*args, **kwargs):
             cache_key = kwargs.get("cache_key")
@@ -632,7 +639,7 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
                 stats["padded_replays"] += int(padded > num_real)
             return hidden_graphed, logits_graphed
 
-        mtp.write_commit_step_metadata = write_metadata
+        context._mtp_setup_commit_graphed = setup_commit
         unwrapped.compute_mtp_single_step = checked_mtp
         return stats
 
@@ -1572,17 +1579,19 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
             record(gpu_view, positions.numel())
             return result
 
-        def write_draft_step_metadata(gpu_view):
+        def write_draft_step_metadata(gpu_view, **kwargs):
             # One token per request slot; padding rows are sent to the dummy block.
-            result = originals["write_draft_step_metadata"](gpu_view)
+            result = originals["write_draft_step_metadata"](gpu_view, **kwargs)
             record(gpu_view, meta.padded_count)
             return result
 
-        def write_commit_step_metadata(gpu_view, accepted_counts, base_positions, num_slots):
+        def write_commit_step_metadata(
+            gpu_view, accepted_counts, base_positions, num_slots, **kwargs
+        ):
             # `num_slots` (k + 1) rows per request slot; unused and padding rows go to the dummy
             # block.
             result = originals["write_commit_step_metadata"](
-                gpu_view, accepted_counts, base_positions, num_slots=num_slots
+                gpu_view, accepted_counts, base_positions, num_slots=num_slots, **kwargs
             )
             record(gpu_view, meta.padded_count * num_slots)
             return result
@@ -1595,12 +1604,42 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
         wrappers = {name: wrapper for name, wrapper in wrappers.items() if name in originals}
         for name, wrapper in wrappers.items():
             setattr(meta, name, wrapper)
+
+        # A graphed decode step replays the draft and fused forwards' metadata from captured
+        # graphs, past the builders above: record what the context's setups leave behind.
+        context_originals = {
+            name: getattr(context, name)
+            for name in ("_mtp_setup_decode_step", "_mtp_setup_commit_graphed")
+            if hasattr(context, name)
+        }
+
+        def setup_decode_step(*args, **kwargs):
+            result = context_originals["_mtp_setup_decode_step"](*args, **kwargs)
+            record(context.gpu_view, meta.padded_count)
+            return result
+
+        def setup_commit_graphed(*args, **kwargs):
+            result = context_originals["_mtp_setup_commit_graphed"](*args, **kwargs)
+            record(context.gpu_view, meta.padded_count * (context.num_speculative_tokens + 1))
+            return result
+
+        context_wrappers = {
+            "_mtp_setup_decode_step": setup_decode_step,
+            "_mtp_setup_commit_graphed": setup_commit_graphed,
+        }
+        context_wrappers = {
+            name: wrapper for name, wrapper in context_wrappers.items() if name in context_originals
+        }
+        for name, wrapper in context_wrappers.items():
+            setattr(context, name, wrapper)
         try:
             yield written, shared
         finally:
             for name in wrappers:
                 # Drop the instance attribute so the class method is visible again.
                 delattr(meta, name)
+            for name in context_wrappers:
+                delattr(context, name)
 
     @staticmethod
     def _poison_mtp_kv(context):

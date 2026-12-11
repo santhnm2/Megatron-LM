@@ -114,6 +114,8 @@ class MTPMetadata:
     # 1) for CUDA-graph capture and EP dummy forwards, whose writes all go to the dummy block.
     capture_accepted_counts: Optional[Tensor] = field(default=None, repr=False)
     capture_base_positions: Optional[Tensor] = field(default=None, repr=False)
+    # Base positions of a GPU-counted fused forward, at a fixed address for its captured metadata.
+    staged_base_positions: Optional[Tensor] = field(default=None, repr=False)
 
     # ---- Views into the buffers, refreshed once per draft loop by begin_decode(). ----
     active_offsets: Optional[Tensor] = field(default=None, repr=False)
@@ -161,6 +163,7 @@ class MTPMetadata:
         self.capture_base_positions = torch.ones(
             self.max_requests, dtype=torch.int64, device=device
         )
+        self.staged_base_positions = torch.ones(self.max_requests, dtype=torch.int64, device=device)
         self.chunk_boundary_hidden = torch.zeros(
             (1, 1, self.hidden_size), dtype=self.hidden_dtype, device=device
         )
@@ -180,6 +183,7 @@ class MTPMetadata:
         self.row_ids = None
         self.capture_accepted_counts = None
         self.capture_base_positions = None
+        self.staged_base_positions = None
         self.active_offsets = None
         self.active_block_table = None
         self.forward_mode = MTPForwardMode.NONE
@@ -363,6 +367,7 @@ class MTPMetadata:
         accepted_counts: Tensor,
         base_positions: Tensor,
         num_slots: int,
+        active_count_gpu: Optional[Tensor] = None,
     ) -> None:
         """Write the token maps and MHA metadata for a fixed-shape fused forward.
 
@@ -372,6 +377,8 @@ class MTPMetadata:
             base_positions (Tensor): [>=active_request_count] position of each request's next
                 draft, one past its last committed token.
             num_slots (int): Commit rows per request (`num_speculative_tokens`).
+            active_count_gpu (Optional[Tensor]): The active request count on the GPU, read in
+                place of `active_request_count` (one CUDA-graph capture serves every count).
         """
         assert HAVE_TRITON, "the fixed-shape fused MTP forward requires Triton"
         mtp_commit_step_metadata(
@@ -384,6 +391,7 @@ class MTPMetadata:
             num_slots=num_slots,
             block_size_tokens=self.block_size_tokens,
             dummy_block_idx=self.dummy_block_idx,
+            active_count_gpu=active_count_gpu,
         )
 
     def advance_decode_step(self) -> None:
@@ -411,7 +419,9 @@ class MTPMetadata:
         torch.add(self.active_offsets, 1, out=kv_lengths)
         return query_lengths, kv_lengths
 
-    def write_draft_step_metadata(self, gpu_view: ContextGPUView) -> Tensor:
+    def write_draft_step_metadata(
+        self, gpu_view: ContextGPUView, active_count_gpu: Optional[Tensor] = None
+    ) -> Tensor:
         """Write one draft depth's KV write maps and MHA read metadata.
 
         Equivalent to `stage_decode_lengths` followed by `write_token_maps` and
@@ -420,12 +430,15 @@ class MTPMetadata:
 
         Args:
             gpu_view (ContextGPUView): Destination bookkeeping views.
+            active_count_gpu (Optional[Tensor]): The active request count on the GPU, read in
+                place of `active_request_count` (one CUDA-graph capture serves every count).
 
         Returns:
             (Tensor): The staged per-request KV lengths, `active_request_count` long.
         """
         n = self.active_request_count
         if not HAVE_TRITON:
+            assert active_count_gpu is None, "a GPU-counted draft step needs Triton"
             query_lengths, kv_lengths = self.stage_decode_lengths()
             self.write_token_maps(
                 gpu_view=gpu_view,
@@ -452,6 +465,7 @@ class MTPMetadata:
             padded_count=self.padded_count,
             block_size_tokens=self.block_size_tokens,
             dummy_block_idx=self.dummy_block_idx,
+            active_count_gpu=active_count_gpu,
         )
         return self.kv_lengths[:n]
 

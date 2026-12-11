@@ -2155,7 +2155,7 @@ def _build_step(
         state["offsets"] = torch.zeros(padded_count, dtype=torch.int64, device=DEVICE)
         context._using_cuda_graph_this_step = graphed
 
-    def setup_decode_step():
+    def setup_decode_step(active_count_gpu=None):
         context._using_cuda_graph_this_step = state["graphed"]
         if state["scratch"]:
             state["scratch_setups"] += 1

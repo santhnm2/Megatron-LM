@@ -727,17 +727,23 @@ class TestMtpDraftStepMetadata:
         )
 
     @staticmethod
-    def _kernel_step(meta, gpu_view):
+    def _kernel_step(meta, gpu_view, count_on_gpu=False):
+        # With the count on the GPU, the host count is a placeholder the kernel must ignore.
         mtp_draft_step_metadata(
             gpu_view=gpu_view,
             offsets=meta.offsets,
             block_table=meta.block_table,
             staged_query_lengths=meta.query_lengths,
             staged_kv_lengths=meta.kv_lengths,
-            active_request_count=meta.active_request_count,
+            active_request_count=meta.padded_count if count_on_gpu else meta.active_request_count,
             padded_count=meta.padded_count,
             block_size_tokens=meta.block_size_tokens,
             dummy_block_idx=meta.dummy_block_idx,
+            active_count_gpu=(
+                torch.tensor([meta.active_request_count], dtype=torch.int64, device=DEVICE)
+                if count_on_gpu
+                else None
+            ),
         )
 
     def _assert_equal(self, ref_meta, ref_view, tri_meta, tri_view):
@@ -762,9 +768,11 @@ class TestMtpDraftStepMetadata:
         )
         ref_meta = self._make_metadata(block_size_tokens, num_cols, max_requests)
         tri_meta = self._make_metadata(block_size_tokens, num_cols, max_requests)
+        gpu_meta = self._make_metadata(block_size_tokens, num_cols, max_requests)
         ref_view = self._make_gpu_view(num_cols, max_requests)
         tri_view = self._make_gpu_view(num_cols, max_requests)
-        for meta in (ref_meta, tri_meta):
+        gpu_view = self._make_gpu_view(num_cols, max_requests)
+        for meta in (ref_meta, tri_meta, gpu_meta):
             meta.begin_decode(
                 active_request_count=active_request_count,
                 padded_count=padded_count,
@@ -775,9 +783,11 @@ class TestMtpDraftStepMetadata:
         for _ in range(num_depths):
             self._reference_step(ref_meta, ref_view)
             self._kernel_step(tri_meta, tri_view)
+            self._kernel_step(gpu_meta, gpu_view, count_on_gpu=True)
             self._assert_equal(ref_meta, ref_view, tri_meta, tri_view)
-            ref_meta.advance_decode_step()
-            tri_meta.advance_decode_step()
+            self._assert_equal(ref_meta, ref_view, gpu_meta, gpu_view)
+            for meta in (ref_meta, tri_meta, gpu_meta):
+                meta.advance_decode_step()
 
     @pytest.mark.parametrize(
         "active_request_count, padded_count", [(1, 1), (5, 8), (8, 8), (13, 16), (64, 64)]
@@ -972,19 +982,25 @@ class TestMtpCommitStepMetadata:
         ref_view = self._make_gpu_view(num_tokens, num_cols)
         tri_view = self._make_gpu_view(num_tokens, num_cols)
         self._reference(ref_view, accepted, base, block_table, n, padded, slots, block_size)
-        mtp_commit_step_metadata(
-            gpu_view=tri_view,
-            accepted_counts=accepted,
-            base_positions=base,
-            block_table=block_table,
-            active_request_count=n,
-            padded_count=padded,
-            num_slots=slots,
-            block_size_tokens=block_size,
-            dummy_block_idx=self.DUMMY_BLOCK,
-        )
-        for name, ref in vars(ref_view).items():
-            assert torch.equal(getattr(tri_view, name), ref), name
+        # The host count, and the count read on the GPU (the host's then a placeholder).
+        gpu_view = self._make_gpu_view(num_tokens, num_cols)
+        for view, count_on_gpu in ((tri_view, False), (gpu_view, True)):
+            mtp_commit_step_metadata(
+                gpu_view=view,
+                accepted_counts=accepted,
+                base_positions=base,
+                block_table=block_table,
+                active_request_count=padded if count_on_gpu else n,
+                padded_count=padded,
+                num_slots=slots,
+                block_size_tokens=block_size,
+                dummy_block_idx=self.DUMMY_BLOCK,
+                active_count_gpu=(
+                    torch.tensor([n], dtype=torch.int64, device=DEVICE) if count_on_gpu else None
+                ),
+            )
+            for name, ref in vars(ref_view).items():
+                assert torch.equal(getattr(view, name), ref), (name, count_on_gpu)
 
     @pytest.mark.parametrize(
         "active_request_count, padded_count", [(1, 1), (5, 8), (8, 8), (13, 16), (64, 64)]

@@ -10,6 +10,7 @@ attention metadata without disturbing the main forward's state.
 
 import contextlib
 from typing import List, Optional, Tuple
+from weakref import WeakSet
 
 import torch
 from torch import Tensor
@@ -17,10 +18,24 @@ from torch import Tensor
 from megatron.core.inference.config import PrefixCachingEvictionPolicy
 from megatron.core.inference.inference_request import DynamicInferenceRequest
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
+from megatron.core.parallel_state import TeardownStage, register_model_parallel_teardown
 from megatron.core.transformer.enums import InferenceCudaGraphScope
 
 from .attention_context.mha_metadata import MHAMetadata
 from .mtp_metadata import MTPForwardMode, MTPMetadata
+
+# Contexts holding captured MTP metadata graphs, released with the other CUDA graphs at the
+# model-parallel teardown.
+_MTP_METADATA_GRAPH_OWNERS: "WeakSet" = WeakSet()
+
+
+def _release_mtp_metadata_graphs() -> None:
+    """Release every context's captured MTP metadata graphs (model-parallel teardown)."""
+    for owner in list(_MTP_METADATA_GRAPH_OWNERS):
+        owner._mtp_clear_metadata_graphs()
+
+
+register_model_parallel_teardown(TeardownStage.RELEASE_CUDA_GRAPHS, _release_mtp_metadata_graphs)
 
 
 class MTPContextMixin:
@@ -455,8 +470,28 @@ class MTPContextMixin:
             graphed=graphed,
         )
 
-    def _mtp_setup_decode_step(self) -> None:
-        """Populate token write maps + MHA read metadata for one MTP draft depth."""
+    def _mtp_setup_decode_step(self, active_count_gpu: Optional[Tensor] = None) -> None:
+        """Populate token write maps + MHA read metadata for one MTP draft depth.
+
+        `active_count_gpu` (graphed draft loops) holds the active request count on the GPU: the
+        GPU half then depends on the step only through fixed-address tensors, so it can be
+        captured once per padded count (`_mtp_stage_decode_step_gpu`), and the host half
+        (`_mtp_activate_decode_step`) runs on every replay.
+        """
+        graph = self._mtp_metadata_graph("draft", active_count_gpu)
+        if graph is None:
+            kv_len = self._mtp_stage_decode_step_gpu(active_count_gpu)
+        else:
+            graph.replay()
+            kv_len = None
+            if getattr(self, "cache_dsa_indexer_keys", False):
+                padded = self.mtp_metadata.padded_count
+                self.dsa_metadata._set_decode_rows_plan(padded, padded)
+        self._mtp_activate_decode_step(kv_len)
+
+    def _mtp_stage_decode_step_gpu(self, active_count_gpu: Optional[Tensor] = None) -> Tensor:
+        """GPU half of `_mtp_setup_decode_step`: the draft depth's token maps, MHA metadata and
+        DSA plan. Returns the staged per-request KV lengths."""
         mtp = self.mtp_metadata
         n = mtp.active_request_count
         padded = mtp.padded_count
@@ -464,8 +499,35 @@ class MTPContextMixin:
         # Token write maps (one token per active request at its MTP write position P_r, padded
         # rows sent to the dummy block) and MHA read metadata (query_length=1 per request,
         # kv_length = P_r + 1, write-then-attend), in one sync-free launch.
-        kv_len = mtp.write_draft_step_metadata(self.gpu_view)
+        kv_len = mtp.write_draft_step_metadata(self.gpu_view, active_count_gpu=active_count_gpu)
+        if getattr(self, "cache_dsa_indexer_keys", False):
+            # One query row per request, reading its first `position + 1` keys.
+            block_table = self.gpu_view.mha_block_table[:padded]
+            if active_count_gpu is None:
+                self.dsa_metadata.stage_decode_rows(
+                    row_requests=mtp.row_ids[:n],
+                    row_lengths=kv_len,
+                    padded_rows=padded,
+                    padded_requests=padded,
+                    block_table=block_table,
+                    dummy_block=self.kv_block_allocator.dummy_block_idx,
+                )
+            else:
+                self.dsa_metadata.stage_leading_decode_rows(
+                    row_requests=mtp.row_ids[:padded],
+                    row_lengths=mtp.kv_lengths[:padded],
+                    real_rows=active_count_gpu[:1],
+                    padded_requests=padded,
+                    block_table=block_table,
+                    dummy_block=self.kv_block_allocator.dummy_block_idx,
+                )
+        return kv_len
 
+    def _mtp_activate_decode_step(self, kv_len: Optional[Tensor] = None) -> None:
+        """Host half of `_mtp_setup_decode_step`: select the draft depth's attention metadata."""
+        mtp = self.mtp_metadata
+        n = mtp.active_request_count
+        padded = mtp.padded_count
         # Outside the eager max below, the graph reads `gpu_view` alone, whose addresses are
         # fixed, so replaying against them is graph-safe.
         if mtp.graphed:
@@ -477,7 +539,7 @@ class MTPContextMixin:
         else:
             # Eager: tight per-step max via a GPU->CPU sync, non-graph metadata, graphs disabled.
             max_seqlen_k = int(kv_len.max().item()) if n > 0 else 1
-        mha = self._mtp_activate_attn_metadata(
+        self._mtp_activate_attn_metadata(
             graphed=mtp.graphed,
             padded_request_count=padded,
             max_seqlen_q=1,
@@ -485,16 +547,6 @@ class MTPContextMixin:
             token_count=n,
             padded_token_count=padded,
         )
-        if getattr(self, "cache_dsa_indexer_keys", False):
-            # One query row per request, reading its first `position + 1` keys.
-            self.dsa_metadata.stage_decode_rows(
-                row_requests=mtp.row_ids[:n],
-                row_lengths=kv_len,
-                padded_rows=padded,
-                padded_requests=padded,
-                block_table=mha.state_data["block_table"],
-                dummy_block=self.kv_block_allocator.dummy_block_idx,
-            )
 
     def _mtp_setup_commit_graphed(
         self,
@@ -503,6 +555,7 @@ class MTPContextMixin:
         accepted_counts: Optional[Tensor] = None,
         base_positions: Optional[Tensor] = None,
         block_table_src: Optional[Tensor] = None,
+        active_count_gpu: Optional[Tensor] = None,
     ) -> None:
         """Publish the metadata for the fixed-shape fused commit + draft-0 forward of a decode step.
 
@@ -521,42 +574,190 @@ class MTPContextMixin:
                 request's next draft, one past its last committed token.
             block_table_src (Optional[Tensor]): [>=active_request_count, max_kv_block_count]
                 block ids per request.
+            active_count_gpu (Optional[Tensor]): The active request count on the GPU. The GPU
+                metadata then reads it in place of `active_request_count`, and replays as one
+                CUDA graph when CUDA-graph warmup captured one for `padded_count`
+                (`_mtp_capture_step_metadata`).
         """
         assert self.enable_mtp_kv_cache
         mtp = self.mtp_metadata
-        num_slots = self.num_speculative_tokens + 1
         if accepted_counts is None:
             accepted_counts = mtp.capture_accepted_counts
             base_positions = mtp.capture_base_positions
             block_table_src = None
             active_request_count = padded_count
+            active_count_gpu = None
         mtp.begin_commit_graphed(active_request_count, padded_count, block_table_src)
-        mtp.write_commit_step_metadata(
-            self.gpu_view, accepted_counts, base_positions, num_slots=num_slots
+        if active_count_gpu is not None and base_positions.data_ptr() != (
+            mtp.staged_base_positions.data_ptr()
+        ):
+            mtp.staged_base_positions[:active_request_count].copy_(
+                base_positions[:active_request_count]
+            )
+            base_positions = mtp.staged_base_positions
+        graph = self._mtp_metadata_graph("commit", active_count_gpu, accepted_counts)
+        if graph is None:
+            self._mtp_stage_commit_graphed_gpu(accepted_counts, base_positions, active_count_gpu)
+        else:
+            graph.replay()
+            if getattr(self, "cache_dsa_indexer_keys", False):
+                num_slots = self.num_speculative_tokens + 1
+                self.dsa_metadata._set_decode_rows_plan(padded_count * num_slots, padded_count)
+        self._mtp_activate_commit_graphed()
+
+    def _mtp_metadata_graph(
+        self,
+        kind: str,
+        active_count_gpu: Optional[Tensor],
+        accepted_counts: Optional[Tensor] = None,
+    ) -> Optional[torch.cuda.CUDAGraph]:
+        """The captured GPU metadata of this MTP forward (`kind` "commit" or "draft"), or None.
+
+        Only GPU-counted forwards replay one, and only with the inputs it was captured on.
+        """
+        if active_count_gpu is None:
+            return None
+        graphs = getattr(self, "_mtp_metadata_graphs", None)
+        if not graphs:
+            return None
+        key = (
+            kind,
+            self.mtp_metadata.padded_count,
+            active_count_gpu.data_ptr(),
+            accepted_counts.data_ptr() if accepted_counts is not None else None,
         )
-        # Fixed capture-time KV bound, as in the graphed draft loop.
-        mha = self._mtp_activate_attn_metadata(
-            graphed=True,
-            padded_request_count=padded_count,
-            max_seqlen_q=num_slots,
-            max_seqlen_k=self.graph_attn_metadata["mha_metadata"].max_seqlen,
-            token_count=active_request_count * num_slots,
-            padded_token_count=padded_count * num_slots,
+        return graphs.get(key)
+
+    def _mtp_clear_metadata_graphs(self) -> None:
+        """Release the captured MTP metadata graphs: before CUDA-graph warmup (re)captures them,
+        as a resumed context may have reallocated the buffers they read, and with the other
+        CUDA graphs at the model-parallel teardown."""
+        for graph in (getattr(self, "_mtp_metadata_graphs", None) or {}).values():
+            graph.reset()
+        self._mtp_metadata_graphs = {}
+
+    def _mtp_capture_step_metadata(
+        self, padded_count: int, accepted_counts: Tensor, active_count_gpu: Tensor
+    ) -> None:
+        """Capture the GPU metadata of a GPU-counted fused forward and draft depth over
+        `padded_count` request slots (`_mtp_setup_commit_graphed`, `_mtp_setup_decode_step`).
+
+        Called by CUDA-graph warmup. Both are staged on the dummy block first (which also
+        compiles their kernels), then captured; neither holds a collective.
+
+        Args:
+            padded_count (int): Request slots of the forwards.
+            accepted_counts (Tensor): The controller's accepted-draft counts, read at replay.
+            active_count_gpu (Tensor): The controller's GPU active request count.
+        """
+        mtp = self.mtp_metadata
+        graphs = self.__dict__.setdefault("_mtp_metadata_graphs", {})
+        _MTP_METADATA_GRAPH_OWNERS.add(self)
+        if getattr(self, "_mtp_metadata_graph_pool", None) is None:
+            self._mtp_metadata_graph_pool = torch.cuda.graph_pool_handle()
+
+        def capture(key, warm_up, stage):
+            if key in graphs:
+                return
+            # The warm-up launch compiles the kernels the capture records; it runs on inputs that
+            # are safe whatever the buffers hold (the captured inputs are only read at replay).
+            warm_up()
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(
+                graph, pool=self._mtp_metadata_graph_pool, capture_error_mode="thread_local"
+            ):
+                stage()
+            graphs[key] = graph
+
+        # Every row on the dummy block, as the EP-dummy fused forward stages it.
+        mtp.begin_commit_graphed(padded_count, padded_count, None)
+        capture(
+            ("commit", padded_count, active_count_gpu.data_ptr(), accepted_counts.data_ptr()),
+            lambda: self._mtp_stage_commit_graphed_gpu(
+                mtp.capture_accepted_counts, mtp.capture_base_positions, active_count_gpu
+            ),
+            lambda: self._mtp_stage_commit_graphed_gpu(
+                accepted_counts, mtp.staged_base_positions, active_count_gpu
+            ),
+        )
+        mtp.begin_decode_for_capture(padded_count)
+        capture(
+            ("draft", padded_count, active_count_gpu.data_ptr(), None),
+            lambda: self._mtp_stage_decode_step_gpu(active_count_gpu),
+            lambda: self._mtp_stage_decode_step_gpu(active_count_gpu),
+        )
+        mtp.end_forward()
+
+    def _mtp_stage_commit_graphed_gpu(
+        self,
+        accepted_counts: Tensor,
+        base_positions: Tensor,
+        active_count_gpu: Optional[Tensor] = None,
+    ) -> None:
+        """GPU half of `_mtp_setup_commit_graphed`, after `MTPMetadata.begin_commit_graphed`:
+        the token maps, MHA metadata and DSA plan of the fixed-shape fused forward.
+
+        `active_count_gpu` holds the active request count on the GPU, read in place of the
+        host's, so the ops can be captured once per padded count.
+        """
+        mtp = self.mtp_metadata
+        num_slots = self.num_speculative_tokens + 1
+        active_request_count = mtp.active_request_count
+        padded_count = mtp.padded_count
+        mtp.write_commit_step_metadata(
+            self.gpu_view,
+            accepted_counts,
+            base_positions,
+            num_slots=num_slots,
+            active_count_gpu=active_count_gpu,
         )
         if getattr(self, "cache_dsa_indexer_keys", False):
             # `num_slots` causal rows per real request: row j of a request with `kv` keys reads
             # its first `kv - num_slots + j + 1` (= start + j + 1), as the MHA kernel's
             # bottom-right causal mask does. Padding requests' rows read none.
-            kv_lengths = self.gpu_view.mha_kv_seq_lengths[:active_request_count]
-            slot = torch.arange(num_slots, device=kv_lengths.device, dtype=kv_lengths.dtype)
-            self.dsa_metadata.stage_decode_rows(
-                row_requests=mtp.row_ids[:active_request_count].repeat_interleave(num_slots),
-                row_lengths=(kv_lengths[:, None] - num_slots + 1 + slot).clamp_(min=0).flatten(),
-                padded_rows=padded_count * num_slots,
-                padded_requests=padded_count,
-                block_table=mha.state_data["block_table"],
-                dummy_block=self.kv_block_allocator.dummy_block_idx,
-            )
+            block_table = self.gpu_view.mha_block_table[:padded_count]
+            dummy_block = self.kv_block_allocator.dummy_block_idx
+            if active_count_gpu is None:
+                kv_lengths = self.gpu_view.mha_kv_seq_lengths[:active_request_count]
+                slot = torch.arange(num_slots, device=kv_lengths.device, dtype=kv_lengths.dtype)
+                self.dsa_metadata.stage_decode_rows(
+                    row_requests=mtp.row_ids[:active_request_count].repeat_interleave(num_slots),
+                    row_lengths=(kv_lengths[:, None] - num_slots + 1 + slot)
+                    .clamp_(min=0)
+                    .flatten(),
+                    padded_rows=padded_count * num_slots,
+                    padded_requests=padded_count,
+                    block_table=block_table,
+                    dummy_block=dummy_block,
+                )
+            else:
+                kv_lengths = self.gpu_view.mha_kv_seq_lengths[:padded_count]
+                slot = torch.arange(num_slots, device=kv_lengths.device, dtype=kv_lengths.dtype)
+                self.dsa_metadata.stage_leading_decode_rows(
+                    row_requests=mtp.row_ids[:padded_count].repeat_interleave(num_slots),
+                    row_lengths=(kv_lengths[:, None] - num_slots + 1 + slot)
+                    .clamp_(min=0)
+                    .flatten(),
+                    real_rows=active_count_gpu[:1] * num_slots,
+                    padded_requests=padded_count,
+                    block_table=block_table,
+                    dummy_block=dummy_block,
+                )
+
+    def _mtp_activate_commit_graphed(self) -> None:
+        """Host half of `_mtp_setup_commit_graphed`: select the fused forward's attention
+        metadata (with the fixed capture-time KV bound, as in the graphed draft loop)."""
+        mtp = self.mtp_metadata
+        num_slots = self.num_speculative_tokens + 1
+        self._mtp_activate_attn_metadata(
+            graphed=True,
+            padded_request_count=mtp.padded_count,
+            max_seqlen_q=num_slots,
+            max_seqlen_k=self.graph_attn_metadata["mha_metadata"].max_seqlen,
+            token_count=mtp.active_request_count * num_slots,
+            padded_token_count=mtp.padded_count * num_slots,
+        )
 
     def _mtp_setup_prefill_step(
         self,

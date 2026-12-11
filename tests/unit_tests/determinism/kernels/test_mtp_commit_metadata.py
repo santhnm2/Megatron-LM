@@ -48,7 +48,8 @@ def _sentinel_gpu_view(num_requests, num_slots, num_cols):
     )
 
 
-def test_mtp_commit_step_metadata_replays_bit_exact():
+@pytest.mark.parametrize("count_on_gpu", [False, True], ids=["host-count", "gpu-count"])
+def test_mtp_commit_step_metadata_replays_bit_exact(count_on_gpu):
     # Padding past the real requests; more request slots than one scan chunk (so the
     # cumulative lengths cross chunk boundaries) and more block-table columns than one tile.
     active_request_count, padded_count, num_slots, num_cols, block_size = 2400, 2500, 3, 300, 16
@@ -72,6 +73,9 @@ def test_mtp_commit_step_metadata_replays_bit_exact():
         0, 1 << 20, (padded_count, num_cols), dtype=torch.int32, device="cuda"
     )
 
+    # The count read on the GPU (graph-captured forwards) makes the host count a placeholder.
+    active_count_gpu = torch.tensor([active_request_count], dtype=torch.int64, device="cuda")
+
     def launch():
         view = _sentinel_gpu_view(padded_count, num_slots, num_cols)
         mtp_commit_step_metadata(
@@ -79,11 +83,12 @@ def test_mtp_commit_step_metadata_replays_bit_exact():
             accepted_counts=accepted,
             base_positions=base,
             block_table=block_table,
-            active_request_count=active_request_count,
+            active_request_count=padded_count if count_on_gpu else active_request_count,
             padded_count=padded_count,
             num_slots=num_slots,
             block_size_tokens=block_size,
             dummy_block_idx=DUMMY_BLOCK,
+            active_count_gpu=active_count_gpu if count_on_gpu else None,
         )
         return vars(view)
 

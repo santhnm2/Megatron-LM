@@ -486,6 +486,8 @@ def _mtp_draft_step_metadata_kernel(
     MHA_KV_LENGTHS_PTR,
     MHA_CU_KV_PTR,
     MHA_BLOCK_TABLE_PTR,
+    # Active request count on the GPU (read when ACTIVE_FROM_PTR)
+    ACTIVE_COUNT_PTR,
     # Strides / limits
     src_block_table_stride,
     mha_block_table_stride,
@@ -494,6 +496,7 @@ def _mtp_draft_step_metadata_kernel(
     padded_count,
     dummy_block_idx,
     # Compile-time constants
+    ACTIVE_FROM_PTR: tl.constexpr,  # read the active request count from ACTIVE_COUNT_PTR
     BLOCK_SIZE_TOKENS: tl.constexpr,
     BLOCK_R: tl.constexpr,  # request slots per program
     BLOCK_C: tl.constexpr,  # block-table columns per program
@@ -515,8 +518,12 @@ def _mtp_draft_step_metadata_kernel(
     """
     pid_r = tl.program_id(0)
     pid_c = tl.program_id(1)
+    if ACTIVE_FROM_PTR:
+        n_active = tl.load(ACTIVE_COUNT_PTR).to(tl.int32)
+    else:
+        n_active = tl.full([], 0, tl.int32) + active_request_count
     rows = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
-    real = rows < active_request_count
+    real = rows < n_active
     padded = rows < padded_count
 
     # --- Block table tile: real rows copy the draft loop's table, padding rows get -1 ---
@@ -569,7 +576,7 @@ def _mtp_draft_step_metadata_kernel(
         kv_total = 0
         for scan_start in range(0, padded_count, SCAN_BLOCK):
             scan_rows = scan_start + tl.arange(0, SCAN_BLOCK)
-            scan_real = scan_rows < active_request_count
+            scan_real = scan_rows < n_active
             scan_padded = scan_rows < padded_count
             scan_positions = tl.load(OFFSETS_PTR + scan_rows, mask=scan_real, other=0)
             scan_query = tl.where(scan_real, 1, 0)
@@ -621,6 +628,7 @@ def mtp_draft_step_metadata(
     padded_count,
     block_size_tokens,
     dummy_block_idx,
+    active_count_gpu=None,
 ):
     """Launch the per-depth MTP draft metadata kernel.
 
@@ -640,6 +648,9 @@ def mtp_draft_step_metadata(
         padded_count: Request (and token) slots the forward launches over, including padding.
         block_size_tokens: KV block size, in tokens.
         dummy_block_idx: Scratch block that padding tokens write to.
+        active_count_gpu: Optional `(1,)` int64 GPU tensor holding the active request count,
+            read in place of `active_request_count` so one CUDA-graph capture serves every
+            count.
     """
     if padded_count == 0:
         return
@@ -665,12 +676,14 @@ def mtp_draft_step_metadata(
         gpu_view.mha_kv_seq_lengths,
         gpu_view.mha_cu_kv_seq_lengths,
         gpu_view.mha_block_table,
+        active_count_gpu if active_count_gpu is not None else offsets,
         src_block_table_stride=block_table.stride(0),
         mha_block_table_stride=gpu_view.mha_block_table.stride(0),
         num_block_columns=num_block_columns,
         active_request_count=active_request_count,
         padded_count=padded_count,
         dummy_block_idx=dummy_block_idx,
+        ACTIVE_FROM_PTR=active_count_gpu is not None,
         BLOCK_SIZE_TOKENS=block_size_tokens,
         BLOCK_R=block_r,
         BLOCK_C=block_c,
@@ -699,6 +712,8 @@ def _mtp_commit_step_metadata_kernel(
     MHA_KV_LENGTHS_PTR,
     MHA_CU_KV_PTR,
     MHA_BLOCK_TABLE_PTR,
+    # Active request count on the GPU (read when ACTIVE_FROM_PTR)
+    ACTIVE_COUNT_PTR,
     # Strides / limits
     src_block_table_stride,
     mha_block_table_stride,
@@ -707,6 +722,7 @@ def _mtp_commit_step_metadata_kernel(
     padded_count,
     dummy_block_idx,
     # Compile-time constants
+    ACTIVE_FROM_PTR: tl.constexpr,  # read the active request count from ACTIVE_COUNT_PTR
     SLOTS: tl.constexpr,  # num_speculative_tokens + 1: rows per request
     BLOCK_SIZE_TOKENS: tl.constexpr,
     BLOCK_R: tl.constexpr,  # request slots per program
@@ -736,8 +752,12 @@ def _mtp_commit_step_metadata_kernel(
     """
     pid_r = tl.program_id(0)
     pid_c = tl.program_id(1)
+    if ACTIVE_FROM_PTR:
+        n_active = tl.load(ACTIVE_COUNT_PTR).to(tl.int32)
+    else:
+        n_active = tl.full([], 0, tl.int32) + active_request_count
     rows = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
-    real = rows < active_request_count
+    real = rows < n_active
     padded = rows < padded_count
 
     # --- Block table tile: real rows copy the source table; padding rows and unused (-1)
@@ -803,7 +823,7 @@ def _mtp_commit_step_metadata_kernel(
         kv_total = 0
         for scan_start in range(0, padded_count, SCAN_BLOCK):
             scan_rows = scan_start + tl.arange(0, SCAN_BLOCK)
-            scan_real = scan_rows < active_request_count
+            scan_real = scan_rows < n_active
             scan_padded = scan_rows < padded_count
             scan_accepted = tl.load(ACCEPTED_COUNTS_PTR + scan_rows, mask=scan_real, other=0)
             scan_base = tl.load(BASE_POSITIONS_PTR + scan_rows, mask=scan_real, other=1)
@@ -858,6 +878,7 @@ def mtp_commit_step_metadata(
     num_slots,
     block_size_tokens,
     dummy_block_idx,
+    active_count_gpu=None,
 ):
     """Launch the metadata kernel of the fixed-shape fused commit + draft-0 MTP forward.
 
@@ -877,6 +898,9 @@ def mtp_commit_step_metadata(
         block_size_tokens: KV block size, in tokens.
         dummy_block_idx: Scratch block that unused and padding rows write to, and that padding
             and unused block-table entries read.
+        active_count_gpu: Optional `(1,)` int64 GPU tensor holding the active request count,
+            read in place of `active_request_count` so one CUDA-graph capture serves every
+            count.
     """
     if padded_count == 0:
         return
@@ -901,12 +925,14 @@ def mtp_commit_step_metadata(
         gpu_view.mha_kv_seq_lengths,
         gpu_view.mha_cu_kv_seq_lengths,
         gpu_view.mha_block_table,
+        active_count_gpu if active_count_gpu is not None else accepted_counts,
         src_block_table_stride=block_table.stride(0),
         mha_block_table_stride=gpu_view.mha_block_table.stride(0),
         num_block_columns=num_block_columns,
         active_request_count=active_request_count,
         padded_count=padded_count,
         dummy_block_idx=dummy_block_idx,
+        ACTIVE_FROM_PTR=active_count_gpu is not None,
         SLOTS=num_slots,
         BLOCK_SIZE_TOKENS=block_size_tokens,
         BLOCK_R=block_r,

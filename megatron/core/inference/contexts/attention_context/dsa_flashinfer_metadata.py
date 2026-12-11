@@ -189,6 +189,52 @@ class FlashInferDSAMetadata(MetadataBase):
         read.index_fill_(0, row_requests.long(), True)
         blocks = torch.where(read & (blocks >= 0), blocks, dummy_block)
         plan_lib.fill_page_table(blocks, self.block_size_tokens, self.page_table[:padded_requests])
+        self._set_decode_rows_plan(padded_rows, padded_requests)
+
+    def stage_leading_decode_rows(
+        self,
+        row_requests: torch.Tensor,
+        row_lengths: torch.Tensor,
+        real_rows: torch.Tensor,
+        padded_requests: int,
+        block_table: torch.Tensor,
+        dummy_block: int,
+    ) -> None:
+        """``stage_decode_rows`` for the leading ``real_rows`` of padded row tensors, counted on
+        the GPU, so one CUDA-graph capture serves every count.
+
+        Stages the same plan as ``stage_decode_rows(row_requests[:n], row_lengths[:n], ...)`` with
+        ``n = real_rows``, provided every request a padding row would name is also named by a
+        real row or reads nothing anyway (the MTP forwards' rows name the leading requests in
+        order, so ``row_requests`` past ``n`` are ignored).
+
+        Args:
+            row_requests (Tensor): [padded_rows] block-table row of each row.
+            row_lengths (Tensor): [padded_rows] causal key count of each row.
+            real_rows (Tensor): 0-d or [1] integer tensor, the real rows ``n``.
+            padded_requests (int): Block-table rows the forward reads.
+            block_table (Tensor): [>=padded_requests, max_kv_blocks] block ids.
+            dummy_block (int): The KV cache's dummy block.
+        """
+        padded_rows = row_requests.numel()
+        assert padded_rows <= self._capacity["decode_requests"]
+        real = torch.arange(padded_rows, device=row_requests.device) < real_rows.view(())
+        requests = self._gpu_views["decode_requests"]
+        lengths = self._gpu_views["decode_lengths"]
+        requests[:padded_rows].copy_(torch.where(real, row_requests, 0))
+        lengths[:padded_rows].copy_(torch.where(real, row_lengths, 0))
+        blocks = block_table[:padded_requests]
+        # Padding rows mark a sink row past the table, so the leading `padded_requests` rows are
+        # read exactly when a real row names them.
+        read = torch.zeros(padded_requests + 1, 1, dtype=torch.bool, device=blocks.device)
+        read.index_fill_(0, torch.where(real, row_requests.long(), padded_requests), True)
+        blocks = torch.where(read[:padded_requests] & (blocks >= 0), blocks, dummy_block)
+        plan_lib.fill_page_table(blocks, self.block_size_tokens, self.page_table[:padded_requests])
+        self._set_decode_rows_plan(padded_rows, padded_requests)
+
+    def _set_decode_rows_plan(self, padded_rows: int, padded_requests: int) -> None:
+        """Host-side sizes of an all-decode-path plan staged on the GPU (see
+        ``stage_decode_rows``); they depend only on the padded counts."""
         self._lengths = {name: 0 for name in self._capacity}
         self._lengths["decode_requests"] = padded_rows
         self._lengths["decode_lengths"] = padded_rows

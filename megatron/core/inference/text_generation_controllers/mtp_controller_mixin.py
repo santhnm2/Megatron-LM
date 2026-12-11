@@ -1153,6 +1153,7 @@ class MTPControllerMixin:
             accepted_counts=self._accepted_token_counts_per_request,
             base_positions=base_position,
             block_table_src=context.request_to_kv_block_ids[active_slice],
+            active_count_gpu=self._mtp_commit_counts,
         )
 
         hidden, token_ids, position_ids, draft_rows = inputs
@@ -1896,7 +1897,11 @@ class MTPControllerMixin:
                     # Depth 0 ran inside the fused forward.
                     current_hidden, mtp_logits = fused_hidden, fused_logits
                 else:
-                    if mtp_kv_cache_on:
+                    if mtp_kv_cache_on and mtp_fixed_layout:
+                        # The fused forward staged the active count on the GPU: the draft
+                        # metadata replays as one captured graph.
+                        context._mtp_setup_decode_step(active_count_gpu=self._mtp_commit_counts)
+                    elif mtp_kv_cache_on:
                         context._mtp_setup_decode_step()
                     current_hidden, mtp_logits = unwrapped_model.compute_mtp_single_step(
                         hidden_states=current_hidden,

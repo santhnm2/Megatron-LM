@@ -636,6 +636,85 @@ def test_mtp_forwards_stage_their_dsa_plan(index_key_dtype):
 
 
 @requires_flashinfer_dsa
+@pytest.mark.parametrize("real_requests", [4, 3, 1])
+def test_gpu_counted_mtp_metadata_matches_the_host_counted(real_requests):
+    """The fused-forward and draft-depth metadata of a GPU-counted MTP phase (the count read on
+    the GPU, eagerly or replayed from the graphs CUDA-graph warmup captures) write exactly what
+    the host-counted metadata writes: token maps, attention metadata, staged lengths and the
+    DSA plan, from the same starting buffers."""
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        context = DynamicInferenceContext(
+            model_config=_config(mtp_num_layers=1, mtp_use_repeated_layer=True),
+            inference_config=_inference_config(
+                dsa_backend="flashinfer", block_size_tokens=256, num_speculative_tokens=2
+            ),
+        )
+        mtp, dsa = context.mtp_metadata, context.dsa_metadata
+        padded, n = 4, real_requests
+        torch.manual_seed(11)
+        accepted = torch.tensor([1, 0, 2, 2], dtype=torch.int64, device="cuda")
+        base = torch.tensor([300, 521, 7, 1500], dtype=torch.int64, device="cuda")
+        num_blocks = context.kv_block_allocator.dummy_block_idx
+        table = torch.randint(0, num_blocks, (padded, mtp.max_kv_block_count), dtype=torch.int32)
+        table[1, 5:] = -1
+
+        def buffers():
+            return [
+                context.gpu_view._buf,
+                dsa._gpu_buf,
+                dsa.page_table[:padded],
+                mtp.query_lengths,
+                mtp.kv_lengths,
+            ]
+
+        start = [b.clone() for b in buffers()]
+
+        def run(commit, counts):
+            for buf, saved in zip(buffers(), start):
+                buf.copy_(saved)
+            if commit:
+                context._mtp_setup_commit_graphed(
+                    n,
+                    padded,
+                    accepted_counts=accepted,
+                    base_positions=base,
+                    block_table_src=table,
+                    active_count_gpu=counts,
+                )
+            else:
+                mtp.begin_decode(n, padded, base - 1, table, graphed=True)
+                context._mtp_setup_decode_step(
+                    **({"active_count_gpu": counts} if counts is not None else {})
+                )
+            torch.cuda.synchronize()
+            state = [b.clone() for b in buffers()] + [dict(dsa._lengths), dict(dsa._sizes)]
+            mtp.end_forward()
+            return state
+
+        counts = torch.tensor([n, 0], dtype=torch.int64, device="cuda")
+        for commit in (True, False):
+            reference = run(commit, None)
+            eager = run(commit, counts)
+            context._mtp_capture_step_metadata(padded, accepted, counts)
+            replayed = run(commit, counts)
+            for name, ref, a, b in zip(
+                ("gpu_view", "dsa_buf", "page_table", "q_len", "kv_len", "lengths", "sizes"),
+                reference,
+                eager,
+                replayed,
+            ):
+                if isinstance(ref, dict):
+                    assert ref == a == b, name
+                else:
+                    assert torch.equal(ref, a), (name, commit, "eager")
+                    assert torch.equal(ref, b), (name, commit, "replayed")
+        assert len(context._mtp_metadata_graphs) == 2
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@requires_flashinfer_dsa
 @pytest.mark.parametrize("real_requests", [3, 1], ids=["3-of-4-requests", "1-of-4-requests"])
 def test_flashinfer_gpu_staged_decode_rows(real_requests):
     """A plan staged on the GPU (MTP draft and graphed-commit forwards) attends like the exact

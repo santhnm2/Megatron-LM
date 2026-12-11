@@ -644,6 +644,8 @@ class DynamicInferenceEngine(
             if context.enable_mtp_kv_cache and controller._mtp_commit_graph_supported():
                 controller._ensure_mtp_commit_graph_inputs(context)
             controller._clear_mtp_staging_graphs()
+            if context.enable_mtp_kv_cache:
+                context._mtp_clear_metadata_graphs()
 
         tbar = enumerate(context.cuda_graph_batch_dimensions_list)
         if HAVE_TQDM:
@@ -765,6 +767,12 @@ class DynamicInferenceEngine(
                         if controller._mtp_fused_graph_key(n) not in mtp_commit_seen_batch_sizes:
                             mtp_commit_seen_batch_sizes.add(controller._mtp_fused_graph_key(n))
                             controller._mtp_dummy_fused_forward_fixed(context, unwrapped, n)
+                        # The GPU metadata of its forward and of the draft depths after it.
+                        context._mtp_capture_step_metadata(
+                            n,
+                            controller._accepted_token_counts_per_request,
+                            controller._mtp_commit_counts,
+                        )
 
                 context.reset()
 

@@ -714,6 +714,9 @@ def _mtp_commit_step_metadata_kernel(
     MHA_BLOCK_TABLE_PTR,
     # Active request count on the GPU (read when ACTIVE_FROM_PTR)
     ACTIVE_COUNT_PTR,
+    # Main-decode-only outputs (see MAIN_DECODE)
+    REQUEST_KV_OFFSETS_PTR,
+    DSA_DECODE_LENGTHS_PTR,
     # Strides / limits
     src_block_table_stride,
     mha_block_table_stride,
@@ -729,8 +732,19 @@ def _mtp_commit_step_metadata_kernel(
     BLOCK_S: tl.constexpr,  # next_power_of_2(SLOTS)
     BLOCK_C: tl.constexpr,  # block-table columns per program
     SCAN_BLOCK: tl.constexpr,  # request slots per step of the cumulative-length scan
+    MAIN_DECODE: tl.constexpr,  # lay out the main decode forward instead of the MTP commit pass
+    WRITE_DSA_LENGTHS: tl.constexpr,  # MAIN_DECODE only: also write the DSA decode-row lengths
 ):
     """Write the fixed-shape metadata of the fused commit + draft-0 MTP forward of a decode step.
+
+    With MAIN_DECODE, write instead the metadata of the main model's decode forward that verifies
+    the drafts: request r's SLOTS rows are its base token and drafts at positions base_r + j, all
+    written, attending over base_r + SLOTS keys (ACCEPTED_COUNTS is not read). Only the real
+    requests' token maps and lengths are written; padding tokens and the block table keep the
+    values the step's bookkeeping transfer published (the table is read, not copied: the grid
+    has one column of programs). Real requests also store base_r into REQUEST_KV_OFFSETS and,
+    with WRITE_DSA_LENGTHS, the causal key count base_r + j + 1 of each row into the FlashInfer
+    DSA plan's decode lengths.
 
     Request r owns token rows r*SLOTS .. r*SLOTS+SLOTS-1, with SLOTS = num_speculative_tokens + 1.
     Request r accepted a_r drafts (a_r < SLOTS), so its run starts at MTP position
@@ -760,27 +774,32 @@ def _mtp_commit_step_metadata_kernel(
     real = rows < n_active
     padded = rows < padded_count
 
-    # --- Block table tile: real rows copy the source table; padding rows and unused (-1)
-    # entries point at the dummy block ---
-    cols = (pid_c * BLOCK_C + tl.arange(0, BLOCK_C))[None, :]
-    col_mask = cols < num_block_columns
-    real_2d = real[:, None]
-    values = tl.load(
-        SRC_BLOCK_TABLE_PTR + rows.to(tl.int64)[:, None] * src_block_table_stride + cols,
-        mask=real_2d & col_mask,
-        other=0,
-    )
-    values = tl.where(real_2d & (values >= 0), values, dummy_block_idx)
-    tl.store(
-        MHA_BLOCK_TABLE_PTR + rows.to(tl.int64)[:, None] * mha_block_table_stride + cols,
-        values.to(MHA_BLOCK_TABLE_PTR.dtype.element_ty),
-        mask=padded[:, None] & col_mask,
-    )
+    if not MAIN_DECODE:
+        # --- Block table tile: real rows copy the source table; padding rows and unused (-1)
+        # entries point at the dummy block ---
+        cols = (pid_c * BLOCK_C + tl.arange(0, BLOCK_C))[None, :]
+        col_mask = cols < num_block_columns
+        real_2d = real[:, None]
+        values = tl.load(
+            SRC_BLOCK_TABLE_PTR + rows.to(tl.int64)[:, None] * src_block_table_stride + cols,
+            mask=real_2d & col_mask,
+            other=0,
+        )
+        values = tl.where(real_2d & (values >= 0), values, dummy_block_idx)
+        tl.store(
+            MHA_BLOCK_TABLE_PTR + rows.to(tl.int64)[:, None] * mha_block_table_stride + cols,
+            values.to(MHA_BLOCK_TABLE_PTR.dtype.element_ty),
+            mask=padded[:, None] & col_mask,
+        )
 
     if pid_c == 0:
-        accepted = tl.load(ACCEPTED_COUNTS_PTR + rows, mask=real, other=0).to(tl.int32)
         base = tl.load(BASE_POSITIONS_PTR + rows, mask=real, other=1).to(tl.int32)
-        starts = base - 1 - accepted
+        if MAIN_DECODE:
+            starts = base
+            tl.store(REQUEST_KV_OFFSETS_PTR + rows, starts, mask=real)
+        else:
+            accepted = tl.load(ACCEPTED_COUNTS_PTR + rows, mask=real, other=0).to(tl.int32)
+            starts = base - 1 - accepted
 
         # --- Per-token KV write maps ---
         slots = tl.arange(0, BLOCK_S)
@@ -788,8 +807,15 @@ def _mtp_commit_step_metadata_kernel(
         tokens = rows[:, None] * SLOTS + slots[None, :]
         token_mask = padded[:, None] & slot_in_range
         positions = starts[:, None] + slots[None, :]
-        # The accepted drafts' rows and the draft-0 row: slots 0 .. a_r.
-        writes = real[:, None] & (slots[None, :] <= accepted[:, None]) & slot_in_range
+        if MAIN_DECODE:
+            # Every row of a real request; padding tokens keep their published values.
+            writes = real[:, None] & slot_in_range
+            token_mask = writes
+            if WRITE_DSA_LENGTHS:
+                tl.store(DSA_DECODE_LENGTHS_PTR + tokens, positions + 1, mask=writes)
+        else:
+            # The accepted drafts' rows and the draft-0 row: slots 0 .. a_r.
+            writes = real[:, None] & (slots[None, :] <= accepted[:, None]) & slot_in_range
         destinations = tl.load(
             SRC_BLOCK_TABLE_PTR
             + rows.to(tl.int64)[:, None] * src_block_table_stride
@@ -825,10 +851,13 @@ def _mtp_commit_step_metadata_kernel(
             scan_rows = scan_start + tl.arange(0, SCAN_BLOCK)
             scan_real = scan_rows < n_active
             scan_padded = scan_rows < padded_count
-            scan_accepted = tl.load(ACCEPTED_COUNTS_PTR + scan_rows, mask=scan_real, other=0)
             scan_base = tl.load(BASE_POSITIONS_PTR + scan_rows, mask=scan_real, other=1)
             scan_query = tl.where(scan_real, SLOTS, 0)
-            scan_kv = scan_base.to(tl.int32) - 1 - scan_accepted.to(tl.int32) + SLOTS
+            if MAIN_DECODE:
+                scan_kv = scan_base.to(tl.int32) + SLOTS
+            else:
+                scan_accepted = tl.load(ACCEPTED_COUNTS_PTR + scan_rows, mask=scan_real, other=0)
+                scan_kv = scan_base.to(tl.int32) - 1 - scan_accepted.to(tl.int32) + SLOTS
             scan_kv = tl.where(scan_real, scan_kv, 0)
             tl.store(
                 MHA_CU_QUERY_PTR + 1 + scan_rows,
@@ -879,6 +908,9 @@ def mtp_commit_step_metadata(
     block_size_tokens,
     dummy_block_idx,
     active_count_gpu=None,
+    main_decode=False,
+    request_kv_offsets=None,
+    dsa_decode_lengths=None,
 ):
     """Launch the metadata kernel of the fixed-shape fused commit + draft-0 MTP forward.
 
@@ -901,6 +933,15 @@ def mtp_commit_step_metadata(
         active_count_gpu: Optional `(1,)` int64 GPU tensor holding the active request count,
             read in place of `active_request_count` so one CUDA-graph capture serves every
             count.
+        main_decode: Lay out the main model's decode forward over `num_slots` rows per request
+            instead (see the kernel): positions `base_positions[r] + j`, all rows written, and
+            only real requests' entries touched. `block_table` must then be the step's
+            published `gpu_view.mha_block_table`, which is read but not rewritten, and
+            `accepted_counts` is not read (may be None).
+        request_kv_offsets: `main_decode` only: `(>=active_request_count,)` int32 written with
+            each request's KV offset (`base_positions`).
+        dsa_decode_lengths: `main_decode` only, optional: the FlashInfer DSA plan's int32
+            decode-row lengths, written with each real row's causal key count.
     """
     if padded_count == 0:
         return
@@ -911,6 +952,19 @@ def mtp_commit_step_metadata(
     grid, block_r, block_s, block_c, scan_block = _commit_step_metadata_launch_config(
         padded_count, num_block_columns, num_slots
     )
+    if main_decode:
+        assert request_kv_offsets is not None
+        # Only the first column of programs does work in this mode.
+        grid = (grid[0], 1)
+        if accepted_counts is None:
+            accepted_counts = base_positions
+    else:
+        assert request_kv_offsets is None and dsa_decode_lengths is None
+        # Unread placeholders.
+        request_kv_offsets = gpu_view.mha_kv_seq_lengths
+    write_dsa_lengths = dsa_decode_lengths is not None
+    if not write_dsa_lengths:
+        dsa_decode_lengths = request_kv_offsets
     _mtp_commit_step_metadata_kernel[grid](
         accepted_counts,
         base_positions,
@@ -926,6 +980,8 @@ def mtp_commit_step_metadata(
         gpu_view.mha_cu_kv_seq_lengths,
         gpu_view.mha_block_table,
         active_count_gpu if active_count_gpu is not None else accepted_counts,
+        request_kv_offsets,
+        dsa_decode_lengths,
         src_block_table_stride=block_table.stride(0),
         mha_block_table_stride=gpu_view.mha_block_table.stride(0),
         num_block_columns=num_block_columns,
@@ -939,4 +995,6 @@ def mtp_commit_step_metadata(
         BLOCK_S=block_s,
         BLOCK_C=block_c,
         SCAN_BLOCK=scan_block,
+        MAIN_DECODE=main_decode,
+        WRITE_DSA_LENGTHS=write_dsa_lengths,
     )

@@ -1318,6 +1318,147 @@ class TestMtpCommitStepMetadata:
             assert torch.equal(getattr(view, name), ref), name
 
 
+class TestMainDecodeStepMetadata:
+    """`mtp_commit_step_metadata(main_decode=True)`: the main decode forward's metadata.
+
+    The GPU-side decode prepare publishes the step's bookkeeping from the host (block table,
+    padding rows, every field that does not follow the verified lengths) and then derives the
+    length-dependent fields here from each request's verified base position. The reference is
+    the CPU prepare's layout: request r adds S = num_speculative_tokens + 1 rows at positions
+    base_r + j, all written, attending over base_r + S keys.
+    """
+
+    SENTINEL = -7
+    DUMMY_BLOCK = 999
+
+    def _published_view(self, padded, slots, num_cols, table):
+        s = self.SENTINEL
+
+        def full(n, dtype):
+            return torch.full((n,), s, dtype=dtype, device=DEVICE)
+
+        r = padded + 3  # slack past the launch, which must stay untouched
+        view = SimpleNamespace(
+            token_to_block_idx=full(r * slots, torch.int64),
+            token_to_local_position_within_kv_block=full(r * slots, torch.int32),
+            token_to_request_idx=full(r * slots, torch.int32),
+            token_to_position_in_request=full(r * slots, torch.int32),
+            token_to_pos_ids=full(r * slots, torch.int64),
+            mha_query_lengths=full(r, torch.int32),
+            mha_cu_query_seq_lengths=full(r + 1, torch.int32),
+            mha_kv_seq_lengths=full(r, torch.int32),
+            mha_cu_kv_seq_lengths=full(r + 1, torch.int32),
+            mha_block_table=torch.full((r, num_cols), s, dtype=torch.int32, device=DEVICE),
+        )
+        view.mha_block_table[: table.shape[0]] = table
+        return view
+
+    @pytest.mark.parametrize("slots", [2, 3, 4])
+    @pytest.mark.parametrize("n,padded", [(1, 1), (1, 4), (3, 4), (5, 8), (37, 40), (130, 136)])
+    def test_matches_cpu_prepare_layout(self, slots, n, padded):
+        torch.manual_seed(1000 * slots + 10 * n + padded)
+        block_size, num_cols = 16, 12
+        # Base positions around block boundaries (the rows then span two blocks), at 0, and
+        # deep into the table.
+        base = torch.randint(0, num_cols * block_size - slots, (padded,), dtype=torch.int64)
+        base[: min(n, 4)] = torch.tensor([15, 16, 0, block_size * 3 - 1][: min(n, 4)])
+        # Published table: real rows own every block their rows touch, unused columns read the
+        # dummy block (as `initialize_attention_state` publishes them), padding rows the dummy.
+        table = torch.full((padded, num_cols), self.DUMMY_BLOCK, dtype=torch.int32)
+        for r in range(n):
+            owned = (int(base[r]) + slots - 1) // block_size + 1
+            table[r, :owned] = torch.randperm(500)[:owned].to(torch.int32)
+        view = self._published_view(padded, slots, num_cols, table.to(DEVICE))
+        before = {k: v.clone() for k, v in vars(view).items()}
+        offsets = torch.full((padded + 3,), self.SENTINEL, dtype=torch.int32, device=DEVICE)
+        dsa = torch.full(((padded + 3) * slots,), self.SENTINEL, dtype=torch.int32, device=DEVICE)
+        mtp_commit_step_metadata(
+            gpu_view=view,
+            accepted_counts=None,
+            base_positions=base.to(DEVICE),
+            block_table=view.mha_block_table,
+            active_request_count=n,
+            padded_count=padded,
+            num_slots=slots,
+            block_size_tokens=block_size,
+            dummy_block_idx=self.DUMMY_BLOCK,
+            main_decode=True,
+            request_kv_offsets=offsets,
+            dsa_decode_lengths=dsa,
+        )
+
+        real = n * slots
+        rows = torch.arange(n).repeat_interleave(slots)
+        pos = base[:n, None] + torch.arange(slots)[None, :]
+        pos = pos.flatten()
+        cpu = lambda t: t.cpu()
+        assert torch.equal(cpu(view.token_to_pos_ids[:real]), pos)
+        assert torch.equal(cpu(view.token_to_position_in_request[:real]), pos.to(torch.int32))
+        assert torch.equal(
+            cpu(view.token_to_local_position_within_kv_block[:real]),
+            (pos % block_size).to(torch.int32),
+        )
+        expected_blocks = table[rows, pos // block_size].to(torch.int64)
+        assert (expected_blocks != self.DUMMY_BLOCK).all()
+        assert torch.equal(cpu(view.token_to_block_idx[:real]), expected_blocks)
+        assert torch.equal(cpu(view.token_to_request_idx[:real]), rows.to(torch.int32))
+        # Padding tokens and everything past the launch keep their published values.
+        for name in (
+            "token_to_pos_ids",
+            "token_to_position_in_request",
+            "token_to_local_position_within_kv_block",
+            "token_to_block_idx",
+            "token_to_request_idx",
+        ):
+            assert torch.equal(getattr(view, name)[real:], before[name][real:]), name
+        # The table is read, never written.
+        assert torch.equal(view.mha_block_table, before["mha_block_table"])
+
+        kv = torch.zeros(padded, dtype=torch.int64)
+        kv[:n] = base[:n] + slots
+        q = torch.zeros(padded, dtype=torch.int64)
+        q[:n] = slots
+        assert torch.equal(cpu(view.mha_kv_seq_lengths[:padded]).long(), kv)
+        assert torch.equal(cpu(view.mha_query_lengths[:padded]).long(), q)
+        assert torch.equal(
+            cpu(view.mha_cu_kv_seq_lengths[: padded + 1]).long(),
+            torch.cat([torch.zeros(1, dtype=torch.int64), torch.cumsum(kv, 0)]),
+        )
+        assert torch.equal(
+            cpu(view.mha_cu_query_seq_lengths[: padded + 1]).long(),
+            torch.cat([torch.zeros(1, dtype=torch.int64), torch.cumsum(q, 0)]),
+        )
+        assert view.mha_kv_seq_lengths[padded:].eq(self.SENTINEL).all()
+        assert view.mha_cu_kv_seq_lengths[padded + 1 :].eq(self.SENTINEL).all()
+        # KV offsets and DSA decode-row key counts: real entries only.
+        assert torch.equal(cpu(offsets[:n]).long(), base[:n])
+        assert offsets[n:].eq(self.SENTINEL).all()
+        assert torch.equal(cpu(dsa[:real]).long(), pos + 1)
+        assert dsa[real:].eq(self.SENTINEL).all()
+
+    def test_dsa_lengths_are_optional(self):
+        slots, block_size, num_cols, n, padded = 3, 16, 4, 2, 4
+        table = torch.zeros((padded, num_cols), dtype=torch.int32)
+        view = self._published_view(padded, slots, num_cols, table.to(DEVICE))
+        offsets = torch.zeros(padded, dtype=torch.int32, device=DEVICE)
+        base = torch.tensor([3, 20, 0, 0], dtype=torch.int64, device=DEVICE)
+        mtp_commit_step_metadata(
+            view,
+            None,
+            base,
+            view.mha_block_table,
+            n,
+            padded,
+            slots,
+            block_size,
+            self.DUMMY_BLOCK,
+            main_decode=True,
+            request_kv_offsets=offsets,
+        )
+        assert offsets[:n].tolist() == [3, 20]
+        assert view.mha_kv_seq_lengths[:padded].tolist() == [6, 23, 0, 0]
+
+
 class TestStressRandom:
     """Randomized stress tests running all four kernels with varied inputs."""
 

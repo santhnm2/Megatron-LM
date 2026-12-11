@@ -98,3 +98,52 @@ def test_mtp_commit_step_metadata_replays_bit_exact(count_on_gpu):
     # Every output was written (no SENTINEL survives), so the comparison covers real values.
     for name, out in reference.items():
         assert not (out == SENTINEL).any(), name
+
+
+def test_mtp_commit_step_metadata_main_decode_replays_bit_exact():
+    # The main decode forward's layout (`main_decode=True`): positions from the verified base,
+    # only real requests written, plus the KV offsets and DSA decode-row lengths.
+    active_request_count, padded_count, num_slots, num_cols, block_size = 2400, 2500, 3, 300, 16
+    seeded()
+    base = torch.randint(
+        0, num_cols * block_size - num_slots, (padded_count,), dtype=torch.int64, device="cuda"
+    )
+    block_table = torch.randint(
+        0, 1 << 20, (padded_count, num_cols), dtype=torch.int32, device="cuda"
+    )
+
+    def launch():
+        view = _sentinel_gpu_view(padded_count, num_slots, num_cols)
+        view.mha_block_table.copy_(block_table)
+        offsets = torch.full((padded_count,), SENTINEL, dtype=torch.int32, device="cuda")
+        dsa_lengths = torch.full(
+            (padded_count * num_slots,), SENTINEL, dtype=torch.int32, device="cuda"
+        )
+        mtp_commit_step_metadata(
+            gpu_view=view,
+            accepted_counts=None,
+            base_positions=base,
+            block_table=view.mha_block_table,
+            active_request_count=active_request_count,
+            padded_count=padded_count,
+            num_slots=num_slots,
+            block_size_tokens=block_size,
+            dummy_block_idx=DUMMY_BLOCK,
+            main_decode=True,
+            request_kv_offsets=offsets,
+            dsa_decode_lengths=dsa_lengths,
+        )
+        return {**vars(view), "offsets": offsets, "dsa_lengths": dsa_lengths}
+
+    reference, _ = assert_replays_bit_exact(
+        launch,
+        (),
+        replays=10,
+        backward=False,
+        contention=True,
+        what="mtp_commit_step_metadata(main_decode)",
+    )
+    real_tokens = active_request_count * num_slots
+    assert not (reference["out.token_to_pos_ids"][:real_tokens] == SENTINEL).any()
+    assert not (reference["out.dsa_lengths"][:real_tokens] == SENTINEL).any()
+    assert not (reference["out.offsets"][:active_request_count] == SENTINEL).any()

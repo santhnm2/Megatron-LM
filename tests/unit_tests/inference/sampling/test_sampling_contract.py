@@ -274,3 +274,19 @@ def test_admission_disables_a_top_k_that_keeps_the_whole_vocabulary(top_k, admit
     assert engine.waiting_request_ids == [1]
     assert request.sampling_params.top_k == admitted_top_k
     assert request.sampling_params.top_p == 0.7
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_decode_verify_row_requests_are_a_prefix_of_one_buffer(backend):
+    """A decode-only verify batch maps row i to request i // (1 + spec): the same values as
+    `arange(num_decode).repeat_interleave(1 + spec)`, served as a prefix of one cached buffer
+    that is rebuilt only when the batch outgrows it."""
+    sampler = _sampler(backend, VOCAB)
+    first = sampler._decode_token_to_request_index(3, 2, DEVICE)
+    assert first.tolist() == [0, 0, 0, 1, 1, 1, 2, 2, 2]
+    smaller = sampler._decode_token_to_request_index(2, 2, DEVICE)
+    assert smaller.tolist() == [0, 0, 0, 1, 1, 1]
+    assert smaller.data_ptr() == first.data_ptr()
+    grown = sampler._decode_token_to_request_index(5, 2, DEVICE)
+    assert torch.equal(grown, torch.arange(5, device=DEVICE).repeat_interleave(3))
+    assert sampler._decode_token_to_request_index(1, 1, DEVICE).tolist() == [0, 0]

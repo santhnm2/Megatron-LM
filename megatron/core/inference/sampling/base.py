@@ -58,6 +58,25 @@ class Sampling(ABC):
         """
         ...
 
+    def _decode_token_to_request_index(
+        self, num_decode: int, num_speculative_tokens: int, device
+    ) -> Tensor:
+        """`[num_decode * (1 + num_speculative_tokens)]` request index of each verify row of a
+        decode-only batch (`arange(num_decode).repeat_interleave(1 + num_speculative_tokens)`),
+        as a prefix of a buffer cached per (speculative token count, device) and grown on
+        demand."""
+        cache = self.__dict__.setdefault("_decode_row_request_cache", {})
+        key = (num_speculative_tokens, torch.device(device))
+        stride = 1 + num_speculative_tokens
+        rows = num_decode * stride
+        buf = cache.get(key)
+        if buf is None or buf.numel() < rows:
+            # Grow geometrically so a ramping batch rebuilds it a logarithmic number of times.
+            requests = num_decode if buf is None else max(num_decode, 2 * buf.numel() // stride)
+            buf = torch.arange(requests, device=device).repeat_interleave(stride)
+            cache[key] = buf
+        return buf[:rows]
+
     def sample_speculative(
         self,
         required_logits: Tensor,
@@ -100,14 +119,19 @@ class Sampling(ABC):
         num_tokens = num_decode_tokens + num_prefill
         device = required_logits.device
 
-        token_to_request_index = torch.cat(
-            [
-                torch.arange(num_decode, device=device).repeat_interleave(
-                    1 + n_spec, output_size=num_decode_tokens
-                ),
-                torch.arange(num_decode, num_decode + num_prefill, device=device),
-            ]
-        )
+        if num_prefill == 0:
+            # Decode-only: the mapping is a prefix of one cached buffer, so a step launches
+            # nothing to build it.
+            token_to_request_index = self._decode_token_to_request_index(num_decode, n_spec, device)
+        else:
+            token_to_request_index = torch.cat(
+                [
+                    torch.arange(num_decode, device=device).repeat_interleave(
+                        1 + n_spec, output_size=num_decode_tokens
+                    ),
+                    torch.arange(num_decode, num_decode + num_prefill, device=device),
+                ]
+            )
         # Batch-level dispatch flags, required by `sample_kernel`. Read from the same
         # pinned CPU sampling metadata as the controller's filter flags (sync-free): a
         # filter is absent only when NO active request uses it.

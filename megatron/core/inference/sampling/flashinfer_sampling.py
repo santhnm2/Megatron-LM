@@ -119,16 +119,12 @@ class FlashInferSampling(Sampling):
         # Per-row sampling params (GPU) for the kernel. gpu_view mirrors the pinned
         # CPU `active_request_metadata` via the per-step coalesced H2D.
         gv = context.gpu_view
-        if token_to_request_index is None:
-            temperature = gv.temperature[:n]
-            top_k = gv.top_k[:n]
-            top_p = gv.top_p[:n]
-            greedy_rows = gv.is_greedy[:n]
-        else:
-            temperature = gv.temperature[token_to_request_index]
-            top_k = gv.top_k[token_to_request_index]
-            top_p = gv.top_p[token_to_request_index]
-            greedy_rows = gv.is_greedy[token_to_request_index]
+
+        def per_row(param: Tensor) -> Tensor:
+            # Gathered only when the dispatched kernel reads it.
+            if token_to_request_index is None:
+                return param[:n]
+            return param[token_to_request_index]
 
         logits = logits[:n] if gather_indices is None else logits[gather_indices[:n], :]
 
@@ -146,7 +142,7 @@ class FlashInferSampling(Sampling):
         # run in fp32 (a bf16 softmax over the vocab loses precision in exactly the
         # tail region top-p depends on). The assert pins that guarantee. Every temperature
         # is positive: greedy requests carry the neutral 1.0.
-        scaled = logits / temperature.unsqueeze(1)
+        scaled = logits / per_row(gv.temperature).unsqueeze(1)
         assert scaled.dtype == torch.float32, f"sampling math must be fp32, got {scaled.dtype}"
 
         # `no_top_k` / `no_top_p` are the caller-supplied batch-level dispatch flags:
@@ -162,6 +158,7 @@ class FlashInferSampling(Sampling):
         elif no_top_k:
             # Top-p only -> dedicated exact nucleus kernel.
             probs = torch.softmax(scaled, dim=-1)
+            top_p = per_row(gv.top_p)
             top_p_safe = top_p.masked_fill(is_no_op_top_p(top_p), 1.0)
             sampled_tokens = flashinfer.sampling.top_p_sampling_from_probs(
                 probs, top_p_safe, deterministic=True, generator=self._rng
@@ -169,6 +166,7 @@ class FlashInferSampling(Sampling):
         elif no_top_p:
             # Top-k only -> dedicated exact top-k kernel.
             probs = torch.softmax(scaled, dim=-1)
+            top_k = per_row(gv.top_k)
             top_k_safe = top_k.masked_fill(is_no_op_top_k(top_k), self._vocab_size)
             sampled_tokens = flashinfer.sampling.top_k_sampling_from_probs(
                 probs, top_k_safe, deterministic=True, generator=self._rng
@@ -176,6 +174,7 @@ class FlashInferSampling(Sampling):
         else:
             # Mixed batch (some top-k, some top-p, or requests using both) -> joint
             # kernel, fed the temperature-scaled logits.
+            top_k, top_p = per_row(gv.top_k), per_row(gv.top_p)
             top_k_safe = top_k.masked_fill(is_no_op_top_k(top_k), self._vocab_size)
             top_p_safe = top_p.masked_fill(is_no_op_top_p(top_p), 1.0)
             sampled_tokens = flashinfer.sampling.top_k_top_p_sampling_from_logits(
@@ -185,7 +184,7 @@ class FlashInferSampling(Sampling):
         # sample; the greedy rows' draws are then replaced by their argmax.
         if bool(greedy.any()):
             sampled_tokens = torch.where(
-                greedy_rows != 0, torch.argmax(logits, dim=-1), sampled_tokens
+                per_row(gv.is_greedy) != 0, torch.argmax(logits, dim=-1), sampled_tokens
             )
 
         if output is None:

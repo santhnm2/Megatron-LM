@@ -27,6 +27,9 @@ from megatron.core.inference.moe.vllm_fused_moe import VllmFusedMoeBuffers
 from megatron.core.inference.sampling.base import Sampling
 from megatron.core.inference.sampling_params import SamplingParams, is_no_op_top_k, is_no_op_top_p
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
+from megatron.core.inference.text_generation_controllers.mtp_utils_triton import (
+    mtp_commit_step_metadata,
+)
 from megatron.core.inference.unified_memory import (
     UnifiedMemoryUnsupportedError,
     create_unified_mempool,
@@ -360,6 +363,23 @@ class DynamoHelper:
                 listener(kind, payload)
             except Exception:  # pylint: disable=broad-exception-caught
                 logging.exception("KV-event listener failed while handling %r", kind)
+
+
+@dataclass
+class _GpuPrepareTemplate:
+    """Host state of the last CPU-prepared decode forward that a GPU-side prepare can repeat.
+
+    A steady decode step (same requests in the same rows, same agreed CUDA graph) keeps every
+    published bookkeeping field except those that follow the verified lengths; those the
+    GPU-side prepare rewrites from the device-resident positions.
+    """
+
+    active_request_count: int
+    padded_batch_dimensions: InferenceBatchDimensions
+    moe_step_row_bound: Optional[int]
+    mha_state_args: Tuple[int, int, int]
+    dsa_plan_sizes: Optional[Tuple[Any, ...]]
+    mamba_transfer: Optional[dict]
 
 
 @internal_api
@@ -1162,6 +1182,13 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         )
         self._moe_tight_decode_graphs = inference_config.disaggregation_role != "prefill"
         self._moe_step_row_bound: Optional[int] = None
+        # GPU-side decode prepare (see `gpu_prepare_ready`): the published layout a steady decode
+        # step re-launches, and an EP graph agreement already made for the coming
+        # `initialize_attention_state`.
+        self._gpu_prepare_template: Optional[_GpuPrepareTemplate] = None
+        self._preagreed_step_graph: Optional[
+            Tuple[InferenceBatchDimensions, Optional[InferenceBatchDimensions], Optional[int]]
+        ] = None
         # The bound also covers the expert-TP peers the all-gather-v spans. Without a
         # communicator over the whole tp_ep group, sync over it with NCCL when it is larger
         # than the EP group: an EP group need not reach every data-parallel replica of it.
@@ -3532,6 +3559,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         # Launch deferred Mamba GPU ops first (state zeroing/restore) so they
         # overlap with the CPU work below.  These are non-blocking GPU kernels.
         self._execute_pending_mamba_ops()
+        self._gpu_prepare_template = None
 
         self.is_creating_cuda_graphs = construct_graph_dimensions is not None
         assert not (
@@ -3560,20 +3588,13 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             # variant. Every rank captures the same list in lockstep.
             best_graph = construct_graph_dimensions
             self._moe_step_row_bound = best_graph.moe_row_bound
-        elif self._moe_row_bound:
-            best_graph, self._moe_step_row_bound = self._match_graph_and_moe_row_bound(
-                batch_dimensions
-            )
+        elif self._preagreed_step_graph is not None:
+            # A GPU-side prepare that fell back already ran this step's agreement.
+            agreed_dims, best_graph, self._moe_step_row_bound = self._preagreed_step_graph
+            self._preagreed_step_graph = None
+            assert agreed_dims == batch_dimensions, (agreed_dims, batch_dimensions)
         else:
-            best_graph = CUDAGraphBatchDimensionBuilder.match_graph_config(
-                batch_dimensions,
-                self.cuda_graph_batch_dimensions_list,
-                strict=self.is_hybrid_model,
-                ep_group=self.expert_model_parallel_group,
-                match_ep_token_counts=self._nccl_ep_dispatcher or self._training_ep_dispatcher,
-                ep_zmq_communicator=self._ep_zmq_communicator,
-                num_speculative_tokens=self.num_speculative_tokens,
-            )
+            best_graph = self._agree_step_graph(batch_dimensions)
         self._using_cuda_graph_this_step = best_graph is not None
         if best_graph is None and self._role_graph_check is not None:
             self._check_role_graphs_cover_eager_step(batch_dimensions)
@@ -3806,11 +3827,209 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         self._bookkeeping_no_real_work = (
             construct_graph_dimensions is not None or is_expert_parallel_dummy_cuda_graph_step
         )
+        self._capture_gpu_prepare_template((padded_bs, max_seqlen_q, max_seqlen_k))
 
         # Preserve the existing behavior for callers that do not publish explicitly.
         if transfer_bookkeeping_to_gpu:
             return self.transfer_bookkeeping_to_gpu(record_done_event=record_bookkeeping_done_event)
         return None
+
+    def _agree_step_graph(
+        self, batch_dimensions: InferenceBatchDimensions
+    ) -> Optional[InferenceBatchDimensions]:
+        """Match this step's CUDA graph, agreeing with the EP ranks; sets the MoE row bound.
+
+        This is the step's only collective outside the forward, so every rank calls it exactly
+        once per step (`initialize_attention_state`, or `gpu_prepare_agree`).
+
+        Args:
+            batch_dimensions: This rank's (unpadded) batch dimensions.
+
+        Returns:
+            Optional[InferenceBatchDimensions]: The graph to replay, or None for eager.
+        """
+        if self._moe_row_bound:
+            best_graph, self._moe_step_row_bound = self._match_graph_and_moe_row_bound(
+                batch_dimensions
+            )
+            return best_graph
+        return CUDAGraphBatchDimensionBuilder.match_graph_config(
+            batch_dimensions,
+            self.cuda_graph_batch_dimensions_list,
+            strict=self.is_hybrid_model,
+            ep_group=self.expert_model_parallel_group,
+            match_ep_token_counts=self._nccl_ep_dispatcher or self._training_ep_dispatcher,
+            ep_zmq_communicator=self._ep_zmq_communicator,
+            num_speculative_tokens=self.num_speculative_tokens,
+        )
+
+    # ------------------------------------------------------------------
+    # GPU-side decode prepare.
+    #
+    # With speculative decoding, the next forward's positions depend on how many drafts the
+    # pending forward accepted. A steady decode step -- the same requests in the same rows,
+    # replaying the same agreed CUDA graph -- needs no host work that depends on them: the KV
+    # blocks are reserved for full acceptance (the same worst case `can_prepare_requests`
+    # already demands), every other published field is unchanged, and the length-dependent
+    # fields are derived on the GPU from the verified positions. The CPU bookkeeping is
+    # reconciled after the forward launch, when the accepted counts are on the host anyway.
+    # Any other step prepares on the CPU as before.
+    #
+    # Invariant (host state lags one step): from `gpu_prepare_allocate` until
+    # `gpu_prepare_reconcile`, which run in the same controller step around the launch of
+    # forward k+1, the CPU bookkeeping still describes forward k before its rewind. Nothing
+    # reads it in between except the allocation, which wants exactly that full-acceptance view.
+    # After the reconcile it equals what the CPU prepare leaves, except that a request may own
+    # one more lookahead block (reserved up to one step early). The CPU token maps
+    # (`token_to_*`) are not refreshed on these steps; every CPU prepare rebuilds them.
+    #
+    # The boundary is `gpu_prepare_ready` + `gpu_prepare_agree`: a template captured by the
+    # last `initialize_attention_state` (graphed, decode-only, MTP draft-KV plane, no routing
+    # replay, no VLM), cleared by any lifecycle change, and the same agreed graph.
+    # ------------------------------------------------------------------
+    def _capture_gpu_prepare_template(self, mha_state_args: Tuple[int, int, int]) -> None:
+        """Record the step just prepared on the CPU if a GPU-side prepare can repeat it."""
+        self._gpu_prepare_template = None
+        dsa = self.dsa_metadata if self.cache_dsa_indexer_keys else None
+        if not (
+            self.enable_mtp_kv_cache
+            and self._using_cuda_graph_this_step
+            and not self._bookkeeping_no_real_work
+            and self.paused_request_count == 0
+            and self.num_prefill_requests == 0
+            and self.padded_batch_dimensions.prefill_req_count == 0
+            and not self.moe_enable_routing_replay
+            and not self.has_vlm_data
+            and (dsa is None or isinstance(dsa, FlashInferDSAMetadata))
+        ):
+            return
+        self._gpu_prepare_template = _GpuPrepareTemplate(
+            active_request_count=self.total_request_count,
+            padded_batch_dimensions=self.padded_batch_dimensions,
+            moe_step_row_bound=self._moe_step_row_bound,
+            mha_state_args=mha_state_args,
+            dsa_plan_sizes=dsa.plan_sizes() if dsa is not None else None,
+            mamba_transfer=self._pending_mamba_transfer if self.is_hybrid_model else None,
+        )
+
+    def invalidate_gpu_prepare(self) -> None:
+        """The published layout no longer matches the rows (composition or lifecycle change)."""
+        self._gpu_prepare_template = None
+
+    def gpu_prepare_ready(self) -> bool:
+        """Whether the coming decode forward may be prepared on the GPU, pending the agreement.
+
+        Requires the previous forward's CPU-prepared layout to apply unchanged: no request
+        finished, was compacted, admitted, paused or evicted since, and nothing is pending.
+        """
+        template = self._gpu_prepare_template
+        return (
+            template is not None
+            and template.active_request_count == self.total_request_count
+            and self.paused_request_count == 0
+            and self.num_prefill_requests == 0
+            and not self._pending_mamba_restores
+            and not self._pending_mamba_zeros
+        )
+
+    def gpu_prepare_agree(self) -> bool:
+        """Run this step's graph agreement for a GPU-side prepare.
+
+        Returns:
+            bool: True if the agreed graph and MoE row bound are the template's, so the
+                GPU-side prepare applies. Otherwise the agreement is kept for the CPU prepare's
+                `initialize_attention_state`, which must not run a second one.
+        """
+        template = self._gpu_prepare_template
+        batch_dimensions = InferenceBatchDimensions(
+            token_count=self.total_request_count * (self.num_speculative_tokens + 1),
+            prefill_req_count=0,
+            decode_req_count=self.total_request_count,
+        )
+        best_graph = self._agree_step_graph(batch_dimensions)
+        if (
+            best_graph == template.padded_batch_dimensions
+            and self._moe_step_row_bound == template.moe_step_row_bound
+        ):
+            return True
+        self._preagreed_step_graph = (batch_dimensions, best_graph, self._moe_step_row_bound)
+        self._gpu_prepare_template = None
+        return False
+
+    def gpu_prepare_allocate(self) -> None:
+        """Reserve the coming decode forward's KV blocks for full acceptance (host only).
+
+        Runs on the bookkeeping of the pending forward before its rewind, whose committed
+        length assumes every draft is accepted: the demand that the engine's overlap gate
+        (`can_prepare_requests`) checked against the pool on this same state at the start of
+        the step. The pool is not queried again (its evictable count is a scan over every
+        block); a shortfall here would be a bookkeeping bug and fails in the allocation.
+        """
+        n = self.total_request_count
+        rows = slice(0, n)
+        if self._allocate_mtp_decode_blocks(rows) > 0:
+            # Republish the rows' block ids (unused entries read the dummy block).
+            published = self._cpu_mha_block_table[:n]
+            published.copy_(self.request_to_kv_block_ids[:n])
+            published.masked_fill_(published < 0, self.kv_block_allocator.dummy_block_idx)
+
+    def gpu_prepare_publish(self, base_positions: Tensor) -> torch.cuda.Event:
+        """Publish the steady decode forward's bookkeeping and derive its lengths on the GPU.
+
+        The pinned bookkeeping buffer still holds this layout (the MTP forwards only overwrote
+        the GPU copy), so one H2D restores it; the length-dependent fields are then rewritten
+        from `base_positions`, the verified position of each request's next token.
+
+        Args:
+            base_positions: [>=active] GPU positions of each request's base token.
+
+        Returns:
+            torch.cuda.Event: Event marking the bookkeeping H2D's completion.
+        """
+        template = self._gpu_prepare_template
+        self._zero_pending_kv_pages()
+        offset = self.token_to_input_ids.numel() * self.token_to_input_ids.element_size()
+        self.gpu_view._buf[offset:].copy_(self._cpu_bookkeeping_buf[offset:], non_blocking=True)
+        # Resolution reset the per-step attention state; rebind it to the published buffers.
+        self.active_attn_metadata = self.graph_attn_metadata
+        mha = self.active_attn_metadata["mha_metadata"]
+        mha.set_state_data(*template.mha_state_args)
+        if template.mamba_transfer is not None:
+            self.mamba_metadata.load_from_cpu(template.mamba_transfer)
+        dsa_decode_lengths = None
+        if self.cache_dsa_indexer_keys:
+            self.dsa_metadata.transfer(mha.state_data["block_table"], non_blocking=True)
+            self.dsa_metadata.restore_plan_sizes(template.dsa_plan_sizes)
+            dsa_decode_lengths = self.dsa_metadata.decode_lengths_view()
+        mtp_commit_step_metadata(
+            gpu_view=self.gpu_view,
+            accepted_counts=None,
+            base_positions=base_positions,
+            block_table=self.gpu_view.mha_block_table,
+            active_request_count=self.total_request_count,
+            padded_count=self.padded_active_request_count,
+            num_slots=self.num_speculative_tokens + 1,
+            block_size_tokens=self.block_size_tokens,
+            dummy_block_idx=self.kv_block_allocator.dummy_block_idx,
+            main_decode=True,
+            request_kv_offsets=self.gpu_view.request_kv_length_offsets,
+            dsa_decode_lengths=dsa_decode_lengths,
+        )
+        done_event = self._bookkeeping_h2d_done_event
+        done_event.record(torch.cuda.current_stream())
+        return done_event
+
+    def gpu_prepare_reconcile(self) -> None:
+        """Advance the CPU bookkeeping of the rewound requests to the forward just launched.
+
+        The CPU half of `prepare_requests` after `gpu_prepare_allocate` reserved the blocks:
+        the same request-level updates, so the next step sees what a CPU prepare leaves.
+        The CPU token maps are not rebuilt: every CPU prepare rebuilds them, and nothing reads
+        them in between on the steps this path serves (routing replay takes the CPU path).
+        """
+        active_slice = slice(0, self.total_request_count)
+        self._advance_prepared_request_rows(active_slice)
+        self._mtp_set_last_kv_block_ids(active_slice)
 
     def _execute_pending_mamba_ops(self) -> None:
         """Execute Mamba GPU operations deferred from add_request() / update_requests().
@@ -4076,6 +4295,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         # Reset request/token counts.
         self.total_request_count = 0
         self.active_token_count = 0
+        self._gpu_prepare_template = None
+        self._preagreed_step_graph = None
         if not preserve_counters:
             self.lifetime_prefill_token_count = 0
             self.async_sched_step_count = 0
@@ -5455,11 +5676,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                     grouped_token_block_ids[row_idx],
                 )
 
-        self.request_kv_length_offsets[active_slice].add_(self.request_query_lengths[active_slice])
-        self.request_query_lengths[active_slice].fill_(tokens_per_request)
-        self.request_last_kv_block_offset[active_slice] = (
-            last_block_offsets + tokens_per_request
-        ) % self.block_size_tokens
+        self._advance_prepared_request_rows(active_slice)
 
         token_positions = (
             self.request_kv_length_offsets[active_slice, None] + token_offsets[None, :]
@@ -5478,6 +5695,19 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         if self.enable_mtp_kv_cache:
             self._mtp_map_next_decode_tokens(active_slice)
+
+    def _advance_prepared_request_rows(self, active_slice: slice) -> None:
+        """Advance resolved decode rows to their next forward's request-level bookkeeping.
+
+        Each row's next forward starts after its committed tokens and adds
+        `num_speculative_tokens + 1` tokens; the last of them sets the last-block offset.
+        """
+        tokens_per_request = self.num_speculative_tokens + 1
+        self.request_kv_length_offsets[active_slice].add_(self.request_query_lengths[active_slice])
+        self.request_query_lengths[active_slice].fill_(tokens_per_request)
+        self.request_last_kv_block_offset[active_slice] = (
+            self.request_last_kv_block_offset[active_slice] + tokens_per_request
+        ) % self.block_size_tokens
 
     def commit_sampled_tokens(
         self, sampled_tokens_cpu: Tensor, sampled_mtp_tokens_cpu: Optional[Tensor] = None
@@ -5586,6 +5816,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         self.reset_attention_state()
 
         if finished_idxs.numel() > 0:
+            # The successor forward's rows are compacted: its layout no longer applies.
+            self.invalidate_gpu_prepare()
             self.release_memory_blocks_from_request_indexes(finished_idxs)
 
         if active_request_count == 0:
@@ -5669,6 +5901,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         Return:
             (Tensor) Newly paused request IDs.
         """
+        self.invalidate_gpu_prepare()
         # 1. The active token mask tells us which requests are still active and which are completed
         # active_request_count -> This corresponds to requests that have not reached EOD or max length
         # finished_request_count are requests that have reached the termination criterion

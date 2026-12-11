@@ -12,6 +12,7 @@ import contextlib
 from typing import List, Optional, Tuple
 from weakref import WeakSet
 
+import numpy as np
 import torch
 from torch import Tensor
 
@@ -298,22 +299,31 @@ class MTPContextMixin:
         ) // self.block_size_tokens
         return (required - self.request_kv_block_counts[request_slice]).clamp(min=0)
 
-    def _allocate_mtp_decode_blocks(self, request_slice: slice) -> None:
-        """Grant budgeted lookahead without advancing the main write pointer."""
+    def _allocate_mtp_decode_blocks(self, request_slice: slice) -> int:
+        """Grant budgeted lookahead without advancing the main write pointer.
+
+        Returns:
+            int: The number of blocks allocated.
+        """
         counts = self._next_decode_block_counts(request_slice)
         total = int(counts.sum().item())
         if total == 0:
-            return
+            return 0
         block_ids = self.kv_block_allocator.allocate_memory_blocks(total)
         assert block_ids is not None and block_ids.numel() == total
         self._queue_kv_page_zeroing(block_ids)
-        rows = torch.repeat_interleave(
-            torch.arange(request_slice.start, request_slice.stop), counts
+        # NumPy's repeat: CPU `torch.repeat_interleave` costs ~0.3 ms per call on the host.
+        counts_np = counts.numpy()
+        rows = torch.from_numpy(
+            np.repeat(np.arange(request_slice.start, request_slice.stop), counts_np)
         )
-        within = torch.arange(total) - torch.repeat_interleave(counts.cumsum(0) - counts, counts)
+        within = torch.from_numpy(
+            np.arange(total) - np.repeat(np.cumsum(counts_np) - counts_np, counts_np)
+        )
         columns = self.request_kv_block_counts[rows] + within
         self.request_to_kv_block_ids[rows, columns] = block_ids
         self.request_kv_block_counts[request_slice] += counts
+        return total
 
     def _mtp_map_next_decode_tokens(self, request_slice: slice) -> None:
         """Map main inputs by position, leaving draft-only blocks as spare capacity."""
@@ -321,6 +331,10 @@ class MTPContextMixin:
         rows = self.token_to_request_idx[active_tokens].long()
         columns = (self.token_to_pos_ids[active_tokens] // self.block_size_tokens).long()
         self.token_to_block_idx[active_tokens] = self.request_to_kv_block_ids[rows, columns]
+        self._mtp_set_last_kv_block_ids(request_slice)
+
+    def _mtp_set_last_kv_block_ids(self, request_slice: slice) -> None:
+        """Point each request's last-block id at the block of its last main input."""
         last_columns = (
             self.request_kv_length_offsets[request_slice]
             + self.request_query_lengths[request_slice]

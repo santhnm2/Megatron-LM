@@ -326,6 +326,9 @@ def _make_async_sched_context(total_request_count=2, paused_request_count=0):
         config=SimpleNamespace(
             materialize_only_last_token_logits=True, async_sched_mode=AsyncScheduleMode.ASYNC
         ),
+        # These step-order tests cover the host prepare; the GPU-side decode prepare is covered
+        # against it in tests/unit_tests/inference/contexts/test_gpu_prepare.py.
+        gpu_prepare_ready=lambda: False,
         is_hybrid_model=False,
         enable_prefix_caching=False,
         paused_request_count=paused_request_count,

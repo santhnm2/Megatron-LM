@@ -241,6 +241,19 @@ class FlashInferDSAMetadata(MetadataBase):
         self._sizes = plan_lib.plan_sizes(padded_rows, padded_requests, decode_only=True)
         self._page_rows = padded_requests
 
+    def plan_sizes(self) -> Tuple[Any, ...]:
+        """The staged plan's host-side sizes (its GPU arrays are not included)."""
+        return (dict(self._lengths), dict(self._sizes), self._page_rows)
+
+    def restore_plan_sizes(self, sizes: Tuple[Any, ...]) -> None:
+        """Put back sizes saved by ``plan_sizes``, for a plan re-published by ``transfer``."""
+        lengths, plan_sizes, page_rows = sizes
+        self._lengths, self._sizes, self._page_rows = dict(lengths), dict(plan_sizes), page_rows
+
+    def decode_lengths_view(self) -> torch.Tensor:
+        """The GPU decode-row lengths, for a plan whose lengths are derived on the GPU."""
+        return self._gpu_views["decode_lengths"]
+
     def snapshot(self) -> Tuple[Any, ...]:
         """Opaque copy of the staged plan, for MTP forwards that run before the step's main
         forward and must leave its plan in place (``restore`` puts it back)."""

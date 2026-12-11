@@ -183,6 +183,8 @@ class _AsyncScheduleSampleResult:
     accepted_counts_cpu_ready_event: Optional[torch.cuda.Event]
     sample_cpu_ready_event: Optional[torch.cuda.Event]
     routing_record: Optional[_AsyncScheduleRoutingRecord] = None
+    # MTP: GPU position of each request's next base token (its verified sequence length).
+    base_positions_gpu: Optional[Tensor] = None
 
 
 @dataclass(frozen=True)
@@ -1077,7 +1079,6 @@ class TextGenerationController(MTPControllerMixin):
         """
         context = self.inference_wrapped_model.inference_context
         active_request_count = context.total_request_count - context.paused_request_count
-        active_request_slice = slice(context.paused_request_count, context.total_request_count)
 
         # accepted_counts is the only GPU input; D2H a small slice so the
         # CPU rewind can read its values via .tolist() inside a Python loop.
@@ -1086,7 +1087,23 @@ class TextGenerationController(MTPControllerMixin):
                 :active_request_count
             ].cpu()
 
-        blocks_to_release, remove_mask = rewind_kv_cache(
+        blocks_to_release, remove_mask = self._rewind_kv_cache_cpu(accepted_counts_cpu)
+        self._rewind_mamba_states()
+        return blocks_to_release, remove_mask
+
+    def _rewind_kv_cache_cpu(self, accepted_counts_cpu: Tensor) -> tuple:
+        """Rewind the CPU KV-cache bookkeeping of rejected drafts (see `_rewind_kv_cache`).
+
+        Args:
+            accepted_counts_cpu (Tensor): Accepted MTP draft counts on the CPU.
+
+        Returns:
+            tuple: Blocks detached by rewind and the mask selecting valid block IDs.
+        """
+        context = self.inference_wrapped_model.inference_context
+        active_request_count = context.total_request_count - context.paused_request_count
+        active_request_slice = slice(context.paused_request_count, context.total_request_count)
+        return rewind_kv_cache(
             accepted_counts=accepted_counts_cpu,
             prefill_status=context.request_in_prefill_status_tensor[active_request_slice],
             last_kv_block_offset=context.request_last_kv_block_offset[active_request_slice],
@@ -1100,6 +1117,11 @@ class TextGenerationController(MTPControllerMixin):
             keep_extra_blocks=context.enable_mtp_kv_cache,
         )
 
+    def _rewind_mamba_states(self) -> None:
+        """Roll the GPU Mamba states back to the accepted drafts (no host input needed)."""
+        context = self.inference_wrapped_model.inference_context
+        active_request_count = context.total_request_count - context.paused_request_count
+        active_request_slice = slice(context.paused_request_count, context.total_request_count)
         # Mamba speculative rewind stays on GPU because it mutates GPU-resident
         # SSM/conv state that the next forward pass reads directly.
         if context.is_hybrid_model:
@@ -1141,8 +1163,6 @@ class TextGenerationController(MTPControllerMixin):
                     accepted_counts=accepted_counts_gpu,
                     num_layers=context.num_mamba_layers,
                 )
-
-        return blocks_to_release, remove_mask
 
     def _sample_from_logits_2d(self, logits_2d: Tensor) -> Tensor:
         """Sample tokens from 2D logits using existing sampling parameters.
@@ -2595,6 +2615,7 @@ class TextGenerationController(MTPControllerMixin):
             accepted_counts_cpu_ready_event=accepted_counts_cpu_ready_event,
             sample_cpu_ready_event=sample_cpu_ready_event,
             routing_record=routing_record,
+            base_positions_gpu=base_position,
         )
 
     def _select_async_sched_accepted_routing_rows(
@@ -2649,6 +2670,19 @@ class TextGenerationController(MTPControllerMixin):
         self._select_async_sched_accepted_routing_rows(sample_result)
 
         blocks_to_release, remove_mask = self._rewind_kv_cache(accepted_counts_cpu)
+        context = self.inference_wrapped_model.inference_context
+        context.kv_block_allocator.release_memory_blocks(blocks_to_release[remove_mask])
+
+    def _run_async_sched_mtp_rewind_cpu(self, sample_result: _AsyncScheduleSampleResult) -> None:
+        """The host half of `_run_async_sched_mtp_rewind`, after its Mamba half ran on the GPU.
+
+        Args:
+            sample_result (_AsyncScheduleSampleResult): Verified MTP sampling state.
+        """
+        accepted_counts_cpu = sample_result.accepted_counts_cpu_view
+        self._synchronize_async_sched_event(sample_result.accepted_counts_cpu_ready_event)
+        self._select_async_sched_accepted_routing_rows(sample_result)
+        blocks_to_release, remove_mask = self._rewind_kv_cache_cpu(accepted_counts_cpu)
         context = self.inference_wrapped_model.inference_context
         context.kv_block_allocator.release_memory_blocks(blocks_to_release[remove_mask])
 
@@ -3541,6 +3575,12 @@ class TextGenerationController(MTPControllerMixin):
         verification and drafting of the pending forward have already run, so only the
         input-ID population, resolution and commit distinguish them.
 
+        A steady decode step (see `DynamicInferenceContext.gpu_prepare_ready`) prepares the
+        successor without the accepted counts on the host: blocks are reserved for full
+        acceptance, the published layout is re-sent, and the length-dependent fields are derived
+        on the GPU from the verified positions. The host bookkeeping then lags one step until it
+        is rewound and advanced after the launch, before resolution reads it.
+
         Args:
             finalize_requests: Engine callback assembling finished results before release.
             admit_requests: Engine callback admitting ready decode requests as trailing
@@ -3561,20 +3601,43 @@ class TextGenerationController(MTPControllerMixin):
             # -------------------------------------------------------------------------
             # Verify pending drafts, sample replacements, and rewind rejected KV state.
             sample_result = self._run_async_sched_sample_mtp()
-            self._run_async_sched_mtp_rewind(sample_result)
-            resolved_sequence_lengths = context.get_active_sequence_lengths() + 1
+            # A steady decode step prepares its successor on the GPU, from the verified
+            # positions, and rewinds the host bookkeeping after the launch (see
+            # `DynamicInferenceContext.gpu_prepare_ready`). Any other step, or one whose
+            # agreed CUDA graph changed, prepares on the CPU.
+            gpu_prepare = admit_requests is None and context.gpu_prepare_ready()
+            resolved_sequence_lengths = None
+            if gpu_prepare:
+                self._rewind_mamba_states()
+            else:
+                self._run_async_sched_mtp_rewind(sample_result)
+                resolved_sequence_lengths = context.get_active_sequence_lengths() + 1
             log_probs_gpu_result = self._run_async_sched_log_probs(sample_result)
             log_probs_transfer = self._copy_async_sched_log_probs_to_cpu(log_probs_gpu_result)
+            if gpu_prepare:
+                range_push("gpu_prepare_agree")
+                gpu_prepare = context.gpu_prepare_agree()
+                range_pop()
+                if not gpu_prepare:
+                    self._run_async_sched_mtp_rewind_cpu(sample_result)
+                    resolved_sequence_lengths = context.get_active_sequence_lengths() + 1
 
             # -------------------------------------------------------------------------
             # Prepare
             # -------------------------------------------------------------------------
-            # Prepare CPU state and live GPU views using the verified sequence lengths.
-            range_push("prepare_requests")
-            input_ids_gpu_view, position_ids_gpu_view, appended = self._run_async_sched_prepare(
-                admit_requests
-            )
-            range_pop()
+            if gpu_prepare:
+                range_push("gpu_prepare")
+                context.gpu_prepare_allocate()
+                input_ids_gpu_view, position_ids_gpu_view = context.current_input_and_position_ids()
+                range_pop()
+                appended = None
+            else:
+                # Prepare CPU state and live GPU views using the verified sequence lengths.
+                range_push("prepare_requests")
+                input_ids_gpu_view, position_ids_gpu_view, appended = self._run_async_sched_prepare(
+                    admit_requests
+                )
+                range_pop()
             appended_count = appended.count if appended is not None else 0
             launched_decode_only = context.is_decode_only()
             decode_only = DecodeOnly(consumed=consumed_decode_only, launched=launched_decode_only)
@@ -3595,7 +3658,12 @@ class TextGenerationController(MTPControllerMixin):
             # -------------------------------------------------------------------------
             # Publish positions and metadata without overwriting GPU-resident input IDs.
             range_push("async_sched_transfer_bookkeeping_to_gpu")
-            bookkeeping_done_event = self._run_async_sched_publish_bookkeeping()
+            if gpu_prepare:
+                bookkeeping_done_event = context.gpu_prepare_publish(
+                    sample_result.base_positions_gpu
+                )
+            else:
+                bookkeeping_done_event = self._run_async_sched_publish_bookkeeping()
             range_pop()
 
             range_push("async_sched_forward_pass")
@@ -3608,6 +3676,15 @@ class TextGenerationController(MTPControllerMixin):
             # Wait for the CPU samples and the published bookkeeping snapshot.
             self._synchronize_async_sched_event(sample_result.sample_cpu_ready_event)
             self._synchronize_async_sched_event(bookkeeping_done_event)
+
+            if gpu_prepare:
+                # Rewind the host bookkeeping, then advance it to the launched forward, as a
+                # CPU prepare would have before the launch.
+                range_push("gpu_prepare_reconcile")
+                self._run_async_sched_mtp_rewind_cpu(sample_result)
+                resolved_sequence_lengths = context.get_active_sequence_lengths() + 1
+                context.gpu_prepare_reconcile()
+                range_pop()
 
             resolve_result = self._run_async_sched_resolve(
                 sample_result,

@@ -988,15 +988,35 @@ class TestGraphsForDisaggregationRole:
             dims, graphs, strict=strict, match_ep_token_counts=False, num_speculative_tokens=k
         )
 
-    @pytest.mark.parametrize("role", [None, "decode"])
-    def test_aggregated_and_decode_engines_keep_every_graph(self, role):
-        """A decode engine also re-prefills evicted requests, which replay prefill and mixed
-        graphs, so it keeps them all."""
+    def test_aggregated_engine_keeps_every_graph(self):
         graphs = self._graphs(tp=4, max_requests=128, k=2, graph_max_tokens=self.MAX_TOKENS)
         kept = CUDAGraphBatchDimensionBuilder.graphs_for_disaggregation_role(
-            graphs, role, strict=True, num_speculative_tokens=2
+            graphs, None, strict=True, num_speculative_tokens=2
         )
         assert kept == graphs
+
+    @pytest.mark.parametrize("k", [0, 2])
+    @pytest.mark.parametrize("max_requests", [16, 512])
+    @pytest.mark.parametrize("tp", [1, 8])
+    def test_decode_engine_matches_every_decode_step_as_before(self, tp, max_requests, k):
+        """A PD decode engine keeps exactly the decode-only graphs: every decode-only step (any
+        request count, including an idle EP rank's dummy step) matches the same graph as with the
+        full list, and only steps with prefill requests (eviction recovery) run eager."""
+        graphs = self._graphs(tp, max_requests, k, self.MAX_TOKENS)
+        kept = CUDAGraphBatchDimensionBuilder.graphs_for_disaggregation_role(
+            graphs, "decode", strict=True, num_speculative_tokens=k
+        )
+        assert kept == [dims for dims in graphs if dims.prefill_req_count == 0]
+        assert len(kept) < len(graphs)
+        for requests in range(1, max_requests + 1):
+            for tokens in sorted({requests * (k + 1), requests * (k + 1) - k}):
+                if tokens < requests:
+                    continue
+                step = InferenceBatchDimensions(tokens, 0, requests)
+                assert self._match(step, kept, True, k) == self._match(step, graphs, True, k), step
+        recovery = InferenceBatchDimensions(4096, 1, 3)
+        assert self._match(recovery, graphs, True, k) is not None
+        assert self._match(recovery, kept, True, k) is None
 
     @pytest.mark.parametrize("strict", [True, False])
     @pytest.mark.parametrize("graph_max", ["all", "half"])

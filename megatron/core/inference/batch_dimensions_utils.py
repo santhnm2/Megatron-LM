@@ -857,16 +857,17 @@ class CUDAGraphBatchDimensionBuilder:
         strict: bool,
         num_speculative_tokens: int,
     ) -> List[InferenceBatchDimensions]:
-        """The CUDA graphs an engine with this prefill/decode disaggregation role can replay.
+        """The CUDA graphs an engine with this prefill/decode disaggregation role captures.
 
         A prefill engine hands each request off when its prefill completes, so it never holds a
         decode request: its steps have prefill requests, except the dummy step of an idle
         expert-parallel rank (one decode request). A step with prefill requests never matches a
         decode-only graph, so the prefill engine keeps every graph with prefill requests plus
         the decode-only graph the dummy step matches; every step matches the same graph as
-        with the full list. A decode engine keeps every graph: besides decode-only steps, it
-        re-prefills evicted requests (eviction recovery), which replay the prefill and mixed
-        graphs. Aggregated engines (role None) keep every graph.
+        with the full list. A decode engine admits handed-off requests ready to decode, so it
+        keeps the decode-only graphs, which every decode-only step matches as with the full
+        list; the rare steps that re-prefill evicted requests (eviction recovery) run eager.
+        Aggregated engines (role None) keep every graph.
 
         Args:
             cuda_graph_batch_dimensions_list: Every CUDA graph of the engine's configuration.
@@ -877,6 +878,10 @@ class CUDAGraphBatchDimensionBuilder:
         Returns:
             The graphs to capture, in the order of the full list.
         """
+        if role == "decode":
+            return [
+                dims for dims in cuda_graph_batch_dimensions_list if dims.prefill_req_count == 0
+            ]
         if role != "prefill":
             return list(cuda_graph_batch_dimensions_list)
         dummy_graph = CUDAGraphBatchDimensionBuilder.match_graph_config(

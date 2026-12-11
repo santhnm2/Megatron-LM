@@ -904,9 +904,14 @@ def _rank_context(*, tp, sp, tp_ep, k, graphs, max_requests, max_tokens, role, m
     ctx._ep_zmq_communicator = None
     ctx.max_requests, ctx.max_tokens, ctx.num_speculative_tokens = max_requests, max_tokens, k
     ctx.is_hybrid_model = True
-    ctx.cuda_graph_batch_dimensions_list = list(graphs)
     ctx.max_decode_only_token_count = CUDAGraphBatchDimensionBuilder.max_decode_only_token_count(
         graphs, max_requests=max_requests, num_speculative_tokens=k
+    )
+    # The graphs this role captures, as DynamicInferenceContext.__init__ selects them.
+    ctx.cuda_graph_batch_dimensions_list = (
+        CUDAGraphBatchDimensionBuilder.graphs_for_disaggregation_role(
+            list(graphs), role, strict=True, num_speculative_tokens=k
+        )
     )
     ctx._moe_tight_decode_graphs = role != "prefill"
     ctx._init_moe_row_bounds(tp_size=tp, sequence_parallel=sp, loose_decode_graphs=role != "decode")
@@ -1050,8 +1055,9 @@ def test_moe_row_bound_covers_every_rank_on_every_step(
                 check([others] + [(1, 2, tokens + 2 * (k + 1))] * (tp_ep - 1))
 
     loose = contexts[0]._moe_loose_row_bound
-    if graph_max == "all" and graphs == "mixed":
-        # The graphs cover every step: the loose bound is the full buffer.
+    if graph_max == "all" and graphs == "mixed" and role != "decode":
+        # The graphs cover every step: the loose bound is the full buffer. (A PD decode engine
+        # keeps only decode graphs, so its eviction-recovery prefills run eager under a bound.)
         assert loose is None
     if role == "prefill" and loose is None:
         # A prefill engine whose graphs cover every step bounds nothing and agrees on nothing.
@@ -1094,17 +1100,24 @@ def test_moe_row_bound_graph_variants(role, monkeypatch):
     decode_graphs = [d for d in graph_list if d.prefill_req_count == 0]
     other_graphs = [d for d in graph_list if d.prefill_req_count > 0]
     loose = ctx._moe_loose_row_bound
-    # Largest graph 256 tokens + the MTP seam row, scattered over TP2, on 4 ranks.
-    assert loose == 4 * -(-(256 + 1) // 2)
     captured = ctx.cuda_graph_batch_dimensions_list
     assert len(captured) == len(set(captured))
-    assert sorted(d for d in ctx._moe_loose_graphs if d.prefill_req_count) == sorted(
-        replace(d, moe_row_bound=loose) for d in other_graphs
-    )
+    if role == "decode":
+        # A PD decode engine keeps only decode graphs (eviction-recovery prefills run eager): the
+        # largest is 40 requests x 3 tokens, + the MTP seam row, scattered over TP2, on 4 ranks.
+        assert loose == 4 * -(-(40 * 3 + 1) // 2)
+        assert not ctx._moe_loose_graphs
+    else:
+        # Largest graph 256 tokens + the MTP seam row, scattered over TP2, on 4 ranks.
+        assert loose == 4 * -(-(256 + 1) // 2)
+        assert sorted(d for d in ctx._moe_loose_graphs if d.prefill_req_count) == sorted(
+            replace(d, moe_row_bound=loose) for d in other_graphs
+        )
     tight = {d for d in ctx._moe_tight_graphs}
     loose_decode = {d for d in ctx._moe_loose_graphs if d.prefill_req_count == 0}
     assert len(tight) == (0 if role == "prefill" else len(decode_graphs))
-    assert len(loose_decode) == (0 if role == "decode" else len(decode_graphs))
+    # A PD prefill engine keeps only the decode graph its idle EP ranks' dummy step replays.
+    assert len(loose_decode) == {"prefill": 1, "decode": 0}.get(role, len(decode_graphs))
     assert all(d.moe_row_bound < loose for d in tight)
     assert all(d.moe_row_bound == loose for d in loose_decode)
     assert set(captured) == tight | set(ctx._moe_loose_graphs)
@@ -1141,19 +1154,28 @@ def test_moe_row_bound_production_disaggregated_shapes(role, monkeypatch):
         role=role,
         monkeypatch=monkeypatch,
     )
-    assert ctx._moe_loose_row_bound is None
     assert ctx._moe_eager_decode_row_bound == 6144
     bounds = [d.moe_row_bound for d in ctx.cuda_graph_batch_dimensions_list]
+    if role == "decode":
+        # Decode graphs only (tight); an eviction-recovery prefill runs eager, bounded by the
+        # largest padded step (above 1536 tokens) or by the largest decode graph + seam row.
+        decode_graphs = [d for d in graph_list if d.prefill_req_count == 0]
+        assert ctx._moe_row_bound_sync and not ctx._moe_loose_graphs
+        assert sorted(ctx.cuda_graph_batch_dimensions_list) == sorted(ctx._moe_tight_graphs)
+        assert len(ctx._moe_tight_graphs) == len(decode_graphs)
+        assert max(bounds) == 6144
+        assert ctx._moe_loose_row_bound == 32 * -(-(1536 + 1) // 8)
+        return
+    assert ctx._moe_loose_row_bound is None
     if role == "prefill":
         assert not ctx._moe_row_bound_sync and set(bounds) == {None}
     else:
         assert ctx._moe_row_bound_sync
         assert max(d.moe_row_bound for d in ctx._moe_tight_graphs) == 6144
         assert all(d.moe_row_bound is None for d in ctx._moe_loose_graphs)
-        # PD decode engines keep one graph per bucket; aggregated ones add the loose decode graphs.
+        # Aggregated engines add the loose decode graphs to one graph per bucket.
         decode_graphs = sum(d.prefill_req_count == 0 for d in graph_list)
-        extra = 0 if role == "decode" else decode_graphs
-        assert len(ctx.cuda_graph_batch_dimensions_list) == len(graph_list) + extra
+        assert len(ctx.cuda_graph_batch_dimensions_list) == len(graph_list) + decode_graphs
 
 
 @pytest.mark.parametrize(

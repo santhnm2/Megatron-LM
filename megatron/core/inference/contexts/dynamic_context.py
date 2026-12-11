@@ -1228,8 +1228,9 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 num_speculative_tokens=self.num_speculative_tokens,
             )
         )
-        # Capture only the graphs this disaggregation role can replay (a PD prefill engine never
-        # holds a decode request). Every step matches the same graph as with the full list.
+        # Capture only the graphs this disaggregation role needs: a PD prefill engine never holds a
+        # decode request, and a PD decode engine runs only its rare eviction-recovery prefills
+        # eager. Every other step matches the same graph as with the full list.
         # `_role_graph_check` keeps both lists so that an eager step a dropped graph would have
         # covered is reported. The MoE row bounds below are attached to the role's graphs.
         full_graph_list = self.cuda_graph_batch_dimensions_list
@@ -1243,14 +1244,15 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         )
         self._role_graph_check: Optional[Tuple[list, list]] = None
         self._role_graph_check_warned = False
+        self._role_graph_recovery_logged = False
         if len(self.cuda_graph_batch_dimensions_list) < len(full_graph_list):
             self._role_graph_check = (full_graph_list, list(self.cuda_graph_batch_dimensions_list))
             self.cuda_graph_token_counts = sorted(
                 {dims.token_count for dims in self.cuda_graph_batch_dimensions_list}, reverse=True
             )
             logging.info(
-                "PD %s engine: capturing %d of %d CUDA graphs (the others serve only steps this "
-                "role never runs)",
+                "PD %s engine: capturing %d of %d CUDA graphs (a PD prefill engine never runs "
+                "the others; a PD decode engine runs its eviction-recovery prefills eager)",
                 inference_config.disaggregation_role,
                 len(self.cuda_graph_batch_dimensions_list),
                 len(full_graph_list),
@@ -2605,9 +2607,18 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         `CUDAGraphBatchDimensionBuilder.graphs_for_disaggregation_role` keeps every graph the
         role's steps can match, so this does not happen; the check makes a step it missed
-        visible instead of silently running eager.
+        visible instead of silently running eager. A PD decode engine's eviction-recovery
+        prefills run eager by design (logged once).
         """
         if self._role_graph_check_warned:
+            return
+        if self.config.disaggregation_role == "decode" and batch_dimensions.prefill_req_count > 0:
+            if not self._role_graph_recovery_logged:
+                self._role_graph_recovery_logged = True
+                logging.info(
+                    "PD decode engine: eviction-recovery prefill step %s runs eager",
+                    batch_dimensions,
+                )
             return
         match = lambda graphs: CUDAGraphBatchDimensionBuilder.match_graph_config(
             batch_dimensions,

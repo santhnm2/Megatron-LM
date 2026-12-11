@@ -661,6 +661,12 @@ class InferenceClient:
                             future.set_exception(error)
                     if not source_safe:
                         self._send_abort(request_id)
+                elif header == Headers.KV_READ_DONE:
+                    # The decode engine no longer reads this handoff's source state.
+                    # Streams surface it so the caller may release the source early.
+                    stream = self.streams.get(int(data[1]))
+                    if stream is not None:
+                        stream.put({"kv_read_done": True})
                 elif header == Headers.REQUEST_ABORTED:
                     request_id, source_safe = int(data[1]), bool(data[2])
                     if source_safe:

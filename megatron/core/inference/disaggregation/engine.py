@@ -53,6 +53,21 @@ class StateHandoffDynamicInferenceEngine(InferenceStateHandoffMixin, DynamicInfe
                     )
         super()._send_requests_to_coordinator(requests)
 
+    def _notify_kv_read_done(self, request_id: int) -> None:
+        """Report that decode no longer reads the source state of a KV handoff.
+
+        Every model-parallel rank records the shared completion decision; the MP
+        coordinator rank forwards it once. A native coordinator releases the
+        prefill source itself; an external coordinator relays the notice to the
+        request's client, whose control plane may release the source before the
+        first decoded token instead of after it.
+        """
+
+        if self.use_coordinator and self.is_mp_coordinator:
+            self.socket_for_receiving_requests.send(
+                msgpack.packb([Headers.KV_READ_DONE.value, int(request_id)], use_bin_type=True)
+            )
+
 
 class DisaggDynamicInferenceEngine(StateHandoffDynamicInferenceEngine):
     """Dynamic inference engine with prefill/decode state hand-off support.
@@ -123,14 +138,6 @@ class DisaggDynamicInferenceEngine(StateHandoffDynamicInferenceEngine):
                     rank_meta["ssm_handoff_max_slots"] = 1
                 instance_meta.append(rank_meta)
         return instance_meta
-
-    def _notify_kv_read_done(self, request_id: int) -> None:
-        """Tell the native coordinator that decode no longer needs source storage."""
-
-        if self._disagg_config is not None and self.is_mp_coordinator:
-            self.socket_for_receiving_requests.send(
-                msgpack.packb([Headers.KV_READ_DONE.value, int(request_id)], use_bin_type=True)
-            )
 
     def _notify_kv_transfer_ready(self, request_id: int, cached_prefix_blocks: int) -> None:
         """Tell the native coordinator that NCCL destination storage is committed."""

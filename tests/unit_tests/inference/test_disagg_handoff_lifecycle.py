@@ -56,6 +56,7 @@ from megatron.core.inference.engines.dynamic_engine import (
     EngineState,
     RequestEntry,
 )
+from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_request import (
     DynamicInferenceRequest,
     DynamicInferenceRequestRecord,
@@ -2842,3 +2843,22 @@ def test_idle_expert_parallel_rank_keeps_amortized_consensus_dummy_forward(hando
 
     assert engine.all_reduce_inputs == [1]
     assert engine.step_calls == 4
+
+
+@pytest.mark.parametrize(
+    "use_coordinator,is_mp_coordinator", [(True, True), (True, False), (False, True)]
+)
+def test_external_engine_reports_read_done_from_mp_coordinator_only(
+    use_coordinator, is_mp_coordinator
+):
+    engine = object.__new__(StateHandoffDynamicInferenceEngine)
+    engine.use_coordinator = use_coordinator
+    engine.is_mp_coordinator = is_mp_coordinator
+    engine.socket_for_receiving_requests = mock.Mock()
+    engine._notify_kv_read_done(7)
+    if use_coordinator and is_mp_coordinator:
+        engine.socket_for_receiving_requests.send.assert_called_once_with(
+            msgpack.packb([Headers.KV_READ_DONE.value, 7], use_bin_type=True)
+        )
+    else:
+        engine.socket_for_receiving_requests.send.assert_not_called()

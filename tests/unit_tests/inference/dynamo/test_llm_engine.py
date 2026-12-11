@@ -793,6 +793,60 @@ async def test_cancelled_decode_waits_for_source_safe_ack_before_release():
 
 
 @pytest.mark.asyncio
+async def test_decode_releases_source_when_read_completes_before_first_token():
+    stream = AsyncStream(1, MagicMock())
+    engine = MegatronLLMEngine(_config("decode"))
+    engine._claim_remote_handoff = AsyncMock()
+    engine._release_completed_handoff = AsyncMock()
+    engine.client = SimpleNamespace(
+        add_request_with_kv_handoff_streaming=MagicMock(return_value=stream)
+    )
+    release = {"coordinator_addr": "tcp://prefill:5000", "request_id": 7}
+    prefill = {"disaggregated_params": {"release": release}}
+    with patch(
+        "megatron.inference.integrations.dynamo.llm_engine.require_prefill_result",
+        return_value=prefill,
+    ):
+        chunks = engine.generate({"token_ids": [1]}, _Context())
+        stream.put({"kv_read_done": True})
+        stream.put({"partial": {"new_tokens": [5]}})
+        first = await chunks.__anext__()
+        # The source was released when the read finished, before the first token.
+        assert first["token_ids"] == [5]
+        await asyncio.gather(*engine._cleanup_tasks)
+        engine._release_completed_handoff.assert_awaited_once_with(release)
+        stream.put({"final": {"generated_tokens": [5, 6]}})
+        stream.finish()
+        rest = [chunk async for chunk in chunks]
+    assert rest[-1]["token_ids"] == [6]
+    await asyncio.gather(*engine._cleanup_tasks)
+    engine._release_completed_handoff.assert_awaited_once_with(release)
+
+
+@pytest.mark.asyncio
+async def test_decode_cancelled_after_read_done_does_not_release_twice():
+    stream = AsyncStream(1, MagicMock())
+    stream.put({"kv_read_done": True})
+    stream.finish(exception=InferenceRequestAborted("cancelled"))
+    engine = MegatronLLMEngine(_config("decode"))
+    engine._claim_remote_handoff = AsyncMock()
+    engine._release_completed_handoff = AsyncMock()
+    engine.client = SimpleNamespace(
+        add_request_with_kv_handoff_streaming=MagicMock(return_value=stream),
+        abort_request_and_wait=MagicMock(),
+    )
+    with patch(
+        "megatron.inference.integrations.dynamo.llm_engine.require_prefill_result", return_value={}
+    ):
+        chunks = [chunk async for chunk in engine.generate({"token_ids": [1]}, _Context())]
+    assert chunks[-1]["finish_reason"] == "cancelled"
+    await asyncio.gather(*engine._cleanup_tasks)
+    # Released once at read completion; the cancellation does not wait for an abort ACK.
+    engine._release_completed_handoff.assert_awaited_once_with({})
+    engine.client.abort_request_and_wait.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_unexpected_stream_end_is_not_cancellation():
     engine = MegatronLLMEngine(_config())
     engine.client = SimpleNamespace(add_request_streaming=MagicMock(return_value=_stream()))

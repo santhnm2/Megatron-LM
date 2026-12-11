@@ -611,12 +611,29 @@ def handle_engine_reply(coordinator, sender_identity, metadata, bodies):
 
 @message_handler(Headers.KV_READ_DONE)
 def handle_kv_read_done(coordinator, sender_identity, metadata, bodies):
-    """Release prefill-owned cache storage after decode imports it."""
+    """Report that a decode engine finished reading a handoff's source state.
 
-    if not coordinator.is_disaggregated_inference():
-        logging.warning("Coordinator: ignoring KV_READ_DONE without disaggregation enabled")
+    Sent by a decode engine's MP coordinator rank once every rank's transfer is
+    terminal and storage-safe. The native runtime releases the prefill source
+    itself. An external control plane owns that release, so the notice goes to
+    the request's client: ``[header, client_request_id]``. A request that has
+    already left the routing tables needs no notice.
+    """
+
+    request_id = int(metadata[1])
+    if coordinator.is_disaggregated_inference():
+        coordinator.disaggregated_runtime.handle_kv_read_done(sender_identity, request_id)
         return
-    coordinator.disaggregated_runtime.handle_kv_read_done(sender_identity, int(metadata[1]))
+    client_identity = coordinator.request_id_to_client_id.get(request_id)
+    client_request_id = coordinator.request_id_to_client_request_id.get(request_id)
+    if client_identity is None or client_request_id is None:
+        return
+    coordinator._send_to_client(
+        [
+            client_identity,
+            msgpack.packb([Headers.KV_READ_DONE.value, client_request_id], use_bin_type=True),
+        ]
+    )
 
 
 @message_handler(Headers.KV_TRANSFER_READY)

@@ -118,6 +118,25 @@ def test_disconnected_client_does_not_interrupt_reply_bookkeeping():
         coord._send_to_client([b"client", b"payload"])
 
 
+def test_external_kv_read_done_is_relayed_to_the_requesting_client():
+    from tests.unit_tests.inference.coordinator_test_utils import make_coordinator_direct
+
+    coord = make_coordinator_direct()
+    coord.known_clients = {b"client"}
+    coord.router_socket = unittest.mock.Mock()
+    coord.request_id_to_client_id = {7: b"client"}
+    coord.request_id_to_client_request_id = {7: 70}
+    coord.disaggregated_runtime = None
+    HANDLERS[Headers.KV_READ_DONE](coord, b"rank_0", [Headers.KV_READ_DONE.value, 7], [])
+    coord.router_socket.send_multipart.assert_called_once_with(
+        [b"client", msgpack.packb([Headers.KV_READ_DONE.value, 70], use_bin_type=True)]
+    )
+    # A request that already left the routing tables needs no notice.
+    coord.router_socket.reset_mock()
+    HANDLERS[Headers.KV_READ_DONE](coord, b"rank_0", [Headers.KV_READ_DONE.value, 8], [])
+    coord.router_socket.send_multipart.assert_not_called()
+
+
 def test_coordinator_registers_client_kv_handoff_handlers():
     assert Headers.SUBMIT_REQUEST_WITH_KV in HANDLERS
     assert Headers.RELEASE_KV in HANDLERS

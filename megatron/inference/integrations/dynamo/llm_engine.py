@@ -13,7 +13,7 @@ import signal
 import sys
 import threading
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
 from typing import Any, Optional
 
@@ -447,8 +447,20 @@ class MegatronLLMEngine(LLMEngine):
 
         released = False
         source_safe = False
+
+        def release_after_read() -> None:
+            # Decode finished reading the source state: release it now rather than
+            # after the first decoded chunk, so prefill can reuse the slot sooner.
+            nonlocal released, source_safe
+            source_safe = True
+            if not released and self.config.role == "decode":
+                self._schedule_cleanup(self._release_completed_handoff(release))
+                released = True
+
         try:
-            async for chunk in self._stream_chunks(stream, token_ids, params):
+            async for chunk in self._stream_chunks(
+                stream, token_ids, params, on_kv_read_done=release_after_read
+            ):
                 # A local cancellation is terminal for the consumer, but is not
                 # proof that remote KV reads have stopped.
                 source_safe = source_safe or chunk.get("finish_reason") != "cancelled"
@@ -473,12 +485,20 @@ class MegatronLLMEngine(LLMEngine):
                     )
 
     async def _stream_chunks(
-        self, stream, prompt_token_ids: list[int], params: SamplingParams
+        self,
+        stream,
+        prompt_token_ids: list[int],
+        params: SamplingParams,
+        on_kv_read_done: Callable[[], None] | None = None,
     ) -> AsyncGenerator[GenerateChunk, None]:
         completion_tokens = 0
         completed = False
         try:
             async for item in stream:
+                if item.get("kv_read_done"):
+                    if on_kv_read_done is not None:
+                        on_kv_read_done()
+                    continue
                 if "partial" in item:
                     partial = item["partial"]
                     tokens = list(partial.get("new_tokens") or [])

@@ -15,6 +15,7 @@ import torch.nn as nn
 from megatron.core._rank_utils import log_single_rank
 from megatron.core.extensions.transformer_engine import te_general_gemm
 from megatron.core.fp8_utils import get_fp8_disabled_context
+from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.common.embeddings import (
     RotaryEmbedding,
     YarnRotaryEmbedding,
@@ -24,6 +25,9 @@ from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     warn_global_process_group_fallback,
+)
+from megatron.core.tensor_parallel.inference_layers import (
+    inference_gather_from_sequence_parallel_region,
 )
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.transformer.enums import AttnMaskType
@@ -2529,8 +2533,14 @@ class DSAIndexer(MegatronModule):
         # Gather inputs if sp is enabled
         # =========================================
         if self.config.sequence_parallel and self.pg_collection.tp.size() > 1:
-            x = gather_from_sequence_parallel_region(x, group=self.pg_collection.tp)
-            qr = gather_from_sequence_parallel_region(qr, group=self.pg_collection.tp)
+            if InferenceMode.is_active():
+                # x and qr are consumed in this method, before the next TP collective.
+                x, qr = inference_gather_from_sequence_parallel_region(
+                    (x, qr), self.pg_collection.tp, self.config
+                )
+            else:
+                x = gather_from_sequence_parallel_region(x, group=self.pg_collection.tp)
+                qr = gather_from_sequence_parallel_region(qr, group=self.pg_collection.tp)
 
         # =========================================
         # Get sequence length and batch size

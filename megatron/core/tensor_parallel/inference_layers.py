@@ -33,6 +33,7 @@ from megatron.core.ops.collectives.ordered_reduce import (
 from megatron.core.ops.linear.ordered import row_parallel_shard_partials
 from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
 from megatron.core.tensor_parallel.mappings import (
+    gather_from_sequence_parallel_region,
     gather_from_tensor_model_parallel_region,
     reduce_scatter_to_sequence_parallel_region,
 )
@@ -849,6 +850,60 @@ def inference_all_gather_from_tensor_model_parallel_region(
             return torch.cat(tensor_list, dim=-1).contiguous()
 
     return gather_from_tensor_model_parallel_region(x, group=tp_group)
+
+
+def inference_gather_from_sequence_parallel_region(
+    tensors: Tuple[torch.Tensor, ...],
+    tp_group: torch.distributed.ProcessGroup,
+    config: TransformerConfig,
+    barrier_before: bool = True,
+) -> Tuple[torch.Tensor, ...]:
+    """NVLS-optimized all-gather along the first dimension, with NCCL fallback.
+
+    Replaces `gather_from_sequence_parallel_region` in inference paths where autograd
+    is not needed. All tensors are gathered side by side into the "tp" symmetric
+    buffer, one `multimem_all_gather` each, or all of them through NCCL when any is
+    ineligible. The result is the same either way: an all-gather is exact.
+
+    The NVLS outputs are views of the shared buffer. Consume them before the next
+    collective on it, and set ``barrier_before`` on that collective if it is an
+    all-gather (see `multimem_all_gather`).
+
+    ``barrier_before`` applies to the first all-gather. It defaults to True because
+    callers here do not know which collective last used the buffer. The later
+    all-gathers write disjoint ranges after every rank has passed the first one, so
+    they need no barrier.
+    """
+    tp_size = dist.get_world_size(tp_group)
+    if tp_size == 1:
+        return tensors
+
+    triton_nvls_kernels_allowed = not getattr(
+        config, 'inference_disable_triton_nvls_kernels', False
+    )
+
+    if (
+        triton_nvls_kernels_allowed
+        and SymmetricMemoryManager.is_initialized("tp")
+        and are_tensors_nvls_eligible(*tensors)
+    ):
+        buf = SymmetricMemoryManager.get_buffer("tp", process_group=tp_group)
+        symm_mem_buffers = buf.maybe_get_tensors([(t.numel() * tp_size, t.dtype) for t in tensors])
+        if symm_mem_buffers["handle"] is not None:
+            outputs = []
+            for i, (x, (raw, byte_offset)) in enumerate(zip(tensors, symm_mem_buffers["tensors"])):
+                output = raw.view(x.dtype).view(x.size(0) * tp_size, *x.shape[1:])
+                multimem_all_gather(
+                    output,
+                    x.contiguous(),
+                    symm_mem_buffers["handle"],
+                    byte_offset=byte_offset,
+                    barrier_before=barrier_before and i == 0,
+                )
+                outputs.append(output)
+            return tuple(outputs)
+
+    return tuple(gather_from_sequence_parallel_region(x, group=tp_group) for x in tensors)
 
 
 def inference_reduce_scatter_to_sequence_parallel_region(

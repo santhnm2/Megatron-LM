@@ -25,7 +25,9 @@ from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.utils import get_quant_config_or_none
 from megatron.core.tensor_observation import observe_tensor
-from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
+from megatron.core.tensor_parallel.inference_layers import (
+    inference_gather_from_sequence_parallel_region,
+)
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import InferenceCudaGraphScope, ModelType
 from megatron.core.transformer.module import GraphableMegatronModule, estimate_layer_flops
@@ -1139,9 +1141,10 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 if self.output_layer.sequence_parallel:
                     # Perform the sequence parallel gather here instead of after the output layer
                     # because we need to slice the last token logits from the full view of the
-                    # packed logits across all requests.
-                    hidden_states = gather_from_sequence_parallel_region(
-                        hidden_states, group=self.pg_collection.tp
+                    # packed logits across all requests. The last-token selection below copies
+                    # the rows out of the symmetric buffer before the output layer runs.
+                    (hidden_states,) = inference_gather_from_sequence_parallel_region(
+                        (hidden_states,), self.pg_collection.tp, self.config
                     )
                     self.output_layer.sequence_parallel = False
                     sequence_parallel_override = True
@@ -1157,6 +1160,9 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             hidden_states,
             weight=output_weight,
             runtime_gather_output=runtime_gather_output,
+            # The logits all-gather follows the hidden-state all-gather above on the same
+            # symmetric buffer, with no reduce-scatter in between.
+            inference_tp_ag_barrier=sequence_parallel_override,
             output_dtype=torch.float32 if emit_fp32 else None,
         )
         # Apply MuP output scaling to logits

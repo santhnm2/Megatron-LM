@@ -639,6 +639,11 @@ class DynamicInferenceEngine(
             )
             # Fused commit + draft-0 graph keys (`_mtp_fused_graph_key`) captured so far.
             mtp_commit_seen_batch_sizes = set()
+            # Their static inputs, and their input-staging graphs, which are recaptured below
+            # with the graphs they feed.
+            if context.enable_mtp_kv_cache and controller._mtp_commit_graph_supported():
+                controller._ensure_mtp_commit_graph_inputs(context)
+            controller._clear_mtp_staging_graphs()
 
         tbar = enumerate(context.cuda_graph_batch_dimensions_list)
         if HAVE_TQDM:
@@ -751,10 +756,15 @@ class DynamicInferenceEngine(
                         and controller._mtp_commit_graph_supported()
                         and cuda_graph_batch_dimension.prefill_req_count == 0
                         and n > 0
-                        and controller._mtp_fused_graph_key(n) not in mtp_commit_seen_batch_sizes
                     ):
-                        mtp_commit_seen_batch_sizes.add(controller._mtp_fused_graph_key(n))
-                        controller._mtp_dummy_fused_forward_fixed(context, unwrapped, n)
+                        # The fused forward's input staging, keyed by the request slots and this
+                        # batch dimension's main-forward rows, which it reads (see
+                        # `_mtp_capture_commit_staging`). Captured first: the dummy forward then
+                        # re-zeroes the inputs it wrote.
+                        controller._mtp_capture_commit_staging(context, n)
+                        if controller._mtp_fused_graph_key(n) not in mtp_commit_seen_batch_sizes:
+                            mtp_commit_seen_batch_sizes.add(controller._mtp_fused_graph_key(n))
+                            controller._mtp_dummy_fused_forward_fixed(context, unwrapped, n)
 
                 context.reset()
 

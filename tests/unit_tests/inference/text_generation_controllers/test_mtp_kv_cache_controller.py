@@ -1170,6 +1170,80 @@ class TestGraphedCommitPass:
         assert torch.equal(call["hidden_states"][:, 0, 0], expected_hidden)
         assert torch.equal(call["next_token_ids"][0], expected_tokens)
 
+    def test_captured_input_staging_replays_the_eager_staging(self):
+        """The input staging captured at warmup reproduces the eager staging bit for bit on later
+        steps with other active counts, accepted counts and row maps: those reach it only
+        through tensors at fixed addresses."""
+        controller, model, context = self._setup()
+        stride = self.NUM_SPEC + 1
+        context.inference_cuda_graph_scope = InferenceCudaGraphScope.block
+        context.padded_batch_dimensions = SimpleNamespace(
+            prefill_req_count=0, token_count=self.PADDED * stride
+        )
+        context.mtp_decoder_hidden_states = _hidden(context.max_tokens)
+        # Warmup captures after its MTP draft graphs, which republish the active token counts
+        # with their own (request-shaped) ones; the key comes from the main batch dimensions.
+        context.padded_active_token_count = self.PADDED
+        controller._mtp_capture_commit_staging(context, self.PADDED)
+        context.padded_active_token_count = self.PADDED * stride
+        assert list(controller._mtp_commit_staging_graphs) == [(self.PADDED, self.PADDED * stride)]
+        hidden = context.mtp_decoder_hidden_states[: self.PADDED * stride]
+
+        def fused_inputs(active, accepted, last_accepted, token_row_indices, graphed_staging):
+            graphs = controller._mtp_commit_staging_graphs
+            saved = dict(graphs)
+            if not graphed_staging:
+                graphs.clear()
+            controller._accepted_token_counts_per_request[: len(accepted)] = torch.tensor(
+                accepted, device=DEVICE
+            )
+            controller._last_accepted_seq_indices_buf[: len(last_accepted)] = torch.tensor(
+                last_accepted, device=DEVICE
+            )
+            model.fused_calls.clear()
+            controller._mtp_fused_forward_fixed(
+                context,
+                model,
+                hidden,
+                active_request_count=active,
+                padded_count=self.PADDED,
+                base_position=torch.arange(active, dtype=torch.int64, device=DEVICE) + 10,
+                token_row_indices=token_row_indices,
+            )
+            graphs.update(saved)
+            call = model.fused_calls[0]
+            return [
+                call["hidden_states"].clone(),
+                call["next_token_ids"].clone(),
+                call["draft_rows"].clone(),
+                context.gpu_view.real_token_count.clone(),
+            ]
+
+        cases = [
+            # (active, accepted, last accepted rows, row map)
+            (3, self.ACCEPTED, [2, 3, 7], None),
+            (1, (1,), [1], None),
+            (4, (0, 2, 1, 2), [0, 5, 7, 11], None),
+            (3, (2, 2, 0), [11, 5, 6], torch.tensor([9, 10, 11, 3, 4, 5, 6, 7, 8], device=DEVICE)),
+            # A row map shorter than the fused rows clamps its last rows.
+            (2, (1, 0), [10, 3], torch.tensor([9, 10, 11, 3, 4, 5], device=DEVICE)),
+            (3, self.ACCEPTED, [2, 3, 7], None),
+        ]
+        for active, accepted, last_accepted, row_map in cases:
+            graphed = fused_inputs(active, accepted, last_accepted, row_map, True)
+            eager = fused_inputs(active, accepted, last_accepted, row_map, False)
+            for name, a, b in zip(
+                ("hidden", "tokens", "draft_rows", "real_tokens"), graphed, eager
+            ):
+                assert torch.equal(a, b), (name, active, accepted)
+            assert int(graphed[3]) == active * stride
+
+        expected_hidden, expected_tokens = self._expected()
+        graphed = fused_inputs(3, self.ACCEPTED, [2, 3, 7], None, True)
+        assert torch.equal(graphed[0][:, 0, 0], expected_hidden)
+        assert torch.equal(graphed[1][0], expected_tokens)
+        assert graphed[2].cpu().tolist() == [0 + 2, 3 + 0, 6 + 1, 9]
+
     def _eager_commit_on_shared_metadata(
         self, shared_context, req_id, query_len, kv_offset, chunked
     ):

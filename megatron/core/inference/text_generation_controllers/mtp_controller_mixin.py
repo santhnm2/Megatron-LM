@@ -19,6 +19,7 @@ import logging
 from dataclasses import dataclass, field
 from itertools import accumulate
 from typing import Dict, List, Optional, Sequence, Tuple
+from weakref import WeakSet
 
 import torch
 import torch.nn.functional as F
@@ -27,6 +28,7 @@ from torch import Tensor
 from megatron.core.inference.communication_utils import broadcast_from_last_pipeline_stage
 from megatron.core.inference.text_generation_controllers.mtp_utils_triton import HAVE_TRITON
 from megatron.core.inference.utils import InferenceMode
+from megatron.core.parallel_state import TeardownStage, register_model_parallel_teardown
 from megatron.core.tensor_parallel.mappings import (
     gather_from_sequence_parallel_region,
     scatter_to_sequence_parallel_region,
@@ -42,6 +44,23 @@ from megatron.core.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Controllers holding MTP graphs captured with `torch.cuda.graph`. The input staging graph holds
+# the sequence-parallel all-gather, which keeps its communicator alive, so the graphs are
+# released with the model-parallel teardown, before the process groups are destroyed.
+_MTP_GRAPH_OWNERS: "WeakSet" = WeakSet()
+
+
+def _release_mtp_captured_graphs() -> None:
+    """Release every controller's captured MTP graphs (model-parallel teardown)."""
+    owners = list(_MTP_GRAPH_OWNERS)
+    if owners:
+        torch.cuda.synchronize()
+    for owner in owners:
+        owner._release_captured_mtp_graphs()
+
+
+register_model_parallel_teardown(TeardownStage.RELEASE_CUDA_GRAPHS, _release_mtp_captured_graphs)
 
 
 @dataclass
@@ -615,6 +634,7 @@ class MTPControllerMixin:
         self._mtp_commit_token_ids_buf = None
         self._mtp_commit_position_ids_buf = None
         self._mtp_commit_draft_rows_buf = None
+        self._alloc_mtp_commit_staging_state(max_request_count)
         if max_request_count <= 0:
             return
         (
@@ -665,6 +685,242 @@ class MTPControllerMixin:
             self._mtp_commit_position_ids_buf[:, :rows],
             self._mtp_commit_draft_rows_buf[:padded_count],
         )
+
+    def _alloc_mtp_commit_staging_state(self, max_request_count: int) -> None:
+        """Allocate the per-step inputs of the fixed-shape fused forward's input staging.
+
+        The staging (`_mtp_stage_fixed_inputs`) depends on the step only through the GPU tensors
+        it reads, so a graphed decode step replays it as one CUDA graph per (padded request
+        count, main-forward token rows) instead of launching its ops one by one. Two values
+        vary per step without a fixed-address source; they are staged in `_mtp_commit_counts`:
+        the active request count and the length of the token-row map, whose entries are staged
+        in `_mtp_token_row_map_buf`.
+
+        Args:
+            max_request_count (int): Largest padded request count of a fused graph; 0 allocates
+                nothing.
+        """
+        self._mtp_commit_staging_graphs: Dict[tuple, Tuple[torch.cuda.CUDAGraph, int]] = {}
+        self._mtp_commit_staging_pool = None
+        self._mtp_warned_eager_staging = False
+        self._mtp_commit_counts = None
+        self._mtp_commit_counts_pinned = None
+        self._mtp_token_row_map_buf = None
+        self._mtp_token_row_identity = None
+        if max_request_count <= 0:
+            return
+        device = torch.cuda.current_device()
+        context = self.inference_wrapped_model.inference_context
+        # The map holds a main forward's token rows, plus one row past the fused forward's rows
+        # for an identity map (see `_stage_mtp_commit_step_inputs`).
+        map_capacity = max(
+            getattr(context, "max_tokens", 0) or 0,
+            max_request_count * (self.num_speculative_tokens + 1) + 1,
+        )
+        # (active request count, token-row map length).
+        self._mtp_commit_counts = torch.zeros(2, dtype=torch.int64, device=device)
+        # Two pinned slots: a step's slot is rewritten two steps later, after the host has
+        # waited for that step's drafts, which the copy precedes on the stream.
+        self._mtp_commit_counts_pinned = [
+            torch.zeros(2, dtype=torch.int64, pin_memory=True) for _ in range(2)
+        ]
+        self._mtp_commit_counts_slot = 0
+        self._mtp_token_row_identity = torch.arange(map_capacity, dtype=torch.int64, device=device)
+        self._mtp_token_row_map_buf = self._mtp_token_row_identity.clone()
+        # The map buffer's leading entries known to hold the identity, so an identity map (the
+        # common case: no request finished) needs no copy.
+        self._mtp_token_row_map_identity_len = map_capacity
+
+    def _ensure_mtp_commit_graph_inputs(self, context) -> None:
+        """Size the fused forwards' static inputs and staging state for every decode-only CUDA
+        graph, before CUDA-graph warmup captures them. The controller may be built before the
+        context knows its MTP KV cache and CUDA-graph list; without this, every fused forward
+        would read fresh inputs and stage them eagerly."""
+        max_request_count = self._max_mtp_commit_graph_request_count(context)
+        buf = getattr(self, "_mtp_commit_draft_rows_buf", None)
+        if max_request_count > 0 and (buf is None or buf.numel() < max_request_count):
+            self._alloc_mtp_commit_graph_inputs(max_request_count)
+
+    def _warn_eager_mtp_staging(self, what: str, detail) -> None:
+        """Log, once, that a graphed decode step staged MTP work eagerly (no matching capture)."""
+        if not getattr(self, "_mtp_warned_eager_staging", False):
+            self._mtp_warned_eager_staging = True
+            logger.warning("graphed decode step staged the MTP %s eagerly: %s", what, detail)
+
+    # Attributes of the dicts holding this controller's captured MTP graphs.
+    _MTP_CAPTURED_GRAPH_DICTS: Tuple[str, ...] = ("_mtp_commit_staging_graphs",)
+
+    def _release_captured_mtp_graphs(self) -> None:
+        """Reset and drop the MTP graphs captured with `torch.cuda.graph`."""
+        for name in self._MTP_CAPTURED_GRAPH_DICTS:
+            graphs = getattr(self, name, None) or {}
+            for entry in graphs.values():
+                (entry[0] if isinstance(entry, tuple) else entry).reset()
+            graphs.clear()
+
+    def _clear_mtp_staging_graphs(self) -> None:
+        """Drop the captured input-staging graphs, before CUDA-graph warmup (re)captures them:
+        a resumed engine may have reallocated the buffers they read."""
+        staging_graphs = getattr(self, "_mtp_commit_staging_graphs", None)
+        if staging_graphs:
+            staging_graphs.clear()
+
+    def _stage_mtp_commit_step_inputs(
+        self, active_request_count: int, padded_count: int, token_row_indices: Optional[Tensor]
+    ) -> None:
+        """Publish this step's active request count and token-row map for the input staging.
+
+        `token_row_indices` None means the main forward's rows are in request order; the
+        identity map is then one row longer than the fused forward's rows, so it never clamps a
+        row the staging reads.
+        """
+        if getattr(self, "_mtp_commit_counts", None) is None:
+            # An eager fixed-shape forward on a controller that captured no fused graph.
+            self._alloc_mtp_commit_staging_state(padded_count)
+        if token_row_indices is None:
+            map_len = padded_count * (self.num_speculative_tokens + 1) + 1
+            token_row_indices = self._mtp_token_row_identity[:map_len]
+        map_len = token_row_indices.numel()
+        # Async scheduling's map of an uncompacted forward is a prefix of its own identity rows.
+        forward_identity = getattr(self, "_async_sched_mtp_token_row_indices", None)
+        is_identity = token_row_indices.data_ptr() == self._mtp_token_row_identity.data_ptr() or (
+            forward_identity is not None
+            and token_row_indices.data_ptr() == forward_identity.data_ptr()
+        )
+        if not (is_identity and map_len <= self._mtp_token_row_map_identity_len):
+            self._mtp_token_row_map_buf[:map_len].copy_(token_row_indices)
+            self._mtp_token_row_map_identity_len = map_len if is_identity else 0
+        counts = self._mtp_commit_counts_pinned[self._mtp_commit_counts_slot]
+        self._mtp_commit_counts_slot ^= 1
+        counts[0] = active_request_count
+        counts[1] = map_len
+        self._mtp_commit_counts.copy_(counts, non_blocking=True)
+
+    def _mtp_stage_fixed_inputs(
+        self, context, hidden_states: Tensor, padded_count: int, gather_hidden: bool
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Write the fixed-shape fused forward's inputs into its static input buffers.
+
+        Request r accepted a_r drafts: its slot j < a_r pairs the main hidden of its row j with
+        the input token of row j + 1, its slot a_r (the draft-0 row) pairs the last accepted main
+        hidden with the newly sampled token, and its later slots (and every slot of a padding
+        request) are zero. Rows are read through the token-row map (async compaction leaves the
+        hidden states and input tokens in the main forward's row order). The active request
+        count and the map length come from `_mtp_commit_counts`, so the ops depend on the step
+        only through tensors at fixed addresses and one capture per (padded_count, main token
+        rows) serves every step.
+
+        Args:
+            hidden_states (Tensor): The main forward's decoder hidden states, this rank's shard
+                when `gather_hidden`, else every row.
+            padded_count (int): Request slots of the forward.
+            gather_hidden (bool): All-gather `hidden_states` over the sequence-parallel group
+                first.
+
+        Returns:
+            (hidden_states, next_token_ids, position_ids, draft_rows): the inputs it wrote (see
+            `_mtp_commit_graph_inputs`).
+        """
+        num_slots = self.num_speculative_tokens + 1
+        rows = self._mtp_commit_row_indices(padded_count)
+        request = torch.div(rows, num_slots, rounding_mode="floor")
+        accepted = self._accepted_token_counts_per_request[:padded_count].to(torch.int64)
+        draft_slot = (rows - request * num_slots) == accepted[request]
+        active = self._mtp_commit_counts[0]
+        last_map_row = self._mtp_commit_counts[1] - 1
+        token_row_map = self._mtp_token_row_map_buf
+        # Padded rows past the map are clamped here and zeroed below.
+        hidden_rows = token_row_map[torch.minimum(rows, last_map_row)]
+        token_rows = token_row_map[torch.minimum(rows + 1, last_map_row)]
+        # The draft-0 row takes depth 0's inputs: the last accepted main hidden (already in the
+        # main forward's row order) and the newly sampled base token.
+        last_accepted = self._last_accepted_seq_indices_buf[:padded_count][request]
+        hidden_rows = torch.where(draft_slot, last_accepted, hidden_rows)
+        if gather_hidden:
+            hidden_states = gather_from_sequence_parallel_region(
+                hidden_states, group=self.inference_wrapped_model.tp_group
+            )
+        # Gather straight into the forward's static inputs, so its replay copies nothing.
+        inputs = self._mtp_commit_graph_inputs(padded_count)
+        hidden, token_ids, _, draft_rows = inputs
+        first_row = 0
+        if self._sp_enabled:
+            # This rank's shard of the rows, the one `scatter_to_sequence_parallel_region` keeps.
+            first_row = get_pg_rank(self.inference_wrapped_model.tp_group) * hidden.shape[0]
+            hidden_rows = hidden_rows[first_row : first_row + hidden.shape[0]]
+        torch.index_select(
+            hidden_states, 0, hidden_rows.clamp(min=0, max=hidden_states.shape[0] - 1), out=hidden
+        )
+        input_ids = context.gpu_view.token_to_input_ids
+        input_tokens = input_ids.index_select(0, token_rows.clamp(max=input_ids.shape[0] - 1))
+        sampled = self._sampled_tokens_cuda[:padded_count][request].to(input_tokens.dtype)
+        # Rows past the real requests read padding (or clamped) main-forward rows: zero them.
+        real_rows = active * num_slots
+        padding_row = rows >= real_rows
+        token_ids[0].copy_(
+            torch.where(draft_slot, sampled, input_tokens).masked_fill_(padding_row, 0)
+        )
+        hidden.masked_fill_(padding_row[first_row : first_row + hidden.shape[0]].view(-1, 1, 1), 0)
+        # Each request's draft-0 row; padding requests point at their first (dummy) row.
+        first_slots = self._mtp_commit_row_indices_buf[: padded_count * num_slots : num_slots]
+        torch.add(first_slots, accepted.clamp(min=0, max=num_slots - 1), out=draft_rows)
+        padding_request = torch.div(first_slots, num_slots, rounding_mode="floor") >= active
+        draft_rows.copy_(torch.where(padding_request, first_slots, draft_rows))
+        # Point the real token count at the forward's rows whatever the dispatcher: besides the
+        # NVLS routing mask, it bounds the padding rows zeroed ahead of FP8/FP4 GEMMs, which
+        # would otherwise carry stale attention output into the projection's amax.
+        context.gpu_view.real_token_count.copy_(real_rows.view(1))
+        return inputs
+
+    def _mtp_commit_staging_graph_key(self, context, padded_count: int) -> Optional[tuple]:
+        """Key of the input-staging graph of this step's fixed-shape fused forward, or None.
+
+        Graphed only when the main forward's decoder hidden states live in the block-scope
+        CUDA-graph buffer (a fixed address); the key adds its row count to the padded request
+        count. The rows come from the main forward's padded batch dimensions, which MTP forwards
+        leave alone (they republish `padded_active_token_count`, as warmup's do before the
+        capture).
+        """
+        if (
+            self._mtp_commit_counts is None
+            or context.inference_cuda_graph_scope != InferenceCudaGraphScope.block
+            or context.mtp_decoder_hidden_states is None
+        ):
+            return None
+        local_token_count = context.padded_batch_dimensions.token_count
+        if self._sp_enabled:
+            local_token_count //= self._tp_size
+        return (padded_count, local_token_count)
+
+    def _mtp_capture_commit_staging(self, context, padded_count: int) -> None:
+        """Capture the input staging of the fixed-shape fused forward over `padded_count` slots.
+
+        Called by CUDA-graph warmup right after the main forward of a decode-only batch
+        dimension, so the decoder hidden states and the main token rows are that batch
+        dimension's. The staging runs eagerly once (which also stages its own warmup inputs),
+        then is captured. Every rank of the tensor-parallel group captures it in the same step:
+        under sequence parallelism it holds the hidden-state all-gather.
+        """
+        key = self._mtp_commit_staging_graph_key(context, padded_count)
+        if key is None or key in self._mtp_commit_staging_graphs:
+            if key is None:
+                self._warn_eager_mtp_staging("input staging capture", padded_count)
+            return
+        hidden_states = context.mtp_decoder_hidden_states[: key[1]]
+        self._stage_mtp_commit_step_inputs(padded_count, padded_count, None)
+        self._mtp_stage_fixed_inputs(context, hidden_states, padded_count, self._sp_enabled)
+        # A private pool shared only by the staging graphs, which replay one at a time: their
+        # scratch never aliases another graph's outputs.
+        if self._mtp_commit_staging_pool is None:
+            self._mtp_commit_staging_pool = torch.cuda.graph_pool_handle()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(
+            graph, pool=self._mtp_commit_staging_pool, capture_error_mode="thread_local"
+        ):
+            self._mtp_stage_fixed_inputs(context, hidden_states, padded_count, self._sp_enabled)
+        self._mtp_commit_staging_graphs[key] = (graph, hidden_states.data_ptr())
+        _MTP_GRAPH_OWNERS.add(self)
 
     @staticmethod
     def _mtp_draft_graph_key(prefix: str, padded_count: int, depth: Optional[int]) -> tuple:
@@ -828,6 +1084,7 @@ class MTPControllerMixin:
         base_position,
         token_row_indices: Optional[Tensor] = None,
         graphed: bool = True,
+        hidden_is_local: bool = False,
     ) -> Tuple[Tensor, Tensor]:
         """Fused commit + draft-0 MTP forward of a decode-only step, in the fixed-shape layout.
 
@@ -848,53 +1105,41 @@ class MTPControllerMixin:
         `_mtp_fused_forward_varlen`); None means the two orders agree. The gathers read through
         it on the GPU before the forward, so it stays sync-free and leaves the shape unchanged.
 
+        The input staging (`_mtp_stage_fixed_inputs`) replays as one CUDA graph when warmup
+        captured it for this step's shape (`_mtp_capture_commit_staging`), with the
+        sequence-parallel all-gather of the hidden states inside it when `hidden_is_local`.
+
         Returns:
             (Tensor, Tensor): the draft-0 rows' MTP hidden states ([padded_count, 1, H], this
             rank's shard under SP) and logits ([padded_count, 1, vocab]).
         """
-        num_slots = self.num_speculative_tokens + 1
-        real_rows = active_request_count * num_slots
-        rows = self._mtp_commit_row_indices(padded_count)
-        request = torch.div(rows, num_slots, rounding_mode="floor")
-        accepted = self._accepted_token_counts_per_request[:padded_count].to(torch.int64)
-        draft_slot = (rows - request * num_slots) == accepted[request]
-        hidden_rows = rows
-        token_rows = rows + 1
-        if token_row_indices is not None:
-            # Async compaction leaves the hidden states and input tokens in the pending forward's
-            # row order; read them through the same row map as verification. Padded rows past
-            # the map are clamped here and zeroed below.
-            last = token_row_indices.shape[0] - 1
-            hidden_rows = token_row_indices[hidden_rows.clamp(max=last)]
-            token_rows = token_row_indices[token_rows.clamp(max=last)]
-        # The draft-0 row takes depth 0's inputs: the last accepted main hidden (already in the
-        # pending forward's row order) and the newly sampled base token.
-        last_accepted = self._last_accepted_seq_indices_buf[:padded_count][request]
-        hidden_rows = torch.where(draft_slot, last_accepted, hidden_rows)
-        # Gather straight into the forward's static inputs, so a replay copies nothing.
-        hidden, token_ids, position_ids, draft_rows = self._mtp_commit_graph_inputs(padded_count)
-        first_row = 0
-        if self._sp_enabled:
-            # This rank's shard of the rows, the one `scatter_to_sequence_parallel_region` keeps.
-            first_row = get_pg_rank(self.inference_wrapped_model.tp_group) * hidden.shape[0]
-            hidden_rows = hidden_rows[first_row : first_row + hidden.shape[0]]
-        torch.index_select(
-            gathered_hidden,
-            0,
-            hidden_rows.clamp(min=0, max=gathered_hidden.shape[0] - 1),
-            out=hidden,
-        )
-        input_ids = context.gpu_view.token_to_input_ids
-        input_tokens = input_ids.index_select(0, token_rows.clamp(max=input_ids.shape[0] - 1))
-        sampled = self._sampled_tokens_cuda[:padded_count][request].to(input_tokens.dtype)
-        token_ids[0].copy_(torch.where(draft_slot, sampled, input_tokens))
-        # Rows past the real requests read padding (or clamped) main-forward rows.
-        hidden[max(real_rows - first_row, 0) :] = 0
-        token_ids[0, real_rows:] = 0
-        # Each request's draft-0 row; padding requests point at their first (dummy) row.
-        first_slots = self._mtp_commit_row_indices_buf[: padded_count * num_slots : num_slots]
-        torch.add(first_slots, accepted.clamp(min=0, max=num_slots - 1), out=draft_rows)
-        draft_rows[active_request_count:] = first_slots[active_request_count:]
+        self._stage_mtp_commit_step_inputs(active_request_count, padded_count, token_row_indices)
+        gather_hidden = hidden_is_local and self._sp_enabled
+        key = self._mtp_commit_staging_graph_key(context, padded_count) if graphed else None
+        staging = self._mtp_commit_staging_graphs.get(key) if key is not None else None
+        if (
+            staging is not None
+            and gather_hidden == self._sp_enabled
+            and staging[1] == gathered_hidden.data_ptr()
+            and gathered_hidden.shape[0] == key[1]
+        ):
+            staging[0].replay()
+            inputs = self._mtp_commit_graph_inputs(padded_count)
+        else:
+            if key is not None:
+                # A graphed step whose staging should have been captured.
+                self._warn_eager_mtp_staging(
+                    "input staging",
+                    (
+                        key,
+                        staging is not None and staging[1] == gathered_hidden.data_ptr(),
+                        tuple(gathered_hidden.shape),
+                        sorted(self._mtp_commit_staging_graphs)[:8],
+                    ),
+                )
+            inputs = self._mtp_stage_fixed_inputs(
+                context, gathered_hidden, padded_count, gather_hidden
+            )
 
         # Same rule as the varlen layout: drop the carried boundary hidden only when no chunked
         # request is in flight. The scheduler can hold a chunked request out of a step while
@@ -909,11 +1154,8 @@ class MTPControllerMixin:
             base_positions=base_position,
             block_table_src=context.request_to_kv_block_ids[active_slice],
         )
-        # Point the real token count at the forward's rows whatever the dispatcher: besides the
-        # NVLS routing mask, it bounds the padding rows zeroed ahead of FP8/FP4 GEMMs, which
-        # would otherwise carry stale attention output into the projection's amax.
-        context.gpu_view.real_token_count.fill_(real_rows)
 
+        hidden, token_ids, position_ids, draft_rows = inputs
         mtp_hidden, mtp_logits = unwrapped_model.compute_mtp_single_step(
             hidden_states=hidden,
             next_token_ids=token_ids,
@@ -1477,13 +1719,16 @@ class MTPControllerMixin:
                     local_token_count //= self._tp_size
                 hidden_states = hidden_states[:local_token_count]
 
-            # When SP is active the decoder output is in scattered format
-            # [S/TP, B, H], but _last_accepted_seq_indices are indices into
-            # the full (gathered) sequence.
-            if self._sp_enabled:
-                hidden_states = gather_from_sequence_parallel_region(
-                    hidden_states, group=self.inference_wrapped_model.tp_group
-                )
+        # When SP is active the decoder output is in scattered format [S/TP, B, H], but
+        # _last_accepted_seq_indices are indices into the full (gathered) sequence. The
+        # fixed-shape fused forward gathers inside its input staging (one CUDA graph on graphed
+        # decode steps); every other consumer gathers here.
+        mtp_fixed_layout = mtp_kv_cache_on and self._mtp_fixed_layout_this_step(context)
+        local_hidden_states = hidden_states if has_mtp else None
+        if has_mtp and self._sp_enabled and not mtp_fixed_layout:
+            hidden_states = gather_from_sequence_parallel_region(
+                hidden_states, group=self.inference_wrapped_model.tp_group
+            )
 
         if base_position is None:
             # Legacy scheduling derives positions from post-rewind CPU state.
@@ -1550,16 +1795,17 @@ class MTPControllerMixin:
                     context.padded_active_token_count + int(context.num_prefill_requests > 0),
                 ),
             )
-            if self._mtp_fixed_layout_this_step(context):
+            if mtp_fixed_layout:
                 assert num_mtp_draft_requests == active_request_count
                 fused_hidden, fused_logits = self._mtp_fused_forward_fixed(
                     context,
                     unwrapped_model,
-                    hidden_states,
+                    local_hidden_states,
                     active_request_count=active_request_count,
                     padded_count=padded_count,
                     base_position=base_position,
                     token_row_indices=token_row_indices,
+                    hidden_is_local=True,
                 )
             else:
                 fused_hidden, fused_logits = self._mtp_fused_forward_varlen(

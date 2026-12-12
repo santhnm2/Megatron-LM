@@ -4415,9 +4415,10 @@ class TestTextGenerationController(TextGenerationControllerTestBase):
 
         gathered_inputs = []
 
-        def mock_gather(local_hidden, group=None):
+        def mock_gather(tensors, group, config):
+            (local_hidden,) = tensors
             gathered_inputs.append(local_hidden.clone())
-            return torch.cat((local_hidden, local_hidden), dim=0)
+            return (torch.cat((local_hidden, local_hidden), dim=0),)
 
         model = controller._unwrapped_model
         model.compute_mtp_single_step = mock.MagicMock(
@@ -4433,7 +4434,9 @@ class TestTextGenerationController(TextGenerationControllerTestBase):
         # The serial MTP path lives in the MTP mixin, so patch the SP collectives there.
         mtp_module = "megatron.core.inference.text_generation_controllers.mtp_controller_mixin"
         with (
-            mock.patch(f"{mtp_module}.gather_from_sequence_parallel_region", mock_gather),
+            mock.patch(
+                f"{mtp_module}.inference_gather_from_sequence_parallel_region", mock_gather
+            ),
             mock.patch(
                 f"{mtp_module}.scatter_to_sequence_parallel_region",
                 side_effect=lambda hidden, group=None: hidden[:1],

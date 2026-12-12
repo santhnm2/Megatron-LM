@@ -595,8 +595,14 @@ class ShortcutMoEBlock(MegatronModule):
             return tp_ranks <= set(torch.distributed.get_process_group_ranks(tp_ep_group))
 
         compute_linear = shared_fc2 = None
-        tp_ep_group = dispatcher.tp_ep_group
-        if self.is_mtp_layer or dispatcher.tp_size * dispatcher.ep_size == 1:
+        # Dispatchers without a tp_ep group (no AllGather-V / ReduceScatter-V) keep the
+        # separate collectives.
+        tp_ep_group = getattr(dispatcher, "tp_ep_group", None)
+        if (
+            self.is_mtp_layer
+            or tp_ep_group is None
+            or dispatcher.tp_size * dispatcher.ep_size == 1
+        ):
             return compute_linear, shared_fc2
         if self.fused_shortcut_read and isinstance(self.compute_layer, MambaLayer):
             consumers = self.compute_layer.seam_read_consumers()

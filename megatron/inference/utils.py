@@ -292,6 +292,12 @@ def get_model_for_inference(
             for key in _checkpoint_tensor_keys(state_dict)
         }
         _warn_on_unloaded_checkpoint_tensors(args, checkpoint, requested_keys, checkpoint_group)
+    # The load templates reference every loaded parameter. Drop them before the weights are
+    # converted below: otherwise each replaced weight stays alive until this function returns,
+    # so the conversion holds both copies at once and, after the old copies are freed, leaves
+    # them cached in the PyTorch allocator, where driver-level allocations (e.g. the VMM pool
+    # for disaggregated transfer buffers) cannot use them.
+    requested_state_dicts.clear()
 
     # No virtual PP.
     assert len(model) == 1, "Above condition should have caught this"

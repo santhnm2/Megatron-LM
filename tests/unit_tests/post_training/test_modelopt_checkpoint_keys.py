@@ -121,3 +121,52 @@ def test_metadata_is_read_with_the_load_strategy():
             sharded_strategy=strategy,
         )
     read.assert_called_once_with("/selected/iter_5", strategy)
+
+
+def test_prefixed_load_templates_do_not_keep_replaced_weights_alive():
+    """The conversion after a prefixed load must be able to free each weight it replaces.
+
+    The prefix modifier retains the load templates for the unloaded-tensor diagnostics, and
+    they reference every loaded parameter. Kept until the model is returned, they held each
+    converted weight's old copy alive for the whole conversion (a full second copy of the
+    converted weights, left in the PyTorch caching allocator afterwards).
+    """
+    import weakref
+
+    from megatron.inference import utils
+
+    model = torch.nn.Linear(4, 4, bias=False)
+    weight_ref = weakref.ref(model.weight)
+    pg = SimpleNamespace(tp=None, pp=None, dp_cp=None, dp=None, expt_dp=None)
+    run_config = SimpleNamespace(
+        model=SimpleNamespace(transformations=None),
+        checkpoint=SimpleNamespace(load="/ckpt", exit_on_missing_checkpoint=False),
+        tokenizer=None,
+    )
+    args = SimpleNamespace(
+        checkpoint_model_prefix="language_model.", inference_ckpt_non_strict=False
+    )
+    builder = SimpleNamespace(build_distributed_models=lambda **kwargs: [model])
+
+    def load_checkpoint(ddp_model, model_sharded_state_dict_modifier, **kwargs):
+        model_sharded_state_dict_modifier(
+            {"weight": ShardedTensor.from_rank_offsets("weight", ddp_model[0].weight)}
+        )
+
+    def convert(converted_model, _):
+        # Replace the weight the way quantize_model_to_mxfp8 does; the old one must be freed.
+        del converted_model._parameters["weight"]
+        converted_model.weight = torch.zeros(4, 4)
+        assert weight_ref() is None, "the load templates still reference the replaced weight"
+
+    with (
+        patch.object(utils, "get_args", return_value=args),
+        patch.object(utils, "get_run_config", return_value=run_config),
+        patch.object(utils, "get_model_builder", return_value=builder),
+        patch.object(utils, "load_checkpoint", side_effect=load_checkpoint),
+        patch.object(utils, "_warn_on_unloaded_checkpoint_tensors") as warn,
+        patch.object(utils, "quantize_model_weights_for_inference", side_effect=convert) as quant,
+    ):
+        assert utils.get_model_for_inference(pg_collection=pg) is model
+    quant.assert_called_once()
+    assert warn.call_args.args[2] == {"language_model.weight"}

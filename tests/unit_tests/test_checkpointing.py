@@ -635,6 +635,86 @@ def test_check_checkpoint_args_rejects_wide_residual_mismatch(run_config):
         check_checkpoint_args(checkpoint_args)
 
 
+_SAVED_WIDE_RESIDUAL = {
+    'num_streams': 3,
+    'streamwise_sigmoid_init_scale': 0.01,
+    'learned_retention': True,
+    'retention_init': 0.999,
+    'retention_max_forget': 0.1,
+}
+_DIFFERENT_WIDE_RESIDUAL = {
+    'num_streams': 4,
+    'streamwise_sigmoid_init_scale': 0.02,
+    'learned_retention': False,
+    'retention_init': 0.998,
+    'retention_max_forget': 0.2,
+}
+
+
+@pytest.mark.parametrize("layout", ["bridge", "native", "legacy_args"])
+@pytest.mark.parametrize("mismatch", [None, *_SAVED_WIDE_RESIDUAL])
+def test_check_checkpoint_args_reads_saved_wide_residual(run_config, layout, mismatch):
+    """Wide-residual settings are read from every saved layout and must match the run.
+
+    ``bridge``: Megatron Bridge run config, transformer fields (and the nested
+    ``wide_residual`` section) directly under ``model``, no checkpoint args.
+    ``native``: ``model.transformer.wide_residual``. ``legacy_args``: flat
+    ``wide_residual_*`` checkpoint args without a saved run config.
+    """
+    run_config.model = GPTModelConfig(
+        transformer=TransformerConfig(
+            num_layers=2,
+            hidden_size=128,
+            num_attention_heads=4,
+            wide_residual=WideResidualConfig(**_SAVED_WIDE_RESIDUAL),
+        ),
+        seq_length=16,
+        position_embedding_type='rope',
+    )
+    args = SimpleNamespace(
+        vocab_file=None,
+        use_dist_ckpt=True,
+        phase_transition_iterations=None,
+        add_position_embedding=False,
+    )
+    saved_wide_residual = dict(_SAVED_WIDE_RESIDUAL)
+    if mismatch is not None:
+        saved_wide_residual[mismatch] = _DIFFERENT_WIDE_RESIDUAL[mismatch]
+
+    checkpoint_args, saved = None, None
+    if layout == 'legacy_args':
+        checkpoint_args = SimpleNamespace(
+            num_layers=2,
+            hidden_size=128,
+            num_attention_heads=4,
+            add_position_embedding=False,
+            **{f'wide_residual_{k}': v for k, v in saved_wide_residual.items()},
+        )
+    else:
+        saved = run_config.to_dict()
+        transformer = saved['model'].pop('transformer')
+        transformer['wide_residual'] = {
+            '_target_': 'megatron.core.transformer.transformer_config.WideResidualConfig',
+            **saved_wide_residual,
+        }
+        if layout == 'bridge':
+            saved['model'].update(transformer)
+        else:
+            saved['model']['transformer'] = transformer
+
+    with (
+        mock.patch('megatron.training.checkpointing.get_args', return_value=args),
+        mock.patch('megatron.training.checkpointing.get_checkpoint_version', return_value=3.0),
+    ):
+        if mismatch is None:
+            check_checkpoint_args(checkpoint_args, checkpoint_config=saved)
+        else:
+            with pytest.raises(
+                AssertionError, match=f'wide_residual_{mismatch} value from checkpoint'
+            ):
+                check_checkpoint_args(checkpoint_args, checkpoint_config=saved)
+
+
 @pytest.mark.parametrize("model_cls", [GPTModelConfig, BertModelConfig, MimoBuildConfig])
 @pytest.mark.parametrize("flat_model", [False, True], ids=["native", "bridge"])
 @pytest.mark.parametrize("has_checkpoint_args", [False, True])

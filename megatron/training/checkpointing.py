@@ -195,6 +195,10 @@ def _checkpoint_model_arg(model_config, arg_name):
     if arg_name.startswith("wide_residual_"):
         wide_residual = transformer.get("wide_residual", _MISSING_CONFIG_VALUE)
         if wide_residual is _MISSING_CONFIG_VALUE:
+            # Megatron Bridge stores transformer fields, including the nested
+            # wide_residual section, directly under model.
+            wide_residual = model_config.get("wide_residual", _MISSING_CONFIG_VALUE)
+        if wide_residual is _MISSING_CONFIG_VALUE:
             return wide_residual
         if wide_residual is None:
             return dict(_WIDE_RESIDUAL_ARG_DEFAULTS)[arg_name]

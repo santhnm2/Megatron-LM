@@ -29,6 +29,9 @@ from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     warn_global_process_group_fallback,
 )
+from megatron.core.tensor_parallel.inference_layers import (
+    inference_all_gather_from_tensor_model_parallel_region,
+)
 from megatron.core.tensor_parallel.mappings import all_gather_last_dim_from_tensor_parallel_region
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import (
@@ -2257,9 +2260,16 @@ class SelfAttention(Attention):
             # 4. Further index into query to get only the q_heads that this rank is
             #    responsible for (e.g., q1).
             # The block of code below performs steps 1 and 2.
-            mixed_qkv = all_gather_last_dim_from_tensor_parallel_region(
-                mixed_qkv, group=self.pg_collection.tp
-            )
+            if InferenceMode.is_active():
+                # The NVLS all-gather, with NCCL as its fallback. It reuses the symmetric
+                # buffer that linear_qkv's input all-gather filled, so it barriers first.
+                mixed_qkv = inference_all_gather_from_tensor_model_parallel_region(
+                    mixed_qkv, self.pg_collection.tp, self.config, barrier_before=True
+                )
+            else:
+                mixed_qkv = all_gather_last_dim_from_tensor_parallel_region(
+                    mixed_qkv, group=self.pg_collection.tp
+                )
             idx = get_pg_rank(self.pg_collection.tp) // (
                 self.world_size // self.config.num_query_groups
             )

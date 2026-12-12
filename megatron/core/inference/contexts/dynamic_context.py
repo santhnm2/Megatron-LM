@@ -753,6 +753,19 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             buffer_width = model_config.hidden_size * max(
                 local_shards, 2 if model_config.mtp_num_layers else 1
             )
+            if (
+                not model_config.multi_latent_attention
+                and model_config.num_query_groups is not None
+                and model_config.num_query_groups < tp_size
+            ):
+                # With fewer KV groups than TP ranks, attention gathers every rank's QKV
+                # columns: its query (and gate) heads plus one key and one value head each.
+                query_heads = model_config.num_attention_heads * (
+                    2 if model_config.attention_output_gate else 1
+                )
+                buffer_width = max(
+                    buffer_width, (query_heads + 2 * tp_size) * model_config.kv_channels
+                )
             nbytes = self.max_tokens * buffer_width * model_config.params_dtype.itemsize
             SymmetricMemoryManager.get_buffer(
                 "tp",

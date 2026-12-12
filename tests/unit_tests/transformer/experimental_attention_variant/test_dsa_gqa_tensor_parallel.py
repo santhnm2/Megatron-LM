@@ -40,7 +40,7 @@ from megatron.core.inference.text_generation_controllers.text_generation_control
     TextGenerationController,
 )
 from megatron.core.models.hybrid.hybrid_model import HybridModel
-from megatron.core.tensor_parallel import inference_layers
+from megatron.core.tensor_parallel import inference_layers, mappings
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.cuda_graphs import delete_cuda_graphs
 from megatron.core.transformer.enums import InferenceCudaGraphScope
@@ -803,6 +803,41 @@ def _count_gemms(monkeypatch):
         assert hasattr(module, "general_gemm"), module.__name__
         count(module, "general_gemm", "te_quantized", quantized_only=True)
     return calls
+
+
+def test_sequence_parallel_all_gathers_use_nvls(monkeypatch):
+    """With NVLS available, every all-gather of a sequence-parallel layout's inference forwards is
+    a multimem all-gather, eagerly and in CUDA graphs. That includes the two a DSA layer adds:
+    the gather of the one KV group's QKV columns (fewer KV groups than TP ranks) and the indexer's
+    input gather. None falls back to NCCL. The layouts above check the outputs against TP1."""
+    _skip_without_backend("flashinfer")
+    layout = Layout(tp=2, sequence_parallel=True, moe=True, etp=2)
+    if Utils.world_size % layout.tp:
+        pytest.skip(f"{Utils.world_size} ranks do not split into the layout")
+    Utils.initialize_model_parallel(layout.tp, 1, expert_tensor_parallel_size=layout.etp)
+    model_parallel_cuda_manual_seed(
+        123, inference_rng_tracker=True, use_cudagraphable_rng=False, force_reset_rng=True
+    )
+    torch.manual_seed(123)
+    config = _config(layout, cuda_graphs=True)
+    model = _model(config)
+    calls = {"nccl": 0, "multimem": 0}
+
+    def count(module, name, key):
+        original = getattr(module, name)
+
+        def counted(*args, **kwargs):
+            calls[key] += 1
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, counted)
+
+    count(mappings, "dist_all_gather_func", "nccl")
+    count(inference_layers, "multimem_all_gather", "multimem")
+    _serve(model, config, _prompts(), "flashinfer", True, layout)
+    del model
+    Utils.destroy_model_parallel()
+    assert calls["multimem"] > 0 and calls["nccl"] == 0, calls
 
 
 def test_training_rejects_sequence_parallelism():

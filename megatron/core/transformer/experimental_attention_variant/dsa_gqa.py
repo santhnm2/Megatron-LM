@@ -19,6 +19,7 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.inference_layers import (
     _flashinfer_rms_norm,
     _flashinfer_rms_norm_eligible,
+    inference_gather_from_sequence_parallel_region,
 )
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.transformer.attention import SelfAttention
@@ -482,6 +483,15 @@ class SimplifiedDSGQAIndexer(MegatronModule):
             hidden_states = gather_from_sequence_parallel_region(
                 hidden_states, group=self.pg_collection.tp
             )
+        return self._project_qk(hidden_states, use_rope, packed_seq_params)
+
+    def _project_qk(
+        self,
+        hidden_states: torch.Tensor,
+        use_rope: bool,
+        packed_seq_params: Optional[PackedSeqParams] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Project full-sequence (gathered) hidden states to the indexer's Q and K."""
         seqlen, batch_size, _ = hidden_states.shape
         # Matches the construction context above: high-precision parameters would still be
         # multiplied in FP8 inside an enclosing autocast.
@@ -528,7 +538,14 @@ class SimplifiedDSGQAIndexer(MegatronModule):
         self, hidden_states: torch.Tensor, use_rope: bool, inference_context
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Project dynamic tokens to indexer Q/K with absolute-position RoPE."""
-        q, k = self.forward_qk(hidden_states, use_rope=False)
+        if self.config.sequence_parallel and self.pg_collection.tp.size() > 1:
+            # Gather over NVLS like the layer's other sequence-parallel gathers (NCCL when
+            # ineligible). Q and K are projected from the gathered rows right here, before the
+            # next TP collective reuses the symmetric buffer that holds them.
+            (hidden_states,) = inference_gather_from_sequence_parallel_region(
+                (hidden_states,), self.pg_collection.tp, self.config
+            )
+        q, k = self._project_qk(hidden_states, use_rope=False)
         if not use_rope:
             return q, k
         return self._apply_rope_dynamic(q, inference_context), self._apply_rope_dynamic(

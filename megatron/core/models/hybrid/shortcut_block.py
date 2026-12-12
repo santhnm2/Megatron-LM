@@ -598,11 +598,7 @@ class ShortcutMoEBlock(MegatronModule):
         # Dispatchers without a tp_ep group (no AllGather-V / ReduceScatter-V) keep the
         # separate collectives.
         tp_ep_group = getattr(dispatcher, "tp_ep_group", None)
-        if (
-            self.is_mtp_layer
-            or tp_ep_group is None
-            or dispatcher.tp_size * dispatcher.ep_size == 1
-        ):
+        if self.is_mtp_layer or tp_ep_group is None or dispatcher.tp_size * dispatcher.ep_size == 1:
             return compute_linear, shared_fc2
         if self.fused_shortcut_read and isinstance(self.compute_layer, MambaLayer):
             consumers = self.compute_layer.seam_read_consumers()

@@ -40,7 +40,9 @@ from megatron.core.inference.text_generation_controllers.text_generation_control
     TextGenerationController,
 )
 from megatron.core.models.hybrid.hybrid_model import HybridModel
-from megatron.core.tensor_parallel import inference_layers, mappings
+from megatron.core.tensor_parallel import inference_layers
+from megatron.core.tensor_parallel import layers as tensor_parallel_layers
+from megatron.core.tensor_parallel import mappings
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.cuda_graphs import delete_cuda_graphs
 from megatron.core.transformer.enums import InferenceCudaGraphScope
@@ -805,13 +807,16 @@ def _count_gemms(monkeypatch):
     return calls
 
 
-def test_sequence_parallel_all_gathers_use_nvls(monkeypatch):
+@pytest.mark.parametrize("mtp", [False, True], ids=["no_mtp", "mtp"])
+def test_sequence_parallel_all_gathers_use_nvls(monkeypatch, mtp):
     """With NVLS available, every all-gather of a sequence-parallel layout's inference forwards is
     a multimem all-gather, eagerly and in CUDA graphs. That includes the two a DSA layer adds:
     the gather of the one KV group's QKV columns (fewer KV groups than TP ranks) and the indexer's
-    input gather. None falls back to NCCL. The layouts above check the outputs against TP1."""
+    input gather, the output layer's input gather, and with MTP the gathers of the decoder hidden
+    states for the MTP forwards and of the MTP hidden states for its logits. None falls back to
+    NCCL. The layouts above check the outputs against TP1."""
     _skip_without_backend("flashinfer")
-    layout = Layout(tp=2, sequence_parallel=True, moe=True, etp=2)
+    layout = Layout(tp=2, sequence_parallel=True, moe=True, etp=2, mtp=mtp, accept_drafts=mtp)
     if Utils.world_size % layout.tp:
         pytest.skip(f"{Utils.world_size} ranks do not split into the layout")
     Utils.initialize_model_parallel(layout.tp, 1, expert_tensor_parallel_size=layout.etp)
@@ -833,6 +838,7 @@ def test_sequence_parallel_all_gathers_use_nvls(monkeypatch):
         monkeypatch.setattr(module, name, counted)
 
     count(mappings, "dist_all_gather_func", "nccl")
+    count(tensor_parallel_layers, "dist_all_gather_func", "nccl")
     count(inference_layers, "multimem_all_gather", "multimem")
     _serve(model, config, _prompts(), "flashinfer", True, layout)
     del model

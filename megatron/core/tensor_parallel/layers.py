@@ -1404,6 +1404,22 @@ class ColumnParallelLinear(torch.nn.Module):
 
         # Matrix multiply.
         allreduce_dgrad = False if self.explicit_expert_comm else self.allreduce_dgrad
+        sequence_parallel = False if self.explicit_expert_comm else self.sequence_parallel
+        if (
+            sequence_parallel
+            and self.use_inference_optimized_all_gather
+            and InferenceMode.is_active()
+        ):
+            # Deferred to avoid circular import: inference_layers → TE → layers.
+            from .inference_layers import inference_gather_from_sequence_parallel_region
+
+            # Gather the input over NVLS when eligible. The GEMM reads it before the output
+            # all-gather, which then follows this one on the symmetric buffer and barriers.
+            (input_parallel,) = inference_gather_from_sequence_parallel_region(
+                (input_parallel,), self.tp_group, self.config
+            )
+            sequence_parallel = False
+            inference_tp_ag_barrier = True
 
         if self.config._cpu_offloading_context is not None:
             if self.config._cpu_offloading_context.inside_context is True:
@@ -1420,7 +1436,7 @@ class ColumnParallelLinear(torch.nn.Module):
             bias=bias,
             gradient_accumulation_fusion=self.gradient_accumulation_fusion,
             allreduce_dgrad=allreduce_dgrad,
-            sequence_parallel=False if self.explicit_expert_comm else self.sequence_parallel,
+            sequence_parallel=sequence_parallel,
             grad_output_buffer=(
                 self.grad_output_buffer if self.config.defer_embedding_wgrad_compute else None
             ),

@@ -29,10 +29,10 @@ from megatron.core.inference.communication_utils import broadcast_from_last_pipe
 from megatron.core.inference.text_generation_controllers.mtp_utils_triton import HAVE_TRITON
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.parallel_state import TeardownStage, register_model_parallel_teardown
-from megatron.core.tensor_parallel.mappings import (
-    gather_from_sequence_parallel_region,
-    scatter_to_sequence_parallel_region,
+from megatron.core.tensor_parallel.inference_layers import (
+    inference_gather_from_sequence_parallel_region,
 )
+from megatron.core.tensor_parallel.mappings import scatter_to_sequence_parallel_region
 from megatron.core.transformer.enums import InferenceCudaGraphScope
 from megatron.core.transformer.moe.token_dispatcher_inference import NVLSAllGatherVDispatcher
 from megatron.core.utils import (
@@ -842,8 +842,10 @@ class MTPControllerMixin:
         last_accepted = self._last_accepted_seq_indices_buf[:padded_count][request]
         hidden_rows = torch.where(draft_slot, last_accepted, hidden_rows)
         if gather_hidden:
-            hidden_states = gather_from_sequence_parallel_region(
-                hidden_states, group=self.inference_wrapped_model.tp_group
+            # Over NVLS when eligible; the index_select below copies the rows out of the
+            # symmetric buffer before the MTP forward's next collective on it.
+            (hidden_states,) = inference_gather_from_sequence_parallel_region(
+                (hidden_states,), self.inference_wrapped_model.tp_group, self.model_config
             )
         # Gather straight into the forward's static inputs, so its replay copies nothing.
         inputs = self._mtp_commit_graph_inputs(padded_count)
@@ -1786,9 +1788,12 @@ class MTPControllerMixin:
         mtp_fixed_layout = mtp_kv_cache_on and self._mtp_fixed_layout_this_step(context)
         local_hidden_states = hidden_states if has_mtp else None
         if has_mtp and self._sp_enabled and not mtp_fixed_layout:
-            hidden_states = gather_from_sequence_parallel_region(
-                hidden_states, group=self.inference_wrapped_model.tp_group
+            # Over NVLS when eligible. These rows are read across later collectives (the varlen
+            # MTP forward, the draft loop), so copy them out of the symmetric buffer.
+            (hidden_states,) = inference_gather_from_sequence_parallel_region(
+                (hidden_states,), self.inference_wrapped_model.tp_group, self.model_config
             )
+            hidden_states = hidden_states.clone()
 
         if base_position is None:
             # Legacy scheduling derives positions from post-rewind CPU state.

@@ -23,10 +23,10 @@ from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     warn_global_process_group_fallback,
 )
-from megatron.core.tensor_parallel.mappings import (
-    gather_from_sequence_parallel_region,
-    scatter_to_sequence_parallel_region,
+from megatron.core.tensor_parallel.inference_layers import (
+    inference_gather_from_sequence_parallel_region,
 )
+from megatron.core.tensor_parallel.mappings import scatter_to_sequence_parallel_region
 from megatron.core.transformer.cuda_graphs import CudaGraphManager
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.multi_token_prediction import tie_word_embeddings_state_dict
@@ -523,11 +523,18 @@ class LanguageModule(MegatronModule):
         )
         if not compute_logits:
             return None, None
+        sequence_parallel = self.output_layer.sequence_parallel and get_pg_size(self.tp_group) > 1
+        head_input = mtp_hidden
+        if sequence_parallel:
+            # Gather the rows here, over NVLS when eligible, and run the output layer on them
+            # instead of letting it gather its input again. The GEMM reads the gathered rows
+            # before the logits all-gather, which barriers, reuses the symmetric buffer.
+            (head_input,) = inference_gather_from_sequence_parallel_region(
+                (mtp_hidden,), self.tp_group, self.config
+            )
         if draft_rows is not None:
-            sequence_parallel = self.config.sequence_parallel and get_pg_size(self.tp_group) > 1
-            if sequence_parallel:
-                mtp_hidden = gather_from_sequence_parallel_region(mtp_hidden, group=self.tp_group)
-            mtp_hidden = mtp_hidden.index_select(0, draft_rows)
+            head_input = head_input.index_select(0, draft_rows)
+            mtp_hidden = head_input
             if sequence_parallel:
                 mtp_hidden = scatter_to_sequence_parallel_region(mtp_hidden, group=self.tp_group)
 
@@ -537,12 +544,17 @@ class LanguageModule(MegatronModule):
 
         # Speculative decoding is inference-only, and inference consumes logits in fp32: emit
         # them so when the head can, upcast otherwise.
+        if sequence_parallel:
+            self.output_layer.sequence_parallel = False
         logits, _ = self.output_layer(
-            mtp_hidden,
+            head_input,
             weight=output_weight,
             runtime_gather_output=True,
+            inference_tp_ag_barrier=sequence_parallel,
             output_dtype=torch.float32 if self.lm_head_can_emit_fp32 else None,
         )
+        if sequence_parallel:
+            self.output_layer.sequence_parallel = True
         # MuP scaling first: a bf16 head scales in bf16, as training does, then the upcast.
         logits = self._scale_logits(logits).float()
 

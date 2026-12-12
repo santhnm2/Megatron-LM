@@ -968,7 +968,13 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         causal conv and the kernels expect, and split it into the z, VKQ, and ba groups.
         """
 
-        zVKQba = rearrange(zVKQba, "l b d -> b l d").contiguous()
+        zVKQba = rearrange(zVKQba, "l b d -> b l d")
+        # The split below yields column slices, and every consumer reads their rows by
+        # stride. Only the (b, l) row order has to be dense, so a projection that already
+        # has it -- a row-padded MXFP8 in_proj returns a column-narrowed view of its
+        # padded GEMM output -- is split in place rather than copied.
+        if not _rows_in_dense_order(zVKQba):
+            zVKQba = zVKQba.contiguous()
 
         return torch.split(
             zVKQba,
@@ -1736,6 +1742,27 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
                 )
 
         return sharded_state_dict
+
+
+def _rows_in_dense_order(tensor: torch.Tensor) -> bool:
+    """Whether ``tensor``'s rows are contiguous and laid out in row-major order.
+
+    The rows (all dimensions but the last) may have a pitch wider than the last dimension,
+    as a column-narrowed view of a dense tensor does; size-1 dimensions are ignored.
+    """
+    if tensor.stride(-1) != 1:
+        return False
+    expected = None
+    for size, stride in zip(reversed(tensor.shape[:-1]), reversed(tensor.stride()[:-1])):
+        if size == 1:
+            continue
+        if expected is None:
+            if stride < tensor.shape[-1]:
+                return False
+        elif stride != expected:
+            return False
+        expected = stride * size
+    return True
 
 
 def _get_in_proj_checkpoint_split_layout(

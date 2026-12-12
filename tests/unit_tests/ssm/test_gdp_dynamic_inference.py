@@ -193,6 +193,37 @@ def _build_model(tp: int = 1) -> HybridModel:
     return model.cuda().eval()
 
 
+# A row-padded MXFP8 in_proj (weight rows padded to the GEMM alignment) returns a
+# column-narrowed view of its padded GEMM output instead of a dense copy. These pad
+# columns are NaN, so a consumer that read past a row's real width would poison the output.
+_ROW_PAD = 12
+
+
+def _as_row_padded_view(projected: torch.Tensor) -> torch.Tensor:
+    """`projected` as a column-narrowed view of a NaN-padded buffer (same values)."""
+    padded = torch.full(
+        (*projected.shape[:-1], projected.shape[-1] + _ROW_PAD),
+        float("nan"),
+        device=projected.device,
+        dtype=projected.dtype,
+    )
+    padded[..., : projected.shape[-1]] = projected
+    view = padded[..., : projected.shape[-1]]
+    assert not view.is_contiguous() and view.stride(-1) == 1
+    return view
+
+
+def _row_padded_in_proj(monkeypatch, mixer):
+    """Make `mixer.in_proj` return what a row-padded MXFP8 in_proj returns."""
+    forward = mixer.in_proj.forward
+
+    def padded_forward(*args, **kwargs):
+        out, bias = forward(*args, **kwargs)
+        return _as_row_padded_view(out), bias
+
+    monkeypatch.setattr(mixer.in_proj, "forward", padded_forward)
+
+
 class _FakeSSM(SSMDynamicInferenceMixin):
     def __init__(self, projected):
         self.projected = projected
@@ -524,6 +555,16 @@ class TestGDPDynamicInference:
         dynamic = self._dynamic_prefill_last_logits(input_ids)
         torch.testing.assert_close(static, dynamic, atol=_ATOL, rtol=_RTOL)
 
+    def test_dynamic_prefill_row_padded_projection_is_bitwise_equal(self, monkeypatch):
+        """Prefill reads a row-padded in_proj view in place, with the dense path's bits."""
+        input_ids = self._input_ids()
+        dense = self._dynamic_prefill_last_logits(input_ids)
+        mixer = next(m for m in self.model.modules() if isinstance(m, GatedDeltaProductMixer))
+        _row_padded_in_proj(monkeypatch, mixer)
+        padded = self._dynamic_prefill_last_logits(input_ids)
+        assert torch.isfinite(padded).all()
+        assert torch.equal(padded, dense)
+
     @torch.inference_mode()
     def test_decode_step_matches_recompute(self):
         """One decode step matches a full-sequence recompute.
@@ -836,6 +877,69 @@ class TestGDPSpeculativeDecode:
         torch.testing.assert_close(
             ssm_cache[untouched], before_ssm[untouched], atol=0, rtol=0, equal_nan=True
         )
+
+    @torch.inference_mode()
+    @pytest.mark.parametrize("seq_len", [1, 3])
+    def test_row_padded_projection_matches_dense(self, seq_len):
+        """A row-padded in_proj view decodes to the dense projection's exact bits.
+
+        The view is split in place (no copy of the projection), every consumer reads
+        its rows by stride, and the NaN pad columns are never read. Eager and
+        graph-replayed steps agree.
+        """
+        indices = torch.tensor([3, -1, 5], device="cuda", dtype=torch.int32)
+        projected = self._projected(seq_len)
+        padded_view = _as_row_padded_view(projected)
+        conv_cache, ssm_cache = self._caches()
+
+        def run(zVKQba, conv, ssm, snapshots):
+            int_conv, int_ssm = snapshots if seq_len > 1 else (None, None)
+            return self.mixer.ssm_decode(
+                zVKQba,
+                conv,
+                ssm,
+                batch_indices=indices,
+                intermediate_conv_state=int_conv,
+                intermediate_ssm_state=int_ssm,
+            )
+
+        dense_state = (conv_cache.clone(), ssm_cache.clone(), self._snapshot_buffers(seq_len, 0.0))
+        dense_out = run(projected, *dense_state)
+
+        # The split of the view aliases the padded buffer: no dense copy of the projection.
+        runtime_cp = self.mixer._resolve_runtime_cp(None)
+        z, VKQ, ba = self.mixer._preprocess(padded_view.transpose(0, 1), runtime_cp=runtime_cp)
+        assert z.data_ptr() == padded_view.data_ptr()
+        assert VKQ.stride(1) == padded_view.stride(1) == projected.shape[-1] + _ROW_PAD
+
+        eager_state = (conv_cache.clone(), ssm_cache.clone(), self._snapshot_buffers(seq_len, 0.0))
+        eager_out = run(padded_view, *eager_state)
+
+        graph_state = (conv_cache.clone(), ssm_cache.clone(), self._snapshot_buffers(seq_len, 0.0))
+        warmup_stream = torch.cuda.Stream()
+        warmup_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(warmup_stream):
+            for _ in range(2):
+                run(padded_view, *graph_state)
+        torch.cuda.current_stream().wait_stream(warmup_stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            graph_out = run(padded_view, *graph_state)
+        graph_state[0].copy_(conv_cache)
+        graph_state[1].copy_(ssm_cache)
+        for buffer in graph_state[2]:
+            buffer.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+
+        assert torch.isfinite(dense_out).all()
+        for out, state in ((eager_out, eager_state), (graph_out, graph_state)):
+            assert torch.equal(out, dense_out)
+            assert torch.equal(state[0], dense_state[0])
+            assert torch.equal(state[1], dense_state[1])
+            if seq_len > 1:
+                assert torch.equal(state[2][0], dense_state[2][0])
+                assert torch.equal(state[2][1], dense_state[2][1])
 
     @torch.inference_mode()
     def test_cuda_graph_capture_and_replay(self):
@@ -1211,6 +1315,72 @@ class TestGDPDynamicInferenceEngine:
             f"generated tokens != golden (TP={tp}):\n  golden   = {golden}\n"
             f"  observed = {observed}"
         )
+
+    @pytest.mark.parametrize("tp", _TP_SIZES)
+    def test_engine_row_padded_projection_matches_dense(self, tp, monkeypatch):
+        """Prefill, decode and mixed steps give the dense in_proj's exact bits.
+
+        Requests arrive staggered, so some steps mix prefill and decode requests. Every
+        GDP mixer output (the out_proj input) of every step must match bitwise.
+        """
+
+        def run(padded: bool):
+            engine, requests = self._build_engine(
+                tp=tp,
+                prompts=_GOLDEN_PROMPTS,
+                num_tokens_to_generate=_GOLDEN_NUM_TOKENS_TO_GENERATE,
+            )
+            model = engine.controller.inference_wrapped_model.model
+            mixers = [m for m in model.modules() if isinstance(m, GatedDeltaProductMixer)]
+            assert mixers
+            mixer_outputs = []
+            hooks = [
+                m.out_proj.register_forward_pre_hook(
+                    lambda _module, args: mixer_outputs.append(args[0].detach().clone())
+                )
+                for m in mixers
+            ]
+            mixed_steps = []
+            gather_prefill = ssm_inference.tensor_get_slice_after
+
+            def counting_gather(*args, **kwargs):
+                mixed_steps.append(1)
+                return gather_prefill(*args, **kwargs)
+
+            with monkeypatch.context() as patch:
+                # Only a step that mixes decode and prefill requests gathers the prefill rows.
+                patch.setattr(ssm_inference, "tensor_get_slice_after", counting_gather)
+                if padded:
+                    for mixer in mixers:
+                        _row_padded_in_proj(patch, mixer)
+                finished = {}
+                with torch.inference_mode():
+                    for i, request in enumerate(requests):
+                        engine._add_request(request)
+                        if i % 2 == 0:
+                            continue
+                        result = engine.step_modern()
+                        finished.update({r.request_id: r for r in result["finished_requests"]})
+                    for _ in range(1000):
+                        if not engine.has_unfinished_requests():
+                            break
+                        result = engine.step_modern()
+                        finished.update({r.request_id: r for r in result["finished_requests"]})
+            for hook in hooks:
+                hook.remove()
+            assert not engine.has_unfinished_requests()
+            assert mixed_steps, "the staggered arrivals should produce a mixed step"
+            tokens = [finished[r.request_id].generated_tokens for r in requests]
+            delete_cuda_graphs()
+            Utils.destroy_model_parallel()
+            return tokens, mixer_outputs
+
+        dense_tokens, dense_outputs = run(padded=False)
+        padded_tokens, padded_outputs = run(padded=True)
+        assert padded_tokens == dense_tokens
+        assert len(padded_outputs) == len(dense_outputs) > 0
+        for actual, expected in zip(padded_outputs, dense_outputs):
+            assert torch.equal(actual, expected)
 
     @pytest.mark.parametrize("tp", _TP_SIZES)
     def test_generate_over_multiple_prompts(self, tp):

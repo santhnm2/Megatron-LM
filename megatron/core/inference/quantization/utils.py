@@ -336,12 +336,18 @@ def quantize_params_to_mxfp8(
 
 
 def _trim_row_padded_output(result: torch.Tensor, weight: MXFP8Tensor, out=None) -> torch.Tensor:
-    """Drop the output columns produced by a weight's zero padding rows."""
+    """Drop the output columns produced by a weight's zero padding rows.
+
+    Without ``out`` this returns a column-narrowed view of the GEMM output: its rows keep the
+    padded pitch and its last dimension stays contiguous. Copying it to dense rows would cost a
+    strided pass over the whole output per call; consumers that split the projection into
+    column slices read rows by stride anyway, and any that need dense rows make them so.
+    """
     result = result[:, : weight.data.shape[0]]
     if out is not None:
         out.copy_(result)
         return out
-    return result.contiguous()
+    return result
 
 
 def _mm_mxfp8_flashinfer(x_mxfp8: MXFP8Tensor, weight: MXFP8Tensor, out=None):
@@ -386,7 +392,9 @@ def mm_mxfp8(x: torch.Tensor | MXFP8Tensor, weight: MXFP8Tensor, out: torch.Tens
     """Compute a matmul in MXFP8.
 
     Reuses rowwise MXFP8 activations and quantizes BF16 inputs on the fly. Weight must be
-    pre-quantized. Dispatches to FlashInfer or torch based on weight.backend.
+    pre-quantized. Dispatches to FlashInfer or torch based on weight.backend. For a row-padded
+    weight (see ``MXFP8Tensor.from_bf16``) without ``out``, the result is a column-narrowed
+    view of the padded GEMM output rather than a dense copy.
     """
     backend = weight.backend
     assert (

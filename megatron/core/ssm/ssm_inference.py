@@ -260,7 +260,11 @@ class SSMDynamicInferenceMixin:
         # --- Prefill partition -------------------------------------------
         if prefill_req_count > 0:
             if decode_req_count > 0:
-                # Mixed batch: gather the prefill tokens out of the packed tensor.
+                # Mixed batch: gather the prefill tokens out of the packed tensor. The
+                # gather kernel reads dense rows; a row-padded MXFP8 projection is a
+                # column-narrowed view, so mixed steps materialize it here.
+                if not zxBCdt.is_contiguous():
+                    zxBCdt = zxBCdt.contiguous()
                 zxBCdt_prefill = torch.empty_like(zxBCdt)
                 tensor_get_slice_after(
                     zxBCdt,

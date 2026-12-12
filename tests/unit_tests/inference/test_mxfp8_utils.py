@@ -1452,13 +1452,56 @@ class TestRowPaddedMXFP8Weights:
         result = mm_mxfp8(x, padded, out=out)
 
         assert result.shape == (tokens, 1, rows)
-        assert result.is_contiguous()
         if use_out:
+            assert result.is_contiguous()
             assert result.data_ptr() == out.data_ptr()
+        else:
+            # No dense copy: a column-narrowed view of the padded GEMM output, rows
+            # keeping the padded pitch and the last dimension contiguous.
+            assert result.stride(0) == padded.padded_data.shape[0]
+            assert result.stride(-1) == 1
         assert torch.equal(result, expected)
+        # Same values as the former dense copy.
+        assert torch.equal(result.contiguous(), expected.contiguous())
         reference = x.squeeze(1).float() @ weight.float().t()
         rel = (result.squeeze(1).float() - reference).norm() / reference.norm()
         assert rel < 0.08
+
+    @requires_blackwell_scaled_mm
+    @pytest.mark.parametrize("tokens", [1, 48])
+    def test_row_padded_view_under_cuda_graph(self, tokens):
+        """The narrowed view of a captured GEMM replays to the eager values."""
+        from megatron.core.inference.quantization.utils import HAVE_TORCH_SCALED_MM, mm_mxfp8
+
+        if not HAVE_TORCH_SCALED_MM:
+            pytest.skip("torch scaled_mm with block scaling is unavailable")
+        torch.manual_seed(0)
+        rows, k = 3860, 512
+        weight = MXFP8Tensor.from_bf16(
+            torch.randn(rows, k, device="cuda", dtype=torch.bfloat16) * 0.02,
+            backend="triton",
+            row_alignment=16,
+        )
+        assert weight.padded_data is not None
+        x = torch.randn(tokens, 1, k, device="cuda", dtype=torch.bfloat16)
+        static_x = x.clone()
+        eager = mm_mxfp8(x, weight)
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(2):
+                mm_mxfp8(static_x, weight)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = mm_mxfp8(static_x, weight)
+        static_x.copy_(x)
+        graph.replay()
+        torch.cuda.synchronize()
+
+        assert captured.stride(0) == weight.padded_data.shape[0]
+        assert torch.equal(captured, eager)
 
     @requires_blackwell_scaled_mm
     def test_in_place_update_keeps_padded_storage(self):

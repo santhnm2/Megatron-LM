@@ -29,7 +29,9 @@ import torch
 import torch.distributed as dist
 
 from megatron.core.inference.communication.torch_symm_triton import (
+    multimem_all_gather,
     multimem_all_gatherv_3tensor,
+    multimem_reduce_scatter,
     multimem_reduce_scatter_v,
 )
 from megatron.core.inference.communication.torch_symm_triton.kernel_config import (
@@ -635,12 +637,16 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         self.routing_map = routing_map
         return hidden_states, probs
 
-    def token_dispatch(self, hidden_states, probs):
+    def token_dispatch(self, hidden_states, probs, sp_all_gather=None):
         """AllGather-V: gather hidden_states, probs, and routing_map from all EP ranks.
 
         Args:
             hidden_states: [local_tokens, hidden_size] bf16 local input.
             probs: [local_tokens, topk] fp32 local routing probabilities.
+            sp_all_gather: optional ``(output, input, symm_mem_hdl)`` of a sequence-parallel
+                all-gather that ``multimem_all_gather(output, input, symm_mem_hdl)`` would
+                perform. It is fused into the AllGather-V kernel, behind its one barrier, when
+                ``input`` holds this rank's local_tokens rows; otherwise it runs right after it.
 
         Returns:
             (hidden_states, probs) gathered to [global_max, *] shape.
@@ -666,6 +672,8 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
             )
 
         if self.tp_size * self.ep_size == 1:
+            if sp_all_gather is not None:
+                multimem_all_gather(*sp_all_gather)
             if self._runs_metadata_sync:
                 InferenceAllGatherDispatcherBase._valid_tokens_tensor.fill_(hidden_states.shape[0])
                 # local_tokens * ep_size, with ep_size == 1. Set explicitly
@@ -690,6 +698,17 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         rank_token_offset = self._rank_token_offset()
         ep_max_tokens = self._ep_max_tokens()
 
+        fused_sp_gather = {}
+        if sp_all_gather is not None:
+            sp_output, sp_input, sp_hdl = sp_all_gather
+            if (
+                sp_input.is_contiguous()
+                and sp_input.numel() == hidden_states.shape[0] * sp_input.shape[-1]
+                and sp_input.shape[-1] * sp_input.element_size() % 16 == 0
+            ):
+                fused_sp_gather = dict(
+                    sp_output=sp_output, sp_input=sp_input, sp_symm_mem_hdl=sp_hdl
+                )
         multimem_all_gatherv_3tensor(
             agv_h["tensor"],
             agv_r["tensor"],
@@ -704,7 +723,10 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
             ep_max_tokens=ep_max_tokens,
             per_rank_max_tokens=per_rank_max,
             max_num_blocks=self.__class__._ep_max_num_blocks,
+            **fused_sp_gather,
         )
+        if sp_all_gather is not None and not fused_sp_gather:
+            multimem_all_gather(*sp_all_gather)
 
         topk = probs.shape[1]
         hidden_dim = hidden_states.shape[1]
@@ -723,7 +745,14 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         """Pass-through: unpermute is handled inside mcore_fused_moe."""
         return expert_output
 
-    def token_combine(self, hidden_states):
+    def uses_ordered_combine(self) -> bool:
+        """Whether token_combine reduces with the ordered rank-order kernel (EP-invariant
+        combine, or batch-invariant mode with the "ordered" collective) instead of multimem."""
+        return self.__class__._ep_invariant_combine or (
+            batch_invariant.enabled() and get_batch_invariant_collective() == "ordered"
+        )
+
+    def token_combine(self, hidden_states, sp_reduce_scatter=None):
         """ReduceScatter-V: sum expert outputs across EP ranks, scatter to local tokens.
 
         In batch-invariant mode, the symmetric RSV buffer is still used for data
@@ -734,10 +763,23 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
             hidden_states: [global_max, hidden_size] expert outputs: the RSV buffer
                 itself when the experts wrote into it (fp32 or bf16, per
                 inference_moe_combine_precision), else a tensor copied into it.
+            sp_reduce_scatter: optional ``(output, input, symm_mem_hdl)`` of a sequence-parallel
+                bf16 reduce-scatter that ``multimem_reduce_scatter(output, input, symm_mem_hdl)``
+                would perform (e.g. a shared expert's deferred output reduce-scatter). With the
+                multimem combine and ``output`` holding local_tokens rows it runs in the
+                ReduceScatter-V kernel, behind its one barrier, with the same reduction per
+                element; otherwise it runs first, on its own.
 
         Returns:
             [local_tokens, hidden_size] bf16 local token outputs.
         """
+        if sp_reduce_scatter is not None and (
+            self.tp_size * self.ep_size == 1
+            or self.uses_ordered_combine()
+            or sp_reduce_scatter[0].numel() != self._local_tokens * sp_reduce_scatter[0].shape[-1]
+        ):
+            multimem_reduce_scatter(*sp_reduce_scatter)
+            sp_reduce_scatter = None
         if self.tp_size * self.ep_size == 1:
             return hidden_states.to(torch.bfloat16)
 
@@ -755,9 +797,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         # combine tree, so they are summed as its top levels, pairwise in rank order
         # (ordered kernel, whatever the configured collective).
         ep_invariant = self.__class__._ep_invariant_combine
-        use_ordered = ep_invariant or (
-            batch_invariant.enabled() and get_batch_invariant_collective() == "ordered"
-        )
+        use_ordered = self.uses_ordered_combine()
         # Under batch-invariant mode the "multimem" option keeps the native
         # NVLS in-switch reduce: measured correctly-rounded (exact fp32 sum,
         # bitwise-equal to an fp64 reference), deterministic and
@@ -769,6 +809,9 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         else:
             reduce_scatter_v = multimem_reduce_scatter_v
             grid_kwargs = {"max_num_blocks": self.__class__._ep_max_num_blocks}
+            if sp_reduce_scatter is not None:
+                sp_output, sp_input, sp_hdl = sp_reduce_scatter
+                grid_kwargs.update(sp_output=sp_output, sp_input=sp_input, sp_symm_mem_hdl=sp_hdl)
         reduce_scatter_v(
             output,
             rsv["tensor"],

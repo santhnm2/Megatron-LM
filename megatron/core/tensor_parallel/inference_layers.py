@@ -1,6 +1,6 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 from contextlib import nullcontext
-from typing import Callable, Optional, Tuple, Union
+from typing import Any, Callable, Optional, Tuple, Union
 
 import torch
 import torch.distributed as dist
@@ -535,6 +535,8 @@ class InferenceColumnParallelLinear(TEColumnParallelLinear):
         # follows another all-gather on the shared symmetric buffer with no
         # reduce-scatter in between (e.g. the MTP eh_proj projection).
         self.barrier_before_all_gather = False
+        # (input, gathered) handed over by input_all_gather for the next forward.
+        self._gathered_input = None
 
     def set_barrier_before_all_gather(self, value: bool = True) -> None:
         """Request a barrier before this layer's input all-gather reuses the buffer.
@@ -555,6 +557,46 @@ class InferenceColumnParallelLinear(TEColumnParallelLinear):
         symm_mem_buffer = buf.maybe_get_tensor(symm_mem_buffer_dims, dtype=x.dtype)
         return symm_mem_buffer
 
+    def _can_use_nvls(self, x: torch.Tensor, symm_mem_buffer: dict) -> bool:
+        return (
+            self.triton_nvls_kernels_allowed
+            and are_tensors_nvls_eligible(x)
+            and symm_mem_buffer["handle"] is not None
+        )
+
+    def input_all_gather(self, x: torch.Tensor) -> Optional[Tuple[torch.Tensor, torch.Tensor, Any]]:
+        """Let the caller perform this layer's NVLS input all-gather for ``x``.
+
+        Returns ``(output, input, symm_mem_hdl)``, the arguments of the `multimem_all_gather`
+        the next ``forward(x)`` would issue, or None when that forward would not use the NVLS
+        all-gather (it then gathers itself). The caller must complete the all-gather (e.g.
+        fused into another collective kernel) before calling ``forward(x)``, which then reads
+        the gathered rows instead of gathering.
+        """
+        if (
+            self.training
+            or self.tp_size == 1
+            or self.barrier_before_all_gather
+            or not x.is_contiguous()
+        ):
+            return None
+        symm_mem_buffer = self._maybe_allocate_symmetric_buffer(x)
+        if not self._can_use_nvls(x, symm_mem_buffer):
+            return None
+        if self._gathered_input is not None:
+            raise RuntimeError("the previous pre-gathered input was not consumed")
+        self._gathered_input = (x, symm_mem_buffer["tensor"])
+        return symm_mem_buffer["tensor"], x, symm_mem_buffer["handle"]
+
+    def _take_gathered_input(self, x: torch.Tensor) -> Optional[torch.Tensor]:
+        if self._gathered_input is None:
+            return None
+        source, gathered = self._gathered_input
+        self._gathered_input = None
+        if x.data_ptr() != source.data_ptr() or x.shape != source.shape:
+            raise RuntimeError("the pre-gathered input does not belong to this forward's input")
+        return gathered
+
     def _all_gather(self, x: torch.Tensor, symm_mem_buffer: dict) -> None:
         """
         Attempt an NVLS all-gather into symmetric memory. If not possible,
@@ -563,11 +605,7 @@ class InferenceColumnParallelLinear(TEColumnParallelLinear):
         if self.tp_size == 1:
             return x
 
-        can_use_nvls = (
-            self.triton_nvls_kernels_allowed
-            and are_tensors_nvls_eligible(x)
-            and symm_mem_buffer["handle"] is not None
-        )
+        can_use_nvls = self._can_use_nvls(x, symm_mem_buffer)
         if can_use_nvls:
             # Barrier before reusing the buffer only when this all-gather follows
             # another all-gather on it (see barrier_before_all_gather).
@@ -593,8 +631,12 @@ class InferenceColumnParallelLinear(TEColumnParallelLinear):
             x = _apply_linear(x, self.weight, self.config)
             return x, None
 
-        symm_mem_buffer = self._maybe_allocate_symmetric_buffer(x)
-        x = self._all_gather(x, symm_mem_buffer)
+        gathered = self._take_gathered_input(x)
+        if gathered is not None:
+            x = gathered
+        else:
+            symm_mem_buffer = self._maybe_allocate_symmetric_buffer(x)
+            x = self._all_gather(x, symm_mem_buffer)
         x = _apply_linear(x, self.weight, self.config)
 
         return x, None
@@ -660,6 +702,26 @@ class InferenceRowParallelLinear(TERowParallelLinear):
         # reduce-scatter + add + rms-norm + all-gather
         self.next_layer_norm_weights = None
         self.config = config
+        # defer_reduce_scatter: the next forward leaves its NVLS reduce-scatter to the caller.
+        self._defer_reduce_scatter = False
+        self._deferred_reduce_scatter = None
+
+    def defer_reduce_scatter(self) -> None:
+        """Have the next forward leave its NVLS reduce-scatter to the caller.
+
+        That forward writes its matmul output into the symmetric buffer and returns an
+        unwritten output tensor. If it took the NVLS reduce-scatter path, the caller must take
+        `take_deferred_reduce_scatter` and perform the reduce-scatter (e.g. fused into another
+        collective kernel) before anything reads that output. Other paths run as usual.
+        """
+        self._defer_reduce_scatter = True
+
+    def take_deferred_reduce_scatter(self) -> Optional[Tuple[torch.Tensor, torch.Tensor, Any]]:
+        """``(output, input, symm_mem_hdl)`` of the deferred `multimem_reduce_scatter`, or
+        None if the last forward reduced its output itself."""
+        deferred, self._deferred_reduce_scatter = self._deferred_reduce_scatter, None
+        self._defer_reduce_scatter = False
+        return deferred
 
     def _matmul_reduce_scatter(self, x, residual=None):
         """
@@ -703,6 +765,12 @@ class InferenceRowParallelLinear(TERowParallelLinear):
                 output_dims = list(x.size())
                 output_dims[0] = x.size(0) // self.tp_size
                 output = torch.empty(output_dims, dtype=x.dtype, device=x.device)
+                if self._defer_reduce_scatter:
+                    self._defer_reduce_scatter = False
+                    if self._deferred_reduce_scatter is not None:
+                        raise RuntimeError("the previous deferred reduce-scatter was not taken")
+                    self._deferred_reduce_scatter = (output, x, symm_mem_buffer["handle"])
+                    return output
                 multimem_reduce_scatter(output, x, symm_mem_buffer["handle"])
                 return output
             else:

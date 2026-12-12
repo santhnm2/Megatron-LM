@@ -41,6 +41,7 @@ from megatron.core.inference.text_generation_controllers.text_generation_control
     TextGenerationController,
 )
 from megatron.core.models.hybrid.hybrid_layer_specs import (
+    shortcut_fusion_stack_spec,
     wide_residual_gated_delta_product_inference_stack_spec,
 )
 from megatron.core.models.hybrid.hybrid_model import HybridModel
@@ -50,6 +51,7 @@ from megatron.core.tensor_parallel import inference_layers
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.attention import HAVE_FA3
 from megatron.core.transformer.enums import AttnBackend
+from megatron.core.transformer.moe import token_dispatcher_inference
 from megatron.core.transformer.moe.token_dispatcher_inference import NVLSAllGatherVDispatcher
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.wide_residual_config import WideResidualConfig
@@ -73,14 +75,19 @@ NUM_TOKENS_TO_GENERATE = 8
 _SM90 = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
 _FLASH_VERSION = (3 if HAVE_FA3 else None) if _SM90 else FLASH_ATTENTION_VERSION
 
-# (expert TP, EP, TP collectives, layer pattern) at TP 2. "nccl" forces the TP layers onto
-# their NCCL fallback. NCCL TP and NVLS dispatch collectives both run on the calling stream.
-# "*E*E" pairs each MoE with attention; "ME*E" also pairs one with GDP.
+# (expert TP, EP, TP collectives, layer pattern, fused residual seams) at TP 2. "nccl" forces
+# the TP layers onto their NCCL fallback. NCCL TP and NVLS dispatch collectives both run on the
+# calling stream. "*E*E" pairs each MoE with attention; "ME*E" also pairs one with GDP. With
+# fused seams ("*EME": the GDP pair follows a deferred write) the GDP pair's input all-gather
+# rides in the dispatch kernel.
 LAYOUTS = [
-    pytest.param(2, 1, "nvls", "*E*E", id="tp2_etp2"),
-    pytest.param(1, 2, "nvls", "*E*E", id="tp2_ep2"),
-    pytest.param(2, 1, "nccl", "*E*E", id="tp2_etp2_nccl_tp"),
-    pytest.param(2, 1, "nvls", "ME*E", id="tp2_etp2_gdp"),
+    pytest.param(2, 1, "nvls", "*E*E", False, id="tp2_etp2"),
+    pytest.param(1, 2, "nvls", "*E*E", False, id="tp2_ep2"),
+    pytest.param(2, 1, "nccl", "*E*E", False, id="tp2_etp2_nccl_tp"),
+    pytest.param(2, 1, "nvls", "ME*E", False, id="tp2_etp2_gdp"),
+    pytest.param(2, 1, "nvls", "*EME", True, id="tp2_etp2_gdp_fused_seams"),
+    pytest.param(1, 2, "nvls", "*EME", True, id="tp2_ep2_gdp_fused_seams"),
+    pytest.param(2, 1, "nccl", "*EME", True, id="tp2_etp2_gdp_fused_seams_nccl_tp"),
 ]
 
 # (expert TP, EP, MTP block is a shortcut pair, speculative tokens, repeated MTP layer, idle rank)
@@ -97,6 +104,20 @@ MTP_LAYOUTS = [
     pytest.param(1, 2, True, 2, True, True, id="tp2_ep2_shortcut_mtp_k2_idle_rank"),
     pytest.param(1, 2, False, 1, True, True, id="tp2_ep2_disable_shortcut_mtp_k1_idle_rank"),
 ]
+# The same with the attention + GDP decoder "*EME" and fused residual seams.
+FUSED_MTP_LAYOUTS = [
+    pytest.param(1, 2, True, 2, True, False, id="tp2_ep2_fused_seams_shortcut_mtp_k2"),
+    pytest.param(1, 2, True, 2, True, True, id="tp2_ep2_fused_seams_shortcut_mtp_k2_idle_rank"),
+    pytest.param(2, 1, False, 1, True, False, id="tp2_etp2_fused_seams_disable_shortcut_mtp_k1"),
+]
+
+
+def _skip_without_gdp():
+    if not HAVE_GDP_DEPS:
+        pytest.skip("GDP requires fla + mamba_ssm + einops")
+    ok, reason = check_fla_sequence_packing_support()
+    if not ok:
+        pytest.skip(reason)
 
 
 @pytest.mark.internal
@@ -125,8 +146,10 @@ class TestShortcutMoEOverlapTP:
         SymmetricMemoryManager.destroy()
         Utils.destroy_model_parallel()
 
-    def _create_model(self, expert_tp, ep, pattern, **mtp_config):
+    def _create_model(self, expert_tp, ep, pattern, fused=False, **mtp_config):
         torch.manual_seed(1234)
+        if fused:
+            mtp_config.update(moe_shortcut_wide_residual_norm_fusion=True, hidden_dropout=0.0)
         config = TransformerConfig(
             **mtp_config,
             params_dtype=torch.bfloat16,
@@ -147,7 +170,8 @@ class TestShortcutMoEOverlapTP:
             moe_token_dispatcher_type="alltoall",
             moe_shortcut_connection=True,
             moe_shared_expert_intermediate_size=512,
-            moe_shortcut_post_norm=True,
+            # The fused seams take the shortcut add, which leaves no post-norm site.
+            moe_shortcut_post_norm=not fused,
             wide_residual=WideResidualConfig(num_streams=3),
             use_cpu_initialization=True,
             transformer_impl="inference_optimized",
@@ -168,9 +192,10 @@ class TestShortcutMoEOverlapTP:
             attention_backend=AttnBackend.flash,
             flash_attention_version=_FLASH_VERSION,
         )
+        stack_spec = wide_residual_gated_delta_product_inference_stack_spec
         model = HybridModel(
             config=config,
-            hybrid_stack_spec=wide_residual_gated_delta_product_inference_stack_spec,
+            hybrid_stack_spec=shortcut_fusion_stack_spec(stack_spec) if fused else stack_spec,
             vocab_size=VOCAB_SIZE,
             max_sequence_length=MAX_SEQ_LEN,
             parallel_output=True,
@@ -278,6 +303,28 @@ class TestShortcutMoEOverlapTP:
         )
         return calls
 
+    def _count_fused_collectives(self, monkeypatch):
+        """Count dispatcher collectives that carry a fused SP all-gather / reduce-scatter."""
+        counts = {"gather": 0, "reduce_scatter": 0}
+        all_gatherv = token_dispatcher_inference.multimem_all_gatherv_3tensor
+        reduce_scatter_v = token_dispatcher_inference.multimem_reduce_scatter_v
+
+        def counting_all_gatherv(*args, **kwargs):
+            counts["gather"] += kwargs.get("sp_input") is not None
+            return all_gatherv(*args, **kwargs)
+
+        def counting_reduce_scatter_v(*args, **kwargs):
+            counts["reduce_scatter"] += kwargs.get("sp_input") is not None
+            return reduce_scatter_v(*args, **kwargs)
+
+        monkeypatch.setattr(
+            token_dispatcher_inference, "multimem_all_gatherv_3tensor", counting_all_gatherv
+        )
+        monkeypatch.setattr(
+            token_dispatcher_inference, "multimem_reduce_scatter_v", counting_reduce_scatter_v
+        )
+        return counts
+
     def _compare(self, serial, overlapped, num_prompts, idle):
         if idle:
             assert not serial and not overlapped
@@ -289,15 +336,13 @@ class TestShortcutMoEOverlapTP:
             assert overlapped[req_id][1] == log_probs, f"request {req_id}: log-probs differ"
             assert overlapped[req_id][2] == accepted, f"request {req_id}: acceptance differs"
 
-    @pytest.mark.parametrize("expert_tp,ep,tp_comm,pattern", LAYOUTS)
+    @pytest.mark.parametrize("expert_tp,ep,tp_comm,pattern,fused", LAYOUTS)
     @torch.inference_mode()
-    def test_overlap_matches_serial(self, monkeypatch, expert_tp, ep, tp_comm, pattern):
+    def test_overlap_matches_serial(self, monkeypatch, expert_tp, ep, tp_comm, pattern, fused):
+        """The serial schedule keeps every collective separate, so this also checks that the
+        overlap schedule's fused SP + dispatcher collectives reproduce them exactly."""
         if "M" in pattern:
-            if not HAVE_GDP_DEPS:
-                pytest.skip("GDP requires fla + mamba_ssm + einops")
-            ok, reason = check_fla_sequence_packing_support()
-            if not ok:
-                pytest.skip(reason)
+            _skip_without_gdp()
         Utils.initialize_model_parallel(
             tensor_model_parallel_size=2,
             expert_model_parallel_size=ep,
@@ -311,8 +356,9 @@ class TestShortcutMoEOverlapTP:
         if tp_comm == "nccl":
             monkeypatch.setattr(inference_layers, "are_tensors_nvls_eligible", lambda *t: False)
         overlap_calls = self._count_overlap_calls(monkeypatch)
+        fused_counts = self._count_fused_collectives(monkeypatch)
 
-        model = self._model = self._create_model(expert_tp, ep, pattern)
+        model = self._model = self._create_model(expert_tp, ep, pattern, fused=fused)
         device = torch.cuda.current_device()
         # Same prompts on every rank (seeded above); none a multiple of the GDP chunk size.
         prompts = [
@@ -324,23 +370,43 @@ class TestShortcutMoEOverlapTP:
                 self._build_engine(model, num_cuda_graphs, overlap=False), prompts
             )
             assert not overlap_calls
+            assert fused_counts == {"gather": 0, "reduce_scatter": 0}
             overlapped, overlap_graphed = self._run(
                 self._build_engine(model, num_cuda_graphs, overlap=True), prompts
             )
             assert overlap_calls, "the overlap schedule never ran"
             overlap_calls.clear()
+            # Every pair's shared-expert reduce-scatter joins the combine on the NVLS TP path;
+            # the GDP pair's input gather joins the dispatch only with fused seams. The NCCL TP
+            # path keeps both separate.
+            nvls = tp_comm == "nvls"
+            assert (fused_counts["reduce_scatter"] > 0) == nvls, fused_counts
+            assert (fused_counts["gather"] > 0) == (nvls and fused), fused_counts
+            fused_counts.update(gather=0, reduce_scatter=0)
 
             self._compare(serial, overlapped, len(prompts), idle=False)
             assert any(overlap_graphed) == (num_cuda_graphs is not None), overlap_graphed
             assert serial_graphed == overlap_graphed
 
     @pytest.mark.parametrize(
-        "expert_tp,ep,shortcut_mtp,num_speculative_tokens,repeated,idle", MTP_LAYOUTS
+        "expert_tp,ep,shortcut_mtp,num_speculative_tokens,repeated,idle,fused",
+        [pytest.param(*p.values, False, id=p.id) for p in MTP_LAYOUTS]
+        + [pytest.param(*p.values, True, id=p.id) for p in FUSED_MTP_LAYOUTS],
     )
     @torch.inference_mode()
     def test_overlap_matches_serial_with_mtp(
-        self, monkeypatch, expert_tp, ep, shortcut_mtp, num_speculative_tokens, repeated, idle
+        self,
+        monkeypatch,
+        expert_tp,
+        ep,
+        shortcut_mtp,
+        num_speculative_tokens,
+        repeated,
+        idle,
+        fused,
     ):
+        if fused:
+            _skip_without_gdp()
         Utils.initialize_model_parallel(
             tensor_model_parallel_size=2,
             expert_model_parallel_size=ep,
@@ -356,7 +422,8 @@ class TestShortcutMoEOverlapTP:
         model = self._model = self._create_model(
             expert_tp,
             ep,
-            "*E*E" + "/*E" * mtp_num_layers,
+            ("*EME" if fused else "*E*E") + "/*E" * mtp_num_layers,
+            fused=fused,
             mtp_num_layers=mtp_num_layers,
             mtp_use_repeated_layer=repeated,
             moe_shortcut_disable_mtp=not shortcut_mtp,

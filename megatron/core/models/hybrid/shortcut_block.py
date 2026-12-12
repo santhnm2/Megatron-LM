@@ -276,6 +276,9 @@ class ShortcutMoEBlock(MegatronModule):
             else IdentityOp()
         )
         self.route_ready_event = torch.cuda.Event() if self.overlap_mode else None
+        # (compute input linear, shared-expert fc2) whose collectives fuse into the NVLS
+        # dispatcher's; resolved on the first inference-overlap forward.
+        self._fused_collective_linears = None
 
     def setup_inference_overlap(self) -> None:
         """Create synchronization state and check stream ownership before graph capture.
@@ -564,6 +567,59 @@ class ShortcutMoEBlock(MegatronModule):
         )
         return hidden_states
 
+    def _resolve_fused_collective_linears(self, dispatcher):
+        """The linears whose SP collectives fuse into the NVLS dispatcher's, as
+        ``(compute input linear or None, shared-expert fc2 or None)``.
+
+        * The compute layer's input all-gather rides in the AllGather-V (one barrier instead of
+          two) when a fused shortcut read hands that layer its normalized input before routing
+          and its only consumer is the Mamba mixer's inference column-parallel ``in_proj``.
+        * The shared expert's output reduce-scatter runs in the ReduceScatter-V kernel when
+          nothing reads the shared expert's fc2 output before the combine (no shared-expert
+          gate) and fc2 is an inference row-parallel linear.
+
+        Both need the dispatcher's AllGather-V / ReduceScatter-V (tp_ep group larger than one
+        rank) and every rank of the linear's TP group in the tp_ep group, whose barrier then
+        orders both buffers. The fused kernels perform the same per-element copies and
+        reductions, so outputs are unchanged. MTP pairs keep the separate collectives.
+        """
+        from megatron.core.tensor_parallel.inference_layers import (
+            InferenceColumnParallelLinear,
+            InferenceRowParallelLinear,
+        )
+
+        def spans_tp_group(linear):
+            if get_pg_size(linear.tp_group) == 1:
+                return False
+            tp_ranks = set(torch.distributed.get_process_group_ranks(linear.tp_group))
+            return tp_ranks <= set(torch.distributed.get_process_group_ranks(tp_ep_group))
+
+        compute_linear = shared_fc2 = None
+        tp_ep_group = dispatcher.tp_ep_group
+        if self.is_mtp_layer or dispatcher.tp_size * dispatcher.ep_size == 1:
+            return compute_linear, shared_fc2
+        if self.fused_shortcut_read and isinstance(self.compute_layer, MambaLayer):
+            consumers = self.compute_layer.seam_read_consumers()
+            if (
+                len(consumers) == 1
+                and isinstance(consumers[0], InferenceColumnParallelLinear)
+                and spans_tp_group(consumers[0])
+            ):
+                compute_linear = consumers[0]
+        mlp = self.moe_layer.mlp
+        shared = mlp.shared_experts if mlp.use_shared_expert else None
+        if (
+            shared is not None
+            and not mlp.shared_expert_overlap
+            and type(shared).forward is SharedExpertMLP.forward
+            and not shared.use_shared_expert_gate
+            and isinstance(shared.linear_fc2, InferenceRowParallelLinear)
+            and shared.linear_fc2.next_layer_norm_weights is None
+            and spans_tp_group(shared.linear_fc2)
+        ):
+            shared_fc2 = shared.linear_fc2
+        return compute_linear, shared_fc2
+
     def _forward_inference_overlap(
         self,
         hidden_states,
@@ -596,6 +652,11 @@ class ShortcutMoEBlock(MegatronModule):
 
         With a fused shortcut read, ``forward`` has already produced the read and normed
         ``shortcut_input`` on the main stream; routing consumes it instead of reading again.
+
+        Where eligible (``_resolve_fused_collective_linears``), two pairs of these main-stream
+        collectives run as one kernel each, still in program order: the compute layer's input
+        all-gather inside the AllGather-V, and the shared expert's output reduce-scatter inside
+        the ReduceScatter-V.
         """
         if attn_recompute_context is not None or moe_recompute_context is not None:
             raise RuntimeError("Shortcut MoE inference cannot use residual-stream recomputation")
@@ -610,6 +671,10 @@ class ShortcutMoEBlock(MegatronModule):
 
         main_stream = torch.cuda.current_stream()
         shortcut_stream = self._get_moe_overlap_stream()
+        dispatcher = self.moe_layer.mlp.token_dispatcher
+        if self._fused_collective_linears is None:
+            self._fused_collective_linears = self._resolve_fused_collective_linears(dispatcher)
+        compute_linear, shared_fc2 = self._fused_collective_linears
         with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
             if shortcut_input is None:
                 shortcut_input = self._read_shortcut_hidden(hidden_states, recompute_context=None)
@@ -619,10 +684,23 @@ class ShortcutMoEBlock(MegatronModule):
                 packed_seq_params=packed_seq_params,
                 recompute_context=None,
             )
-            # Dispatch runs on the calling (main) stream, like every other collective.
-            dispatched_input, dispatched_probs = self.moe_layer.mlp.dispatch(
-                route_input, route_probs
-            )
+            # Dispatch runs on the calling (main) stream, like every other collective. The
+            # compute layer's input all-gather, of the normalized input the fused shortcut read
+            # handed it, runs inside the dispatch kernel when eligible.
+            sp_all_gather = None
+            if compute_linear is not None:
+                compute_read = self.shortcut_residual_read.compute_read
+                sp_all_gather = compute_linear.input_all_gather(
+                    compute_read.handoff.peek().branch_input
+                )
+            if sp_all_gather is None:
+                dispatched_input, dispatched_probs = self.moe_layer.mlp.dispatch(
+                    route_input, route_probs
+                )
+            else:
+                dispatched_input, dispatched_probs = dispatcher.token_dispatch(
+                    route_input, route_probs, sp_all_gather=sp_all_gather
+                )
 
         # Fork after the dispatch: only the experts' local compute runs on the shortcut stream.
         self.route_ready_event.record(main_stream)
@@ -645,18 +723,31 @@ class ShortcutMoEBlock(MegatronModule):
                 packed_seq_params=packed_seq_params,
                 padding_mask=padding_mask,
             )
+        if sp_all_gather is not None and compute_linear._gathered_input is not None:
+            raise RuntimeError("the compute layer did not consume its pre-gathered input")
 
         with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
+            if shared_fc2 is not None:
+                # The shared expert's output reduce-scatter joins the combine's kernel.
+                shared_fc2.defer_reduce_scatter()
             shared_expert_output, moe_unflatten_mbs, residual, mlp_state = self._moe_shared_experts(
                 hidden_states=compute_output,
                 padding_mask=padding_mask,
                 packed_seq_params=packed_seq_params,
                 recompute_context=None,
             )
+            sp_reduce_scatter = (
+                shared_fc2.take_deferred_reduce_scatter() if shared_fc2 is not None else None
+            )
             # Join the routed experts' compute back onto the main stream, then combine there.
             main_stream.wait_stream(shortcut_stream)
             routed_output.record_stream(main_stream)
-            combined_output = self.moe_layer.mlp.combine(routed_output)
+            if sp_reduce_scatter is None:
+                combined_output = self.moe_layer.mlp.combine(routed_output)
+            else:
+                combined_output = dispatcher.token_combine(
+                    routed_output, sp_reduce_scatter=sp_reduce_scatter
+                )
             return self._postprocess(
                 residual=residual,
                 combined_output=combined_output,

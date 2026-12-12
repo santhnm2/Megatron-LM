@@ -58,6 +58,12 @@ class ResidualStreamHandoff:
             raise ValueError("a residual stream handoff requires a value")
         self._pending = value
 
+    def peek(self):
+        """Return the pending value without consuming it."""
+        if self._pending is None:
+            raise RuntimeError("no residual stream handoff is pending")
+        return self._pending
+
     def take(self):
         """Consume the pending value exactly once."""
         value, self._pending = self._pending, None

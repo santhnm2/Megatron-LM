@@ -12,6 +12,7 @@ One CTA processes one token; the outer loop is persistent over local_tokens.
 Do not autotune the number of blocks with Triton; see kernel_config.py.
 """
 
+from typing import Optional
 from unittest.mock import MagicMock
 
 import torch
@@ -167,6 +168,10 @@ def _multimem_reduce_scatter_v_kernel(
     WORLD_SIZE: tl.constexpr,
     REDUCE_F32: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
+    sp_local_ptr=None,
+    sp_multicast_ptr=None,
+    sp_row_offset=0,
+    SP_NUMEL_PER_TOKEN: tl.constexpr = 0,
 ):
     """Variable-count multicast reduce-scatter kernel. One CTA processes one token.
 
@@ -193,6 +198,11 @@ def _multimem_reduce_scatter_v_kernel(
         NUMEL_PER_THREAD: elements per thread per load/store, i.e. 128 / element_bits (constexpr).
         RANK: this rank's index (constexpr).
         WORLD_SIZE: total number of ranks (constexpr).
+        sp_local_ptr, sp_multicast_ptr, sp_row_offset, SP_NUMEL_PER_TOKEN: optional second,
+            uniform bf16 reduce-scatter sharing this kernel's barrier (see
+            multimem_reduce_scatter_v). Token t's row is reduced from row sp_row_offset + t of the
+            multicast buffer into row t of sp_local_ptr, SP_NUMEL_PER_TOKEN 128-bit packs per row.
+            SP_NUMEL_PER_TOKEN == 0 disables it.
     """
     if USE_PDL:
         gdc_wait()
@@ -250,6 +260,49 @@ def _multimem_reduce_scatter_v_kernel(
             x, y, z, w = ld_128(multicast_ptrs, mask=mask, multicast_op=True, reduce_f32=REDUCE_F32)
             st_128(local_ptrs, x, y, z, w, mask=mask, multicast_op=False)
 
+        if SP_NUMEL_PER_TOKEN > 0:
+            # The uniform reduce-scatter's row: the same bf16x2 (f32-accumulated) reduction as
+            # _multimem_reduce_scatter_kernel applies to it.
+            for channel_offset in range(0, SP_NUMEL_PER_TOKEN, BLOCK_SIZE):
+                local_offsets = token_offset * SP_NUMEL_PER_TOKEN + channel_offset + tid
+                mask = channel_offset + tid < SP_NUMEL_PER_TOKEN
+                global_offsets = sp_row_offset * SP_NUMEL_PER_TOKEN + local_offsets
+                multicast_ptrs = (
+                    sp_multicast_ptr.to(tl.pointer_type(tl.uint64)) + global_offsets * 2
+                )
+                local_ptrs = sp_local_ptr.to(tl.pointer_type(tl.uint64)) + local_offsets * 2
+                x, y, z, w = ld_128(multicast_ptrs, mask=mask, multicast_op=True, reduce_f32=False)
+                st_128(local_ptrs, x, y, z, w, mask=mask, multicast_op=False)
+
+
+def _check_sp_reduce_scatter(sp_output, sp_input, sp_symm_mem_hdl, local_tokens, ep_hdl):
+    """Validate the uniform reduce-scatter fused into the RS-V and return its kernel arguments."""
+    assert (
+        sp_output.dtype == sp_input.dtype == torch.bfloat16
+    ), "the fused SP reduce-scatter is bf16"
+    assert sp_output.is_contiguous() and sp_input.is_contiguous()
+    hidden_size = sp_output.shape[-1]
+    assert sp_input.shape[-1] == hidden_size and (hidden_size * 2) % 16 == 0
+    rows = sp_output.numel() // hidden_size
+    assert (
+        rows == local_tokens
+    ), f"the SP reduce-scatter has {rows} rows per rank, the RS-V {local_tokens}"
+    assert (
+        sp_input.numel() == sp_output.numel() * sp_symm_mem_hdl.world_size
+    ), "SP reduce-scatter input numel must be exactly world_size * output numel"
+    assert (
+        sp_input.data_ptr() == sp_symm_mem_hdl.buffer_ptrs[sp_symm_mem_hdl.rank]
+    ), "the SP reduce-scatter input must start its symmetric buffer"
+    # The RS-V's barrier spans the expert group; it covers the SP writes only if every SP
+    # rank is in it.
+    assert sp_symm_mem_hdl.world_size <= ep_hdl.world_size
+    return dict(
+        sp_local_ptr=sp_output,
+        sp_multicast_ptr=sp_symm_mem_hdl.multicast_ptr,
+        sp_row_offset=sp_symm_mem_hdl.rank * rows,
+        SP_NUMEL_PER_TOKEN=hidden_size // 8,
+    )
+
 
 def multimem_reduce_scatter_v(
     output_tensor: torch.Tensor,
@@ -259,6 +312,9 @@ def multimem_reduce_scatter_v(
     ep_max_tokens: torch.Tensor,
     per_rank_max_tokens: int,
     input_byte_offset: int = 0,
+    sp_output: Optional[torch.Tensor] = None,
+    sp_input: Optional[torch.Tensor] = None,
+    sp_symm_mem_hdl: Optional[_SymmetricMemory] = None,
     **kwargs,
 ) -> torch.Tensor:
     """Variable-count multicast reduce-scatter for a single 2-D tensor.
@@ -285,6 +341,14 @@ def multimem_reduce_scatter_v(
             as min(per_rank_max_tokens, MAX_NUM_BLOCKS).
         input_byte_offset: byte offset of input_tensor within the symmetric memory
             buffer (for packing multiple tensors into one buffer; 0 otherwise).
+        sp_output, sp_input, sp_symm_mem_hdl: optionally, a sequence-parallel bf16
+            reduce-scatter to run in the same kernel, behind the same single barrier:
+            sp_input (a symmetric buffer of sp_symm_mem_hdl's group, at the start of the buffer)
+            holds world_size * local_tokens rows and sp_output receives this rank's local_tokens
+            rows, exactly as multimem_reduce_scatter(sp_output, sp_input, sp_symm_mem_hdl) would
+            compute them (the same multimem reduction per element, so the same bits). Every rank
+            of sp_symm_mem_hdl's group must also be in symm_mem_hdl's group, whose barrier then
+            orders both buffers.
 
     Returns:
         output_tensor populated with this rank's reduced token outputs.
@@ -328,6 +392,14 @@ def multimem_reduce_scatter_v(
     numel_per_token = (hidden_size + numel_per_thread - 1) // numel_per_thread
 
     block_size = min(triton.next_power_of_2(numel_per_token), MAX_BLOCK_SIZE)
+    sp_kwargs = {}
+    if sp_output is not None:
+        sp_kwargs = _check_sp_reduce_scatter(
+            sp_output, sp_input, sp_symm_mem_hdl, local_tokens, symm_mem_hdl
+        )
+        block_size = max(
+            block_size, min(triton.next_power_of_2(sp_kwargs["SP_NUMEL_PER_TOKEN"]), MAX_BLOCK_SIZE)
+        )
     num_warps = max(1, block_size // WARP_SIZE)
     num_blocks = min(per_rank_max_tokens, MAX_NUM_BLOCKS)
 
@@ -347,6 +419,7 @@ def multimem_reduce_scatter_v(
         WORLD_SIZE=symm_mem_hdl.world_size,
         REDUCE_F32=reduce_f32,
         num_warps=num_warps,
+        **sp_kwargs,
         **pdl_kwargs(),
     )
 
@@ -382,6 +455,10 @@ def _multimem_all_gatherv_3tensor_kernel(
     RANK: tl.constexpr,
     WORLD_SIZE: tl.constexpr,
     USE_PDL: tl.constexpr = False,
+    sp_local_ptr=None,
+    sp_multicast_ptr=None,
+    sp_row_offset=0,
+    SP_NUMEL_PER_TOKEN: tl.constexpr = 0,
 ):
     """Variable-count multicast all-gather for three tensors in a single kernel.
 
@@ -417,6 +494,10 @@ def _multimem_all_gatherv_3tensor_kernel(
         BITS_0/1/2: load/store width in bits (128 or 64) for each tensor (constexpr).
         RANK: this rank's index (constexpr).
         WORLD_SIZE: total number of ranks (constexpr).
+        sp_local_ptr, sp_multicast_ptr, sp_row_offset, SP_NUMEL_PER_TOKEN: optional fourth,
+            uniform 128-bit all-gather sharing the barrier (see multimem_all_gatherv_3tensor):
+            local row t goes to row sp_row_offset + t of the multicast buffer, at the buffer's
+            start, SP_NUMEL_PER_TOKEN 128-bit packs per row. 0 disables it.
     """
     if USE_PDL:
         gdc_wait()
@@ -511,6 +592,19 @@ def _multimem_all_gatherv_3tensor_kernel(
                 local_ptrs = local_ptr_2.to(tl.pointer_type(tl.uint64)) + local_offsets
                 x, y = ld_64(local_ptrs, mask=mask)
                 st_64(multicast_ptrs, x, y, mask=mask, multicast_op=True)
+
+        # --- Optional uniform (sequence-parallel) tensor, at a fixed row offset ---
+        if SP_NUMEL_PER_TOKEN > 0:
+            for channel_offset in range(0, SP_NUMEL_PER_TOKEN, BLOCK_SIZE):
+                local_offsets = token_offset * SP_NUMEL_PER_TOKEN + channel_offset + tid
+                mask = channel_offset + tid < SP_NUMEL_PER_TOKEN
+                global_offsets = sp_row_offset * SP_NUMEL_PER_TOKEN + local_offsets
+                multicast_ptrs = (
+                    sp_multicast_ptr.to(tl.pointer_type(tl.uint64)) + global_offsets * 2
+                )
+                local_ptrs = sp_local_ptr.to(tl.pointer_type(tl.uint64)) + local_offsets * 2
+                x, y, z, w = ld_128(local_ptrs, mask=mask, multicast_op=False)
+                st_128(multicast_ptrs, x, y, z, w, mask=mask, multicast_op=True)
 
     # Blocks with pid >= ep_max_tokens returned above without reaching the barrier.
     symm_mem_sync_end(
@@ -641,6 +735,9 @@ def multimem_all_gatherv_3tensor(
     output_byte_offset_0: int = 0,
     output_byte_offset_1: int = 0,
     output_byte_offset_2: int = 0,
+    sp_output: Optional[torch.Tensor] = None,
+    sp_input: Optional[torch.Tensor] = None,
+    sp_symm_mem_hdl: Optional[_SymmetricMemory] = None,
     **kwargs,
 ) -> tuple:
     """Variable-count multicast all-gather for three tensors in a single kernel launch.
@@ -674,6 +771,13 @@ def multimem_all_gatherv_3tensor(
             min(per_rank_max_tokens, MAX_NUM_BLOCKS).
         output_byte_offset_0/1/2: byte offset of each tensor within its symmetric memory
             buffer (for packing multiple tensors into one buffer; 0 otherwise).
+        sp_output, sp_input, sp_symm_mem_hdl: optionally, a sequence-parallel all-gather in
+            the same kernel, behind the same single barrier: sp_input (local_tokens rows,
+            16-byte rows) is written at row sp_symm_mem_hdl.rank * local_tokens of sp_output,
+            the start of sp_symm_mem_hdl's symmetric buffer, on every rank of its group: what
+            multimem_all_gather(sp_output, sp_input, sp_symm_mem_hdl) writes. Every rank of
+            that group must also be in symm_mem_hdl_0's group, whose barrier then covers the
+            writes.
 
     Returns:
         Tuple of (output_tensor_0, output_tensor_1, output_tensor_2) with all ranks'
@@ -738,6 +842,28 @@ def multimem_all_gatherv_3tensor(
     # Use the largest block size so all threads are occupied for at least one tensor;
     # smaller tensors mask out excess threads via a mask inside the kernel.
     block_size = max(block_size_0, block_size_1, block_size_2)
+    sp_kwargs = {}
+    if sp_input is not None:
+        assert sp_input.is_contiguous() and sp_output.is_contiguous()
+        assert sp_input.dtype == sp_output.dtype
+        row_bytes = sp_input.numel() * sp_input.element_size() // local_tokens
+        assert (
+            sp_input.numel() % local_tokens == 0 and row_bytes % 16 == 0
+        ), "the fused SP all-gather needs local_tokens rows of a 16-byte multiple"
+        assert (
+            sp_output.numel() == sp_input.numel() * sp_symm_mem_hdl.world_size
+        ), "SP all-gather output numel must be exactly world_size * input numel"
+        assert (
+            sp_output.data_ptr() == sp_symm_mem_hdl.buffer_ptrs[sp_symm_mem_hdl.rank]
+        ), "the SP all-gather output must start its symmetric buffer"
+        assert sp_symm_mem_hdl.world_size <= symm_mem_hdl_0.world_size
+        sp_kwargs = dict(
+            sp_local_ptr=sp_input,
+            sp_multicast_ptr=sp_symm_mem_hdl.multicast_ptr,
+            sp_row_offset=sp_symm_mem_hdl.rank * local_tokens,
+            SP_NUMEL_PER_TOKEN=row_bytes // 16,
+        )
+        block_size = max(block_size, min(triton.next_power_of_2(row_bytes // 16), MAX_BLOCK_SIZE))
     num_warps = max(1, block_size // WARP_SIZE)
     num_blocks = min(per_rank_max_tokens, MAX_NUM_BLOCKS)
 
@@ -768,6 +894,7 @@ def multimem_all_gatherv_3tensor(
         RANK=symm_mem_hdl_0.rank,
         WORLD_SIZE=symm_mem_hdl_0.world_size,
         num_warps=num_warps,
+        **sp_kwargs,
         **pdl_kwargs(),
     )
 

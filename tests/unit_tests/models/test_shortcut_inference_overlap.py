@@ -19,6 +19,16 @@ from tests.unit_tests.models.test_shortcut_block import (
 
 
 @pytest.fixture(autouse=True)
+def preset_moe_stream(monkeypatch):
+    """Keep setup from creating the process-wide routed-expert stream; tests that need the real
+    stream reset it to None. FlashInfer's reserved-SM variable is restored after each test."""
+    monkeypatch.setattr(ShortcutMoEBlock, "_moe_overlap_stream", SimpleNamespace())
+    monkeypatch.setattr(ShortcutMoEBlock, "_moe_green_context", None)
+    monkeypatch.setenv("FLASHINFER_TRTLLM_MOE_OVERLAP_RESERVED_SMS", "0")
+    monkeypatch.delenv("FLASHINFER_TRTLLM_MOE_OVERLAP_RESERVED_SMS")
+
+
+@pytest.fixture(autouse=True)
 def shortcut_norm(monkeypatch):
     """Use a lightweight norm for guard tests and graph fixtures."""
     monkeypatch.setattr(
@@ -145,11 +155,13 @@ def test_overlap_graph_replay_preserves_inputs_and_updates_live_cache_once(
         shortcut_module, "TransformerLayer", Compute if predecessor == "attention" else type(None)
     )
     monkeypatch.setattr(shortcut_module, "NVLSAllGatherVDispatcher", Dispatcher)
+    # The production routed-expert stream (in a green context where supported), created fresh
+    # by setup_inference_overlap.
+    monkeypatch.setattr(ShortcutMoEBlock, "_moe_overlap_stream", None)
     block = ShortcutMoEBlock(Compute(config), _FakeMoE(config), overlap_a2a=False).eval().cuda()
     block.setup_inference_overlap()
+    assert ShortcutMoEBlock._moe_overlap_stream is not None
     block.moe_layer.mlp.token_dispatcher = Dispatcher()
-    side = torch.cuda.Stream()
-    monkeypatch.setattr(ShortcutMoEBlock, "_moe_overlap_stream", side)
     monkeypatch.setattr(block, "_read_shortcut_hidden", lambda hidden, **kwargs: hidden)
 
     def route(shortcut_hidden, *, padding_mask, **kwargs):

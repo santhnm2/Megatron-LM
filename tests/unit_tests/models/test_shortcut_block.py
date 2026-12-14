@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import os
 from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
@@ -462,7 +463,7 @@ def test_parallel_stream_is_initialized_once(monkeypatch):
 
 
 def test_inference_moe_stream_has_default_priority(monkeypatch):
-    """Inference routed-expert compute must not outrank the mixer on the main stream."""
+    """Without green contexts, the routed-expert stream is a plain default-priority stream."""
     streams = []
 
     def make_stream(**kwargs):
@@ -472,6 +473,9 @@ def test_inference_moe_stream_has_default_priority(monkeypatch):
 
     monkeypatch.setattr(ShortcutMoEBlock, "_parallel_stream", None)
     monkeypatch.setattr(ShortcutMoEBlock, "_moe_overlap_stream", None)
+    monkeypatch.setattr(
+        torch.cuda, "green_contexts", SimpleNamespace(SUPPORTED=False), raising=False
+    )
     monkeypatch.setattr(torch.cuda, "Stream", make_stream)
 
     moe_stream = ShortcutMoEBlock._get_moe_overlap_stream()
@@ -481,6 +485,117 @@ def test_inference_moe_stream_has_default_priority(monkeypatch):
     assert a2a_stream is not moe_stream
     assert a2a_stream.priority == -1
     assert streams == [moe_stream, a2a_stream]
+
+
+@pytest.mark.parametrize(
+    ("sm_count", "expected"), [(152, 64), (148, 64), (132, 56), (8, 8), (16, 8)]
+)
+def test_inference_moe_green_context_sm_count(sm_count, expected):
+    """2/5 of the SMs, rounded up to the green-context granularity of 8."""
+    assert ShortcutMoEBlock._moe_overlap_sm_count(sm_count) == expected
+
+
+_RESERVED_SMS_ENV = "FLASHINFER_TRTLLM_MOE_OVERLAP_RESERVED_SMS"
+
+
+def _unset_reserved_sms(monkeypatch):
+    """Unset FlashInfer's reserved-SM variable for one test (restored afterwards)."""
+    monkeypatch.setenv(_RESERVED_SMS_ENV, "0")
+    monkeypatch.delenv(_RESERVED_SMS_ENV)
+
+
+@pytest.mark.parametrize(("preset", "expected"), [(None, "88"), ("100", "100"), ("8", None)])
+def test_inference_moe_stream_uses_green_context(monkeypatch, preset, expected):
+    """With green contexts, the routed-expert stream belongs to a context of 2/5 of the SMs.
+
+    FlashInfer's cooperative MoE routing must reserve at least the SMs outside it.
+    """
+    created = []
+
+    class FakeGreenContext:
+        @staticmethod
+        def create(*, num_sms, device_id):
+            ctx = SimpleNamespace(num_sms=num_sms, device_id=device_id)
+            ctx.Stream = lambda: SimpleNamespace(ctx=ctx, priority=0)
+            created.append(ctx)
+            return ctx
+
+    monkeypatch.setattr(ShortcutMoEBlock, "_moe_overlap_stream", None)
+    monkeypatch.setattr(ShortcutMoEBlock, "_moe_green_context", None)
+    monkeypatch.setattr(
+        torch.cuda,
+        "green_contexts",
+        SimpleNamespace(SUPPORTED=True, GreenContext=FakeGreenContext),
+        raising=False,
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(multi_processor_count=152),
+    )
+    _unset_reserved_sms(monkeypatch)
+    if preset is not None:
+        monkeypatch.setenv(_RESERVED_SMS_ENV, preset)
+    if expected is None:
+        with pytest.raises(RuntimeError, match=_RESERVED_SMS_ENV):
+            ShortcutMoEBlock._get_moe_overlap_stream()
+        assert not created
+        return
+
+    stream = ShortcutMoEBlock._get_moe_overlap_stream()
+    assert os.environ[_RESERVED_SMS_ENV] == expected
+    assert ShortcutMoEBlock._get_moe_overlap_stream() is stream
+    assert len(created) == 1
+    assert (created[0].num_sms, created[0].device_id) == (64, 3)
+    assert stream.ctx is created[0] is ShortcutMoEBlock._moe_green_context
+    assert stream.priority == 0
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not getattr(getattr(torch.cuda, "green_contexts", None), "SUPPORTED", False),
+    reason="needs CUDA green contexts",
+)
+def test_inference_moe_green_context_confines_graph_replay(monkeypatch):
+    """Kernels captured on the routed-expert stream inside a fork/join graph replay on its SMs only."""
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def record_sm(out):
+        pid = tl.program_id(0)
+        sm = tl.inline_asm_elementwise(
+            "mov.u32 $0, %smid;", "=r,r", [pid], dtype=tl.int32, is_pure=False, pack=1
+        )
+        tl.store(out + pid, sm)
+
+    monkeypatch.setattr(ShortcutMoEBlock, "_moe_overlap_stream", None)
+    monkeypatch.setattr(ShortcutMoEBlock, "_moe_green_context", None)
+    _unset_reserved_sms(monkeypatch)
+    sm_count = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    limit = ShortcutMoEBlock._moe_overlap_sm_count(sm_count)
+    side = ShortcutMoEBlock._get_moe_overlap_stream()
+    ctas = 64 * sm_count
+    side_sms = torch.full((ctas,), -1, device="cuda", dtype=torch.int32)
+    main_sms = torch.full((ctas,), -1, device="cuda", dtype=torch.int32)
+    main = torch.cuda.Stream()
+    main.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=main):
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            record_sm[(ctas,)](side_sms)
+        record_sm[(ctas,)](main_sms)
+        main.wait_stream(side)
+    side_sms.fill_(-1)
+    main_sms.fill_(-1)
+    graph.replay()
+    torch.cuda.synchronize()
+
+    assert (side_sms >= 0).all() and (main_sms >= 0).all()
+    assert side_sms.unique().numel() <= limit
+    assert main_sms.unique().numel() > limit
 
 
 @pytest.mark.parametrize(

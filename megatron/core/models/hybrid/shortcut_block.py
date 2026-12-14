@@ -17,6 +17,7 @@ device-memory pressure from enabling Shortcut-MoE.
 
 from __future__ import annotations
 
+import os
 from typing import Sequence
 
 import torch
@@ -141,11 +142,17 @@ def group_layers_into_shortcut_blocks(
     return grouped_layers
 
 
+# SMs that FlashInfer TRT-LLM MoE keeps out of its cooperative routing grid.
+_FLASHINFER_MOE_RESERVED_SMS_ENV = "FLASHINFER_TRTLLM_MOE_OVERLAP_RESERVED_SMS"
+
+
 class ShortcutMoEBlock(MegatronModule):
     """Own and execute one attention-layer/shortcut-MoE pair."""
 
     _parallel_stream: torch.cuda.Stream | None = None
     _moe_overlap_stream: torch.cuda.Stream | None = None
+    # Keeps the inference routed-expert stream's green context alive for the process lifetime.
+    _moe_green_context = None
 
     @classmethod
     def _get_a2a_overlap_stream(cls) -> torch.cuda.Stream:
@@ -158,16 +165,60 @@ class ShortcutMoEBlock(MegatronModule):
     def _get_moe_overlap_stream(cls) -> torch.cuda.Stream:
         """Return the process-wide inference stream for routed expert compute.
 
-        It has the default priority, unlike the training all-to-all stream. In inference this
-        stream runs only the routed experts' grouped GEMMs, whose CTAs can each fill an SM;
-        collectives stay on the calling stream. At a higher priority every pending GEMM CTA
-        is scheduled ahead of the main stream's mixer kernels, which then wait for the
-        experts to drain. CUDA graph capture keeps the stream priority on each kernel node,
-        so this also holds on graph replay.
+        In inference this stream runs only the routed experts' grouped GEMMs; collectives stay
+        on the calling stream. Each grouped-GEMM CTA can fill an SM (its whole register file and
+        shared memory), so on a shared device the mixer kernels on the main stream wait for the
+        experts to drain whenever the expert grid covers every SM.
+
+        The stream therefore lives in a CUDA green context that owns a fixed share of the SMs
+        (`_moe_overlap_sm_count`). The main stream stays in the primary context and can use
+        every SM, so the experts never hold more than that share and the mixer always finds the
+        rest free. The partition only places CTAs, so results are unchanged. CUDA graph capture
+        keeps it: kernels captured on this stream replay on the same SMs. It has the default
+        priority, unlike the training all-to-all stream. Without green-context support (torch
+        or driver), it is a plain default-priority stream.
+
+        A cooperative launch on this stream must fit in the green context. FlashInfer's TRT-LLM
+        MoE routing sizes its cooperative grid as the device SM count minus
+        FLASHINFER_TRTLLM_MOE_OVERLAP_RESERVED_SMS (read once, at its first launch), so the
+        reservation is raised to the SMs outside the green context. Create the stream before
+        the first MoE forward (`setup_inference_overlap`).
         """
         if cls._moe_overlap_stream is None:
-            cls._moe_overlap_stream = torch.cuda.Stream()
+            cls._moe_overlap_stream = cls._create_moe_overlap_stream()
         return cls._moe_overlap_stream
+
+    @staticmethod
+    def _moe_overlap_sm_count(device_sm_count: int) -> int:
+        """SMs of the routed-expert green context: 2/5 of the device, rounded up to a multiple of 8.
+
+        Green-context SM groups come in multiples of 8. On a 152-SM GPU this is 64 SMs. The
+        decode experts are bound by HBM bandwidth, so they lose little time on 2/5 of the SMs,
+        while the main stream keeps at least 3/5 of the SMs to itself.
+        """
+        return min(device_sm_count, -(-(device_sm_count * 2 // 5) // 8) * 8)
+
+    @classmethod
+    def _create_moe_overlap_stream(cls) -> torch.cuda.Stream:
+        green_contexts = getattr(torch.cuda, "green_contexts", None)
+        if green_contexts is None or not getattr(green_contexts, "SUPPORTED", False):
+            return torch.cuda.Stream()
+        device = torch.cuda.current_device()
+        sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+        num_sms = cls._moe_overlap_sm_count(sm_count)
+        reserved = os.environ.get(_FLASHINFER_MOE_RESERVED_SMS_ENV)
+        if reserved is None:
+            os.environ[_FLASHINFER_MOE_RESERVED_SMS_ENV] = str(sm_count - num_sms)
+        elif int(reserved) < sm_count - num_sms:
+            raise RuntimeError(
+                f"{_FLASHINFER_MOE_RESERVED_SMS_ENV}={reserved} lets FlashInfer's cooperative MoE "
+                f"routing launch more blocks than the {num_sms} SMs of the routed-expert green "
+                f"context; it must be at least {sm_count - num_sms} (or unset)"
+            )
+        cls._moe_green_context = green_contexts.GreenContext.create(
+            num_sms=num_sms, device_id=device
+        )
+        return cls._moe_green_context.Stream()
 
     def __init__(
         self,
@@ -302,6 +353,7 @@ class ShortcutMoEBlock(MegatronModule):
         """
         if self.route_ready_event is None:
             self.route_ready_event = torch.cuda.Event()
+        self._get_moe_overlap_stream()
         if get_pg_size(self.tp_group) > 1 and not isinstance(
             getattr(self.moe_layer.mlp, "experts", None), InferenceGroupedMLP
         ):

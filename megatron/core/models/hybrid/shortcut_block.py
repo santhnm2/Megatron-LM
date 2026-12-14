@@ -145,6 +145,7 @@ class ShortcutMoEBlock(MegatronModule):
     """Own and execute one attention-layer/shortcut-MoE pair."""
 
     _parallel_stream: torch.cuda.Stream | None = None
+    _moe_overlap_stream: torch.cuda.Stream | None = None
 
     @classmethod
     def _get_a2a_overlap_stream(cls) -> torch.cuda.Stream:
@@ -153,9 +154,20 @@ class ShortcutMoEBlock(MegatronModule):
             cls._parallel_stream = torch.cuda.Stream(priority=-1)
         return cls._parallel_stream
 
-    # Inference reuses this stream only for routed expert compute; its collectives stay on
-    # the calling stream.
-    _get_moe_overlap_stream = _get_a2a_overlap_stream
+    @classmethod
+    def _get_moe_overlap_stream(cls) -> torch.cuda.Stream:
+        """Return the process-wide inference stream for routed expert compute.
+
+        It has the default priority, unlike the training all-to-all stream. In inference this
+        stream runs only the routed experts' grouped GEMMs, whose CTAs can each fill an SM;
+        collectives stay on the calling stream. At a higher priority every pending GEMM CTA
+        is scheduled ahead of the main stream's mixer kernels, which then wait for the
+        experts to drain. CUDA graph capture keeps the stream priority on each kernel node,
+        so this also holds on graph replay.
+        """
+        if cls._moe_overlap_stream is None:
+            cls._moe_overlap_stream = torch.cuda.Stream()
+        return cls._moe_overlap_stream
 
     def __init__(
         self,

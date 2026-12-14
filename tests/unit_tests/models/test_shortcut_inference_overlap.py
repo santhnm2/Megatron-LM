@@ -149,7 +149,7 @@ def test_overlap_graph_replay_preserves_inputs_and_updates_live_cache_once(
     block.setup_inference_overlap()
     block.moe_layer.mlp.token_dispatcher = Dispatcher()
     side = torch.cuda.Stream()
-    monkeypatch.setattr(ShortcutMoEBlock, "_parallel_stream", side)
+    monkeypatch.setattr(ShortcutMoEBlock, "_moe_overlap_stream", side)
     monkeypatch.setattr(block, "_read_shortcut_hidden", lambda hidden, **kwargs: hidden)
 
     def route(shortcut_hidden, *, padding_mask, **kwargs):
@@ -253,7 +253,7 @@ def test_overlap_keeps_every_collective_on_the_calling_stream(monkeypatch):
     block.setup_inference_overlap()
     block.moe_layer.mlp.token_dispatcher = Dispatcher()
     side = torch.cuda.Stream()
-    monkeypatch.setattr(ShortcutMoEBlock, "_parallel_stream", side)
+    monkeypatch.setattr(ShortcutMoEBlock, "_moe_overlap_stream", side)
     monkeypatch.setattr(block, "_read_shortcut_hidden", lambda hidden, **kwargs: hidden)
     streams = {}
 

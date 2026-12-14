@@ -461,6 +461,28 @@ def test_parallel_stream_is_initialized_once(monkeypatch):
     assert first.priority == -1
 
 
+def test_inference_moe_stream_has_default_priority(monkeypatch):
+    """Inference routed-expert compute must not outrank the mixer on the main stream."""
+    streams = []
+
+    def make_stream(**kwargs):
+        stream = SimpleNamespace(priority=kwargs.get("priority", 0))
+        streams.append(stream)
+        return stream
+
+    monkeypatch.setattr(ShortcutMoEBlock, "_parallel_stream", None)
+    monkeypatch.setattr(ShortcutMoEBlock, "_moe_overlap_stream", None)
+    monkeypatch.setattr(torch.cuda, "Stream", make_stream)
+
+    moe_stream = ShortcutMoEBlock._get_moe_overlap_stream()
+    assert ShortcutMoEBlock._get_moe_overlap_stream() is moe_stream
+    assert moe_stream.priority == 0
+    a2a_stream = ShortcutMoEBlock._get_a2a_overlap_stream()
+    assert a2a_stream is not moe_stream
+    assert a2a_stream.priority == -1
+    assert streams == [moe_stream, a2a_stream]
+
+
 @pytest.mark.parametrize(
     ("compute_symbol", "compute", "error"),
     [

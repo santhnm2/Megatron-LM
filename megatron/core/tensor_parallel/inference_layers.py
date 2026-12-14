@@ -24,6 +24,10 @@ from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
 from megatron.core.inference.quantization.utils import MCORE_MXFP8_DEFERRED_ATTR, mm_mxfp8
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.model_parallel_config import ModelParallelConfig
+from megatron.core.ops.collectives.gather_columns import (
+    can_copy_gathered_columns,
+    copy_gathered_columns,
+)
 from megatron.core.ops.collectives.ordered_reduce import (
     ordered_reduce_scatter_shards,
     symm_ordered_reduce_scatter,
@@ -35,6 +39,7 @@ from megatron.core.process_groups_config import ProcessGroupCollection, resolve_
 from megatron.core.tensor_parallel.mappings import (
     gather_from_sequence_parallel_region,
     gather_from_tensor_model_parallel_region,
+    last_dim_columns_of_first_dim_gather,
     reduce_scatter_to_sequence_parallel_region,
 )
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
@@ -918,6 +923,40 @@ def inference_all_gather_from_tensor_model_parallel_region(
             return torch.cat(tensor_list, dim=-1).contiguous()
 
     return gather_from_tensor_model_parallel_region(x, group=tp_group)
+
+
+def inference_gather_last_dim_columns(
+    x: torch.Tensor,
+    tp_group: torch.distributed.ProcessGroup,
+    config: TransformerConfig,
+    column_ranges: list[tuple[int, int]],
+    barrier_before: bool = False,
+) -> torch.Tensor:
+    """Selected columns of the last-dimension all-gather of ``x``, side by side.
+
+    Returns ``torch.cat([g[..., s:e] for s, e in column_ranges], dim=-1)`` for
+    ``g = inference_all_gather_from_tensor_model_parallel_region(x, ...)``, bit for bit, without
+    building ``g``: ``x`` is all-gathered along dim 0 (rank-major, NVLS with NCCL fallback, see
+    `inference_gather_from_sequence_parallel_region`), and one copy kernel moves only the
+    requested columns out of the per-rank chunks: `copy_gathered_columns`, a few large blocks
+    (it often runs beside other streams' kernels, where a grid of many small blocks waits for
+    free SMs), or `last_dim_columns_of_first_dim_gather` for shapes that kernel does not take.
+    A rank that needs a fraction of the gathered width (e.g. its query heads and the shared
+    KV head) copies only that fraction.
+
+    The result is always a new tensor. The NVLS gather lands in the shared "tp" symmetric
+    buffer, and the copy reads it right after on the same stream, before any other
+    collective can reuse that buffer, so the buffer lifetime is the same as the full gather's.
+    ``barrier_before`` is forwarded to the gather (see `multimem_all_gather`).
+    """
+    tp_size = dist.get_world_size(tp_group)
+    if tp_size > 1:
+        (x,) = inference_gather_from_sequence_parallel_region(
+            (x,), tp_group, config, barrier_before=barrier_before
+        )
+    if can_copy_gathered_columns(x, column_ranges):
+        return copy_gathered_columns(x, tp_size, column_ranges)
+    return last_dim_columns_of_first_dim_gather(x, tp_size, column_ranges)
 
 
 def inference_gather_from_sequence_parallel_region(

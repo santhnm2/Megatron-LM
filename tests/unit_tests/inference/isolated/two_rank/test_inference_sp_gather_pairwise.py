@@ -2,11 +2,13 @@
 
 """Inference sequence-parallel all-gathers on the NVLS path, at TP=2 on exactly two ranks.
 
-The DSA indexer's input gather and the hybrid model's LM-head gather use the multimem
-all-gather when the symmetric buffer and the device allow it. An all-gather is exact, so
+The DSA indexer's input gather, the hybrid model's LM-head gather and attention's QKV-column
+gather (fewer KV groups than TP ranks) use the multimem all-gather when the symmetric buffer
+and the device allow it. An all-gather is exact, so
 they must match the NCCL path bit for bit, eagerly and replayed from a CUDA graph.
 """
 
+import contextlib
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +18,9 @@ from megatron.core.extensions.transformer_engine import TELinear, TENorm
 from megatron.core.inference.communication.torch_symm_triton import is_device_nvls_capable
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.inference.utils import InferenceMode
+from megatron.core.models.gpt.gpt_layer_specs import (
+    get_gpt_layer_with_transformer_engine_submodules,
+)
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -23,6 +28,7 @@ from megatron.core.tensor_parallel import inference_layers
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import MLATransformerConfig, TransformerConfig
+from megatron.core.transformer.attention import SelfAttention
 from megatron.core.transformer.experimental_attention_variant.dsa import (
     DSAIndexer,
     DSAIndexerSubmodules,
@@ -261,3 +267,132 @@ def test_lm_head_gather_takes_the_multimem_path(tp2_runtime, multimem_calls):
         assert logits.shape == (1, 3, 128)
         assert torch.equal(logits, reference[0][0])
         _replay_matches(forward, hidden, reference)
+
+
+@pytest.fixture
+def cat_widths(monkeypatch):
+    """Record the output width of every last-dimension ``torch.cat`` (the full concatenation
+    of the gathered columns used to be one)."""
+    widths = []
+    original = torch.cat
+
+    def record(tensors, dim=0, **kwargs):
+        if dim in (-1, tensors[0].dim() - 1):
+            widths.append(sum(t.size(-1) for t in tensors))
+        return original(tensors, dim, **kwargs)
+
+    monkeypatch.setattr(torch, "cat", record)
+    return widths
+
+
+@torch.inference_mode()
+def test_column_gather_copies_only_the_selected_columns(tp2_runtime, multimem_calls, cat_widths):
+    group = tp2_runtime.tp
+    config = SimpleNamespace(inference_disable_triton_nvls_kernels=False)
+    cols = 48
+    # Ranges in the full rank-ordered gather (width 96): one straddles the two ranks' chunks.
+    ranges = [(32, 64), (80, 96)]
+    inputs = [(_rank_randn(6, 1, cols, seed=s),) for s in (8, 9)]
+    # Reference: the full last-dimension gather (NCCL), then the slices.
+    reference = []
+    for (x,) in inputs:
+        full = inference_layers.gather_from_tensor_model_parallel_region(x, group=group)
+        reference.append((torch.cat([full[..., s:e] for s, e in ranges], dim=-1),))
+    cat_widths.clear()
+
+    def forward(x):
+        return (inference_layers.inference_gather_last_dim_columns(x, group, config, ranges, True),)
+
+    (out,) = forward(*inputs[0])
+    assert multimem_calls == [True]
+    assert out.shape == (6, 1, 48) and torch.equal(out, reference[0][0])
+    _replay_matches(forward, inputs, reference)
+    # The selected columns are copied straight out of the gathered chunks: nothing
+    # concatenates the full width of 96.
+    assert max(cat_widths, default=0) < 96
+
+    # Ineligible input (byte size not a multiple of 16): NCCL, same result.
+    multimem_calls.clear()
+    odd = _rank_randn(3, 1, 5, seed=10)
+    full = inference_layers.gather_from_tensor_model_parallel_region(odd, group=group)
+    out = inference_layers.inference_gather_last_dim_columns(odd, group, config, [(1, 2), (3, 8)])
+    assert multimem_calls == []
+    assert torch.equal(out, torch.cat([full[..., 1:2], full[..., 3:8]], dim=-1))
+
+
+def _reference_qkv(attention, mixed_qkv, output_gate):
+    """The rank's query, key, value (and gate) from the full last-dimension gather of its QKV
+    columns: slice the rank's KV group, split it, then keep the rank's query and gate heads."""
+    config, hn = attention.config, attention.hidden_size_per_attention_head
+    full = inference_layers.gather_from_tensor_model_parallel_region(
+        mixed_qkv, group=attention.pg_collection.tp
+    )
+    ranks_per_group = TP_SIZE // config.num_query_groups
+    group, sub = divmod(torch.distributed.get_rank(attention.pg_collection.tp), ranks_per_group)
+    width = full.size(-1) // config.num_query_groups
+    columns = full[..., group * width : (group + 1) * width]
+    heads = config.num_attention_heads // config.num_query_groups
+    split = [heads * hn] + ([heads * hn] if output_gate else []) + [hn, hn]
+    parts = list(torch.split(columns, split, dim=-1))
+    for i in range(2 if output_gate else 1):  # query, gate: this rank's heads
+        part = parts[i].reshape(*parts[i].shape[:2], -1, hn)
+        parts[i] = part[:, :, sub * heads // ranks_per_group : (sub + 1) * heads // ranks_per_group]
+    for i in (-2, -1):
+        parts[i] = parts[i].unsqueeze(2)
+    query, *rest = parts
+    if output_gate:
+        gate, key, value = rest
+        return query, key, value, gate
+    return (query, *rest)
+
+
+@pytest.mark.parametrize("output_gate", [False, True])
+@torch.inference_mode()
+def test_attention_qkv_column_gather_matches_the_full_gather(
+    tp2_runtime, multimem_calls, cat_widths, output_gate
+):
+    """With fewer KV groups than TP ranks, each rank keeps its own query (and gate) heads and
+    its group's key and value from the all-gathered QKV columns. The inference (NVLS) and the
+    training (NCCL) paths give exactly the heads of the full gather, and neither concatenates
+    the full gathered width. The second rank's query heads span both ranks' columns."""
+    clear_nvte_env_vars()
+    model_parallel_cuda_manual_seed(123)
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=128,
+        num_attention_heads=4,
+        num_query_groups=1,
+        attention_output_gate=output_gate,
+        use_cpu_initialization=True,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        tensor_model_parallel_size=TP_SIZE,
+    )
+    attention = (
+        SelfAttention(
+            config,
+            get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
+            layer_number=1,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=["tp", "cp", "dp"]
+            ),
+        )
+        .cuda()
+        .eval()
+    )
+    generator = torch.Generator(device="cuda").manual_seed(11)  # the same input on both ranks
+    hidden = torch.randn(8, 1, 128, generator=generator, device="cuda", dtype=torch.bfloat16)
+    mixed_qkv, _ = attention.linear_qkv(hidden)
+    full_width = TP_SIZE * mixed_qkv.size(-1)
+    reference = _reference_qkv(attention, mixed_qkv, output_gate)
+    cat_widths.clear()
+
+    for inference in (False, True):
+        multimem_calls.clear()
+        with InferenceMode.active() if inference else contextlib.nullcontext():
+            outputs = attention.get_query_key_value_tensors(hidden, output_gate=output_gate)
+        assert multimem_calls == ([True] if inference else [])
+        assert len(outputs) == len(reference)
+        for out, ref in zip(outputs, reference):
+            assert out.shape == ref.shape and torch.equal(out, ref)
+    assert max(cat_widths, default=0) < full_width

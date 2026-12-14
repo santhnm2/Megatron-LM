@@ -457,6 +457,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "all-to-all fallbacks. Replay coverage includes one and several partials per rank.",
     ),
     KernelEntry(
+        name="gathered_column_copy",
+        sources=("megatron/core/ops/collectives/gather_columns.py",),
+        tests=(K + "test_gather_columns_kernels.py",),
+        kind="triton",
+        training_path=False,
+        notes="Pure 128-bit copy of column ranges of a last-dimension all-gather out of the "
+        "first-dimension one (inference QKV-column gather with fewer KV groups than TP ranks).",
+    ),
+    KernelEntry(
         name="ordered_row_linear",
         sources=("megatron/core/ops/linear/ordered.py",),
         tests=(K + "test_ordered_reduce_kernels.py",),

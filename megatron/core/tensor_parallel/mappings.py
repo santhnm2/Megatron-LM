@@ -577,6 +577,28 @@ def reduce_scatter_to_sequence_parallel_region(
     )
 
 
+def last_dim_columns_of_first_dim_gather(gathered, world_size, column_ranges):
+    """Selected columns of a last-dimension all-gather, read from a first-dimension one.
+
+    ``gathered`` is the rank-major first-dimension all-gather of per-rank tensors with ``c``
+    columns. Returns ``torch.cat([g[..., s:e] for s, e in column_ranges], dim=-1)``, where
+    ``g`` is the last-dimension all-gather of the same tensors (rank ``r``'s columns at
+    ``[r * c, (r + 1) * c)``), with a single copy of only the selected columns: ``g`` is not
+    built. Always returns a new tensor. Autograd-compatible (slices and one cat).
+    """
+    chunks = gathered.view(world_size, gathered.size(0) // world_size, *gathered.shape[1:])
+    cols = gathered.size(-1)
+    pieces = []
+    for start, end in column_ranges:
+        assert 0 <= start < end <= world_size * cols, f"column range {(start, end)} out of bounds"
+        while start < end:
+            rank, offset = divmod(start, cols)
+            width = min(end - start, cols - offset)
+            pieces.append(chunks[rank, ..., offset : offset + width])
+            start += width
+    return torch.cat(pieces, dim=-1)
+
+
 def all_gather_last_dim_from_tensor_parallel_region(input_, group=None):
     """Wrapper for autograd function: forward: AG, backward RS <last dim>"""
     group = get_tensor_model_parallel_group_if_none(group)

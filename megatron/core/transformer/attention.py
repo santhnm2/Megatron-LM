@@ -29,10 +29,11 @@ from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     warn_global_process_group_fallback,
 )
-from megatron.core.tensor_parallel.inference_layers import (
-    inference_all_gather_from_tensor_model_parallel_region,
+from megatron.core.tensor_parallel.inference_layers import inference_gather_last_dim_columns
+from megatron.core.tensor_parallel.mappings import (
+    gather_from_sequence_parallel_region,
+    last_dim_columns_of_first_dim_gather,
 )
-from megatron.core.tensor_parallel.mappings import all_gather_last_dim_from_tensor_parallel_region
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import (
     MegatronModule,
@@ -2220,6 +2221,27 @@ class SelfAttention(Attention):
                 "TP",
             )
 
+    def _gathered_qkv_column_ranges(
+        self, num_query_heads_per_group: int, output_gate: bool
+    ) -> list[tuple[int, int]]:
+        """Column ranges of the all-gathered QKV that this rank needs, when there are fewer
+        KV groups than TP ranks: its q_heads, its gate heads (``output_gate``), then its
+        group's k_head and v_head. Columns are those of the full, rank-ordered gather."""
+        hn = self.hidden_size_per_attention_head
+        ranks_per_group = self.world_size // self.config.num_query_groups
+        tp_rank = get_pg_rank(self.pg_collection.tp)
+        group, sub = divmod(tp_rank, ranks_per_group)
+        group_width = (num_query_heads_per_group * (2 if output_gate else 1) + 2) * hn
+        query_width = num_query_heads_per_group // ranks_per_group * hn
+        start = group * group_width + sub * query_width
+        ranges = [(start, start + query_width)]
+        if output_gate:
+            gate_start = start + num_query_heads_per_group * hn
+            ranges.append((gate_start, gate_start + query_width))
+        group_end = (group + 1) * group_width
+        ranges.append((group_end - 2 * hn, group_end))
+        return ranges
+
     def get_query_key_value_tensors(
         self,
         hidden_states: Tensor,
@@ -2252,29 +2274,41 @@ class SelfAttention(Attention):
             # q1 q2 k1 v1 | q3 q4 k2 v2 | q5 q6 k3 v3 | ...
             # When tp_size > num_kv_heads, we split "q1 q2 k1 v1" over multiple
             # ranks, so a rank does not have a clean partitioning of just the q_heads
-            # it needs. Instead, we perform the following steps:
-            # 1. Assemble the full "q1 q2 k1 v1 | q3 q4 k2 v2 | q5 q6 k3 v3 | ..."
-            #    through an AG.
-            # 2. Pull out the right slice (e.g., "q1 q2 k1 v1" or "q3 q4 k2 v2").
-            # 3. Split q_heads (e.g., q1, q2), k_heads (e.g., k1), v_heads (e.g., v1).
-            # 4. Further index into query to get only the q_heads that this rank is
-            #    responsible for (e.g., q1).
-            # The block of code below performs steps 1 and 2.
+            # it needs (a rank's columns need not even end on a head boundary). Instead,
+            # we all-gather every rank's columns and keep only the ones this rank needs:
+            # its own q_heads (e.g., q1, or q2), the matching gate heads if any, and its
+            # group's k_head and v_head (e.g., k1, v1). They are assembled side by side,
+            # so the result looks like the columns of one group with only this rank's
+            # q_heads: "q1 k1 v1" on the first rank, "q2 k1 v1" on the second.
+            column_ranges = self._gathered_qkv_column_ranges(num_query_heads_per_group, output_gate)
             if InferenceMode.is_active():
                 # The NVLS all-gather, with NCCL as its fallback. It reuses the symmetric
                 # buffer that linear_qkv's input all-gather filled, so it barriers first.
-                mixed_qkv = inference_all_gather_from_tensor_model_parallel_region(
-                    mixed_qkv, self.pg_collection.tp, self.config, barrier_before=True
+                # Only the selected columns are copied out of the gathered chunks: the
+                # full concatenated QKV width is never materialized. The copy is a new
+                # tensor made right after the gather on the same stream, so nothing reads
+                # the shared buffer after the next collective may reuse it.
+                mixed_qkv = inference_gather_last_dim_columns(
+                    mixed_qkv,
+                    self.pg_collection.tp,
+                    self.config,
+                    column_ranges,
+                    barrier_before=True,
                 )
             else:
-                mixed_qkv = all_gather_last_dim_from_tensor_parallel_region(
-                    mixed_qkv, group=self.pg_collection.tp
+                # The same selection from the NCCL first-dimension gather. Its backward
+                # reduce-scatters the gradients of the gathered columns, as the last-dimension
+                # gather's did.
+                mixed_qkv = last_dim_columns_of_first_dim_gather(
+                    gather_from_sequence_parallel_region(mixed_qkv, group=self.pg_collection.tp),
+                    self.world_size,
+                    column_ranges,
                 )
-            idx = get_pg_rank(self.pg_collection.tp) // (
-                self.world_size // self.config.num_query_groups
-            )
-            size = mixed_qkv.size()[-1] // self.config.num_query_groups
-            mixed_qkv = mixed_qkv[:, :, idx * size : (idx + 1) * size]
+            # The group's (num_q_heads / num_kv_heads) q_heads are split over its ranks.
+            num_query_heads_per_group //= self.world_size // self.config.num_query_groups
+            num_qkv_heads_per_group = num_query_heads_per_group + 2
+            if output_gate:
+                num_qkv_heads_per_group += num_query_heads_per_group
 
         # If no output gate: [sq, b, hp] --> [sq, b, ng, (np/ng + 2) * hn]
         # If have output gate: [sq, b, hp] --> [sq, b, ng, (2 * np/ng + 2) * hn]
@@ -2323,18 +2357,6 @@ class SelfAttention(Attention):
         # Query [sq, b, ng, np/ng * hn] -> [sq, b, np, hn]
         query = query.reshape(query.size(0), query.size(1), -1, self.hidden_size_per_attention_head)
 
-        if self.config.num_query_groups < self.world_size:
-            # query above corresponds to (num_q_heads / num_kv_heads) q_heads.
-            # Index appropriately into query to get (num_q_heads / tp_size) q_heads.
-            # This is step 4 in the list of steps above.
-            idx = get_pg_rank(self.pg_collection.tp) % (
-                self.world_size // self.config.num_query_groups
-            )
-            size = self.num_attention_heads_per_partition // (
-                self.world_size // self.config.num_query_groups
-            )
-            query = query[:, :, idx * size : (idx + 1) * size, :]
-
         if self.q_layernorm is not None:
             query = apply_module(self.q_layernorm)(query)
 
@@ -2347,12 +2369,6 @@ class SelfAttention(Attention):
         if output_gate:
             # Gate [sq, b, ng, np/ng * hn] -> [sq, b, np, hn]
             gate = gate.reshape(*gate.shape[:2], -1, self.hidden_size_per_attention_head)
-            if self.config.num_query_groups < self.world_size:
-                idx = get_pg_rank(self.tp_group) % (self.world_size // self.config.num_query_groups)
-                size = self.num_attention_heads_per_partition // (
-                    self.world_size // self.config.num_query_groups
-                )
-                gate = gate[:, :, idx * size : (idx + 1) * size, :]
             return query, key, value, gate
 
         return query, key, value

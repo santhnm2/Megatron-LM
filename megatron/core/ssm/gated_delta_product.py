@@ -1371,7 +1371,9 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         # shared dynamic path can flatten it without copying a transposed result.
         if zVKQba.shape[1] > 1:
             y = rearrange(core_attn_out, "n t h d -> n t (h d)")
-            return self.norm(y, z.contiguous()) if self.rmsnorm else y
+            # z is a column slice of the (n, t)-row-dense projection: the gated norm flattens
+            # it to (n * t, d) as a view and reads its rows by stride, so it needs no copy.
+            return self.norm(y, z) if self.rmsnorm else y
 
         # ``_postprocess`` returns sequence-first; the transpose is free at l == 1.
         return self._postprocess(core_attn_out, z, runtime_cp=runtime_cp).transpose(0, 1)

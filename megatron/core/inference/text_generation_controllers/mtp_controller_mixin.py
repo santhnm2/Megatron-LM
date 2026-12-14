@@ -26,7 +26,11 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from megatron.core.inference.communication_utils import broadcast_from_last_pipeline_stage
-from megatron.core.inference.text_generation_controllers.mtp_utils_triton import HAVE_TRITON
+from megatron.core.inference.text_generation_controllers.mtp_utils_triton import (
+    HAVE_TRITON,
+    mtp_draft_tail,
+    mtp_stage_fixed_inputs,
+)
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.parallel_state import TeardownStage, register_model_parallel_teardown
 from megatron.core.tensor_parallel.inference_layers import (
@@ -827,23 +831,11 @@ class MTPControllerMixin:
             `_mtp_commit_graph_inputs`).
         """
         num_slots = self.num_speculative_tokens + 1
-        rows = self._mtp_commit_row_indices(padded_count)
-        request = torch.div(rows, num_slots, rounding_mode="floor")
-        accepted = self._accepted_token_counts_per_request[:padded_count].to(torch.int64)
-        draft_slot = (rows - request * num_slots) == accepted[request]
-        active = self._mtp_commit_counts[0]
-        last_map_row = self._mtp_commit_counts[1] - 1
-        token_row_map = self._mtp_token_row_map_buf
-        # Padded rows past the map are clamped here and zeroed below.
-        hidden_rows = token_row_map[torch.minimum(rows, last_map_row)]
-        token_rows = token_row_map[torch.minimum(rows + 1, last_map_row)]
-        # The draft-0 row takes depth 0's inputs: the last accepted main hidden (already in the
-        # main forward's row order) and the newly sampled base token.
-        last_accepted = self._last_accepted_seq_indices_buf[:padded_count][request]
-        hidden_rows = torch.where(draft_slot, last_accepted, hidden_rows)
+        # Row r * num_slots + j of the forward is main row r * num_slots + j (checks capacity).
+        self._mtp_commit_row_indices(padded_count)
         if gather_hidden:
-            # Over NVLS when eligible; the index_select below copies the rows out of the
-            # symmetric buffer before the MTP forward's next collective on it.
+            # Over NVLS when eligible; the staging kernel copies the rows out of the symmetric
+            # buffer before the MTP forward's next collective on it.
             (hidden_states,) = inference_gather_from_sequence_parallel_region(
                 (hidden_states,), self.inference_wrapped_model.tp_group, self.model_config
             )
@@ -854,29 +846,24 @@ class MTPControllerMixin:
         if self._sp_enabled:
             # This rank's shard of the rows, the one `scatter_to_sequence_parallel_region` keeps.
             first_row = get_pg_rank(self.inference_wrapped_model.tp_group) * hidden.shape[0]
-            hidden_rows = hidden_rows[first_row : first_row + hidden.shape[0]]
-        torch.index_select(
-            hidden_states, 0, hidden_rows.clamp(min=0, max=hidden_states.shape[0] - 1), out=hidden
-        )
-        input_ids = context.gpu_view.token_to_input_ids
-        input_tokens = input_ids.index_select(0, token_rows.clamp(max=input_ids.shape[0] - 1))
-        sampled = self._sampled_tokens_cuda[:padded_count][request].to(input_tokens.dtype)
-        # Rows past the real requests read padding (or clamped) main-forward rows: zero them.
-        real_rows = active * num_slots
-        padding_row = rows >= real_rows
-        token_ids[0].copy_(
-            torch.where(draft_slot, sampled, input_tokens).masked_fill_(padding_row, 0)
-        )
-        hidden.masked_fill_(padding_row[first_row : first_row + hidden.shape[0]].view(-1, 1, 1), 0)
-        # Each request's draft-0 row; padding requests point at their first (dummy) row.
-        first_slots = self._mtp_commit_row_indices_buf[: padded_count * num_slots : num_slots]
-        torch.add(first_slots, accepted.clamp(min=0, max=num_slots - 1), out=draft_rows)
-        padding_request = torch.div(first_slots, num_slots, rounding_mode="floor") >= active
-        draft_rows.copy_(torch.where(padding_request, first_slots, draft_rows))
         # Point the real token count at the forward's rows whatever the dispatcher: besides the
         # NVLS routing mask, it bounds the padding rows zeroed ahead of FP8/FP4 GEMMs, which
         # would otherwise carry stale attention output into the projection's amax.
-        context.gpu_view.real_token_count.copy_(real_rows.view(1))
+        mtp_stage_fixed_inputs(
+            main_hidden=hidden_states,
+            token_row_map=self._mtp_token_row_map_buf,
+            counts=self._mtp_commit_counts,
+            accepted_counts=self._accepted_token_counts_per_request,
+            last_accepted=self._last_accepted_seq_indices_buf,
+            input_ids=context.gpu_view.token_to_input_ids,
+            sampled_tokens=self._sampled_tokens_cuda,
+            hidden=hidden,
+            token_ids=token_ids[0],
+            draft_rows=draft_rows,
+            real_token_count=context.gpu_view.real_token_count,
+            num_slots=num_slots,
+            first_row=first_row,
+        )
         return inputs
 
     def _mtp_commit_staging_graph_key(self, context, padded_count: int) -> Optional[tuple]:
@@ -946,13 +933,19 @@ class MTPControllerMixin:
             logits (Tensor): [>=padded_count, 1, vocab] logits of depth `depth - 1`.
         """
         tokens = logits[:padded_count].squeeze(1).argmax(dim=-1)
-        real = torch.arange(padded_count, device=tokens.device) < self._mtp_commit_counts[0]
         drafts = self._sampled_mtp_tokens_cuda[depth - 1, :padded_count]
-        drafts.copy_(torch.where(real, tokens, drafts))
         if depth < self.num_mtp_depths:
-            self._mtp_token_ids_buf[0, :padded_count].copy_(torch.where(real, tokens, 0))
-            base = context.mtp_metadata.staged_base_positions[:padded_count]
-            self._mtp_position_ids_buf[0, :padded_count].copy_(torch.where(real, base + depth, 0))
+            mtp_draft_tail(
+                tokens,
+                self._mtp_commit_counts,
+                drafts,
+                token_ids=self._mtp_token_ids_buf[0, :padded_count],
+                position_ids=self._mtp_position_ids_buf[0, :padded_count],
+                base_positions=context.mtp_metadata.staged_base_positions,
+                depth=depth,
+            )
+        else:
+            mtp_draft_tail(tokens, self._mtp_commit_counts, drafts)
 
     def _mtp_run_draft_tail(self, context, padded_count: int, depth: int, logits: Tensor) -> None:
         """`_mtp_stage_draft_inputs`, replayed from its warmup capture when there is one."""

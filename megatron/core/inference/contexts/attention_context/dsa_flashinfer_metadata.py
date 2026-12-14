@@ -22,7 +22,8 @@ class FlashInferDSAMetadata(MetadataBase):
 
     With speculative decoding a decode request adds up to ``decode_tokens = 1 + k`` rows. The MTP
     draft head's forwards, whose lengths exist only on the GPU, stage an all-decode-path plan
-    directly on the GPU instead (``stage_decode_rows``).
+    directly on the GPU instead (``stage_decode_rows``, or their metadata kernels through
+    ``decode_rows_targets``).
 
     The union core's group size (``group``) is fixed for the context: the largest that fits
     FlashInfer's ``union_key_limit`` (``union_key_limits``: the limit of each group size) for
@@ -191,46 +192,26 @@ class FlashInferDSAMetadata(MetadataBase):
         plan_lib.fill_page_table(blocks, self.block_size_tokens, self.page_table[:padded_requests])
         self._set_decode_rows_plan(padded_rows, padded_requests)
 
-    def stage_leading_decode_rows(
-        self,
-        row_requests: torch.Tensor,
-        row_lengths: torch.Tensor,
-        real_rows: torch.Tensor,
-        padded_requests: int,
-        block_table: torch.Tensor,
-        dummy_block: int,
-    ) -> None:
-        """``stage_decode_rows`` for the leading ``real_rows`` of padded row tensors, counted on
-        the GPU, so one CUDA-graph capture serves every count.
-
-        Stages the same plan as ``stage_decode_rows(row_requests[:n], row_lengths[:n], ...)`` with
-        ``n = real_rows``, provided every request a padding row would name is also named by a
-        real row or reads nothing anyway (the MTP forwards' rows name the leading requests in
-        order, so ``row_requests`` past ``n`` are ignored).
+    def decode_rows_targets(
+        self, padded_rows: int, padded_requests: int
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        """GPU destinations of an all-decode-path plan that a kernel stages in place of
+        ``stage_decode_rows`` (the MTP metadata kernels): ``(decode_requests, decode_lengths,
+        page_table, pages_per_block)``. Publish its sizes with ``_set_decode_rows_plan`` once
+        it is staged.
 
         Args:
-            row_requests (Tensor): [padded_rows] block-table row of each row.
-            row_lengths (Tensor): [padded_rows] causal key count of each row.
-            real_rows (Tensor): 0-d or [1] integer tensor, the real rows ``n``.
+            padded_rows (int): Rows the forward runs, including padding.
             padded_requests (int): Block-table rows the forward reads.
-            block_table (Tensor): [>=padded_requests, max_kv_blocks] block ids.
-            dummy_block (int): The KV cache's dummy block.
         """
-        padded_rows = row_requests.numel()
         assert padded_rows <= self._capacity["decode_requests"]
-        real = torch.arange(padded_rows, device=row_requests.device) < real_rows.view(())
-        requests = self._gpu_views["decode_requests"]
-        lengths = self._gpu_views["decode_lengths"]
-        requests[:padded_rows].copy_(torch.where(real, row_requests, 0))
-        lengths[:padded_rows].copy_(torch.where(real, row_lengths, 0))
-        blocks = block_table[:padded_requests]
-        # Padding rows mark a sink row past the table, so the leading `padded_requests` rows are
-        # read exactly when a real row names them.
-        read = torch.zeros(padded_requests + 1, 1, dtype=torch.bool, device=blocks.device)
-        read.index_fill_(0, torch.where(real, row_requests.long(), padded_requests), True)
-        blocks = torch.where(read[:padded_requests] & (blocks >= 0), blocks, dummy_block)
-        plan_lib.fill_page_table(blocks, self.block_size_tokens, self.page_table[:padded_requests])
-        self._set_decode_rows_plan(padded_rows, padded_requests)
+        assert padded_requests <= self.page_table.shape[0]
+        return (
+            self._gpu_views["decode_requests"],
+            self._gpu_views["decode_lengths"],
+            self.page_table,
+            self.block_size_tokens // plan_lib.FI_PAGE,
+        )
 
     def _set_decode_rows_plan(self, padded_rows: int, padded_requests: int) -> None:
         """Host-side sizes of an all-decode-path plan staged on the GPU (see

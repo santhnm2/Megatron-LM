@@ -368,6 +368,7 @@ class MTPMetadata:
         base_positions: Tensor,
         num_slots: int,
         active_count_gpu: Optional[Tensor] = None,
+        dsa_plan: Optional[tuple] = None,
     ) -> None:
         """Write the token maps and MHA metadata for a fixed-shape fused forward.
 
@@ -379,6 +380,9 @@ class MTPMetadata:
             num_slots (int): Commit rows per request (`num_speculative_tokens`).
             active_count_gpu (Optional[Tensor]): The active request count on the GPU, read in
                 place of `active_request_count` (one CUDA-graph capture serves every count).
+            dsa_plan (Optional[tuple]): FlashInfer DSA plan destinations
+                (`FlashInferDSAMetadata.decode_rows_targets`) to stage the forward's
+                decode-rows plan into, in the same launch.
         """
         assert HAVE_TRITON, "the fixed-shape fused MTP forward requires Triton"
         mtp_commit_step_metadata(
@@ -392,6 +396,7 @@ class MTPMetadata:
             block_size_tokens=self.block_size_tokens,
             dummy_block_idx=self.dummy_block_idx,
             active_count_gpu=active_count_gpu,
+            dsa_plan=dsa_plan,
         )
 
     def advance_decode_step(self) -> None:
@@ -420,7 +425,10 @@ class MTPMetadata:
         return query_lengths, kv_lengths
 
     def write_draft_step_metadata(
-        self, gpu_view: ContextGPUView, active_count_gpu: Optional[Tensor] = None
+        self,
+        gpu_view: ContextGPUView,
+        active_count_gpu: Optional[Tensor] = None,
+        dsa_plan: Optional[tuple] = None,
     ) -> Tensor:
         """Write one draft depth's KV write maps and MHA read metadata.
 
@@ -432,6 +440,9 @@ class MTPMetadata:
             gpu_view (ContextGPUView): Destination bookkeeping views.
             active_count_gpu (Optional[Tensor]): The active request count on the GPU, read in
                 place of `active_request_count` (one CUDA-graph capture serves every count).
+            dsa_plan (Optional[tuple]): FlashInfer DSA plan destinations
+                (`FlashInferDSAMetadata.decode_rows_targets`) to stage the depth's decode-rows
+                plan into, in the same launch. Requires Triton.
 
         Returns:
             (Tensor): The staged per-request KV lengths, `active_request_count` long.
@@ -439,6 +450,7 @@ class MTPMetadata:
         n = self.active_request_count
         if not HAVE_TRITON:
             assert active_count_gpu is None, "a GPU-counted draft step needs Triton"
+            assert dsa_plan is None, "staging the DSA plan with the draft metadata needs Triton"
             query_lengths, kv_lengths = self.stage_decode_lengths()
             self.write_token_maps(
                 gpu_view=gpu_view,
@@ -466,6 +478,7 @@ class MTPMetadata:
             block_size_tokens=self.block_size_tokens,
             dummy_block_idx=self.dummy_block_idx,
             active_count_gpu=active_count_gpu,
+            dsa_plan=dsa_plan,
         )
         return self.kv_lengths[:n]
 

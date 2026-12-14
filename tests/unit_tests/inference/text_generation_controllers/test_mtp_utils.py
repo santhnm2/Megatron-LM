@@ -12,6 +12,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from megatron.core.inference.contexts.attention_context.dsa_flashinfer_metadata import (
+    FlashInferDSAMetadata,
+)
 from megatron.core.inference.contexts.mtp_metadata import MTPMetadata
 from megatron.core.inference.text_generation_controllers.mtp_utils_pytorch import (
     mamba_state_selective_copy as mamba_state_selective_copy_pytorch,
@@ -29,6 +32,8 @@ from megatron.core.inference.text_generation_controllers.mtp_utils_triton import
     mamba_state_selective_copy,
     mtp_commit_step_metadata,
     mtp_draft_step_metadata,
+    mtp_draft_tail,
+    mtp_stage_fixed_inputs,
     prepare_next_forward_pass,
     rewind_kv_cache,
     verify_speculative_tokens,
@@ -1528,3 +1533,227 @@ class TestStressRandom:
 
         torch.testing.assert_close(tri_mask, ref_mask)
         torch.testing.assert_close(tri_last, ref_last)
+
+
+class TestMtpFusedStaging:
+    """The MTP staging folded into Triton: the DSA decode-rows plan staged by the commit and
+    draft metadata kernels (reference: `FlashInferDSAMetadata.stage_decode_rows` over the real
+    rows), the fixed-shape forward's input staging and the greedy draft tail (references: the
+    per-row rules, written out)."""
+
+    DUMMY_BLOCK = 999
+    BLOCK_SIZE = 256
+
+    def _dsa_metadata(self, max_requests, num_cols, num_slots):
+        return FlashInferDSAMetadata(
+            max_requests=max_requests,
+            max_tokens=max_requests * num_slots,
+            max_kv_blocks=num_cols,
+            block_size_tokens=self.BLOCK_SIZE,
+            max_sequence_length=num_cols * self.BLOCK_SIZE,
+            query_heads=16,
+            index_topk=512,
+            decode_tokens=num_slots,
+        )
+
+    @staticmethod
+    def _plan(metadata):
+        plan = metadata.plan()
+        return plan.decode_rows, plan.decode_requests, plan.decode_lengths, plan.page_table
+
+    def _assert_same_plan(self, ref, out):
+        ref_rows, ref_requests, ref_lengths, ref_pages = self._plan(ref)
+        rows, requests, lengths, pages = self._plan(out)
+        assert rows == ref_rows
+        assert torch.equal(requests, ref_requests)
+        assert torch.equal(lengths, ref_lengths)
+        assert torch.equal(pages, ref_pages)
+
+    @pytest.mark.parametrize("num_slots", [2, 3, 4])
+    @pytest.mark.parametrize("active, padded", [(1, 1), (1, 4), (5, 8), (16, 16), (0, 4)])
+    @pytest.mark.parametrize("count_on_gpu", [False, True])
+    def test_commit_kernel_stages_dsa_plan(self, num_slots, active, padded, count_on_gpu):
+        torch.manual_seed(active * 100 + padded * 10 + num_slots)
+        max_requests, num_cols = 16, 6
+        accepted = torch.randint(0, num_slots, (max_requests,), device=DEVICE)
+        base = torch.randint(
+            num_slots + 1, num_cols * self.BLOCK_SIZE - num_slots, (max_requests,), device=DEVICE
+        )
+        block_table = torch.randint(0, 50, (max_requests, num_cols), dtype=torch.int32).cuda()
+        block_table[:, -2:] = -1
+        views, plans = [], []
+        for with_plan in (False, True):
+            # Token buffers for every row; request buffers past max_requests stay unused.
+            view = TestMtpDraftStepMetadata()._make_gpu_view(num_cols, max_requests * num_slots)
+            metadata = self._dsa_metadata(max_requests, num_cols, num_slots)
+            mtp_commit_step_metadata(
+                gpu_view=view,
+                accepted_counts=accepted,
+                base_positions=base,
+                block_table=block_table,
+                active_request_count=padded if count_on_gpu else active,
+                padded_count=padded,
+                num_slots=num_slots,
+                block_size_tokens=self.BLOCK_SIZE,
+                dummy_block_idx=self.DUMMY_BLOCK,
+                active_count_gpu=(torch.tensor([active], device=DEVICE) if count_on_gpu else None),
+                dsa_plan=(
+                    metadata.decode_rows_targets(padded * num_slots, padded) if with_plan else None
+                ),
+            )
+            if with_plan:
+                metadata._set_decode_rows_plan(padded * num_slots, padded)
+            else:
+                kv = view.mha_kv_seq_lengths[:active]
+                slot = torch.arange(num_slots, device=DEVICE, dtype=kv.dtype)
+                metadata.stage_decode_rows(
+                    row_requests=torch.arange(active, device=DEVICE).repeat_interleave(num_slots),
+                    row_lengths=(kv[:, None] - num_slots + 1 + slot).clamp_(min=0).flatten(),
+                    padded_rows=padded * num_slots,
+                    padded_requests=padded,
+                    block_table=view.mha_block_table[:padded],
+                    dummy_block=self.DUMMY_BLOCK,
+                )
+            views.append(view)
+            plans.append(metadata)
+        for name, ref in vars(views[0]).items():
+            assert torch.equal(getattr(views[1], name), ref), name
+        self._assert_same_plan(plans[0], plans[1])
+
+    @pytest.mark.parametrize("active, padded", [(1, 1), (3, 4), (16, 16), (0, 4), (9, 12)])
+    @pytest.mark.parametrize("count_on_gpu", [False, True])
+    def test_draft_kernel_stages_dsa_plan(self, active, padded, count_on_gpu):
+        torch.manual_seed(active * 10 + padded)
+        max_requests, num_cols = 16, 6
+        helper = TestMtpDraftStepMetadata()
+        block_table = torch.randint(0, 50, (max_requests, num_cols), dtype=torch.int32).cuda()
+        block_table[:, -2:] = -1
+        starts = torch.randint(0, 4 * self.BLOCK_SIZE, (max_requests,), dtype=torch.int32).cuda()
+        views, plans = [], []
+        for with_plan in (False, True):
+            meta = helper._make_metadata(self.BLOCK_SIZE, num_cols, max_requests)
+            meta.begin_decode(active, padded, starts, block_table, graphed=True)
+            view = helper._make_gpu_view(num_cols, max_requests)
+            metadata = self._dsa_metadata(max_requests, num_cols, 1)
+            kv_len = meta.write_draft_step_metadata(
+                view,
+                active_count_gpu=(torch.tensor([active], device=DEVICE) if count_on_gpu else None),
+                dsa_plan=metadata.decode_rows_targets(padded, padded) if with_plan else None,
+            )
+            if with_plan:
+                metadata._set_decode_rows_plan(padded, padded)
+            else:
+                metadata.stage_decode_rows(
+                    row_requests=meta.row_ids[:active],
+                    row_lengths=kv_len,
+                    padded_rows=padded,
+                    padded_requests=padded,
+                    block_table=view.mha_block_table[:padded],
+                    dummy_block=self.DUMMY_BLOCK,
+                )
+            views.append(view)
+            plans.append(metadata)
+        for name, ref in vars(views[0]).items():
+            assert torch.equal(getattr(views[1], name), ref), name
+        self._assert_same_plan(plans[0], plans[1])
+
+    @pytest.mark.parametrize("num_slots", [2, 3, 4])
+    @pytest.mark.parametrize("padded, active", [(1, 1), (4, 3), (8, 8), (12, 0), (33, 30)])
+    @pytest.mark.parametrize("tp", [1, 4])
+    @pytest.mark.parametrize("remap", [False, True])
+    def test_stage_fixed_inputs_matches_rules(self, num_slots, padded, active, tp, remap):
+        torch.manual_seed(padded * 100 + active * 10 + num_slots + tp)
+        if padded % tp:
+            padded += tp - padded % tp
+        rows = padded * num_slots
+        main_rows, hidden_size = rows + 5, 72
+        main_hidden = torch.randn(main_rows, 1, hidden_size, device=DEVICE).to(torch.bfloat16)
+        main_hidden.view(-1)[::37] = float("nan")
+        token_map = torch.arange(rows + 8, device=DEVICE)
+        map_len = rows + 1
+        if remap:
+            # A compacted async-scheduling map, shorter than the forward's rows (reads clamp).
+            token_map[:main_rows] = torch.randperm(main_rows, device=DEVICE)
+            map_len = max(rows - 2, 1)
+        counts = torch.tensor([active, map_len], device=DEVICE)
+        accepted = torch.randint(0, num_slots, (padded,), device=DEVICE)
+        last_accepted = torch.randint(-2, main_rows + 2, (padded,), device=DEVICE)
+        input_ids = torch.randint(0, 1000, (main_rows,), device=DEVICE)
+        sampled = torch.randint(1000, 2000, (padded,), device=DEVICE)
+
+        # The rules, row by row.
+        def clamp(x, lo, hi):
+            return min(max(x, lo), hi)
+
+        m, acc, last_acc = token_map.tolist(), accepted.tolist(), last_accepted.tolist()
+        exp_hidden = torch.zeros(rows, 1, hidden_size, dtype=torch.bfloat16, device=DEVICE)
+        exp_tokens = [0] * rows
+        for row in range(active * num_slots):
+            request, slot = divmod(row, num_slots)
+            if slot == acc[request]:
+                src, token = last_acc[request], int(sampled[request])
+            else:
+                src = m[min(row, map_len - 1)]
+                token = int(input_ids[min(m[min(row + 1, map_len - 1)], main_rows - 1)])
+            exp_hidden[row] = main_hidden[clamp(src, 0, main_rows - 1)]
+            exp_tokens[row] = token
+        exp_draft_rows = [
+            r * num_slots + (clamp(acc[r], 0, num_slots - 1) if r < active else 0)
+            for r in range(padded)
+        ]
+
+        shard = rows // tp
+        for rank in range(tp):
+            hidden = torch.full((shard, 1, hidden_size), 5.0, dtype=torch.bfloat16, device=DEVICE)
+            token_ids = torch.full((rows,), -1, device=DEVICE)
+            draft_rows = torch.full((padded,), -1, device=DEVICE)
+            real_tokens = torch.full((1,), -1, dtype=torch.int32, device=DEVICE)
+            mtp_stage_fixed_inputs(
+                main_hidden=main_hidden,
+                token_row_map=token_map,
+                counts=counts,
+                accepted_counts=accepted,
+                last_accepted=last_accepted,
+                input_ids=input_ids,
+                sampled_tokens=sampled,
+                hidden=hidden,
+                token_ids=token_ids,
+                draft_rows=draft_rows,
+                real_token_count=real_tokens,
+                num_slots=num_slots,
+                first_row=rank * shard,
+            )
+            expected = exp_hidden[rank * shard : (rank + 1) * shard]
+            assert torch.equal(hidden.view(torch.int16), expected.view(torch.int16))
+            assert token_ids.tolist() == exp_tokens
+            assert draft_rows.tolist() == exp_draft_rows
+            assert real_tokens.item() == active * num_slots
+
+    @pytest.mark.parametrize("padded, active", [(1, 1), (5, 3), (64, 64), (1500, 1100), (4, 0)])
+    @pytest.mark.parametrize("last_depth", [False, True])
+    def test_draft_tail_matches_rules(self, padded, active, last_depth):
+        torch.manual_seed(padded + active)
+        argmax = torch.randint(0, 1000, (padded,), device=DEVICE)
+        counts = torch.tensor([active, 0], device=DEVICE)
+        drafts = torch.randint(5000, 6000, (padded,), device=DEVICE)
+        token_ids = torch.full((padded,), -1, device=DEVICE)
+        position_ids = torch.full((padded,), -1, device=DEVICE)
+        base = torch.randint(1, 100, (padded,), device=DEVICE)
+        exp_drafts = torch.cat([argmax[:active], drafts[active:]])
+        if last_depth:
+            mtp_draft_tail(argmax, counts, drafts)
+            assert token_ids.eq(-1).all() and position_ids.eq(-1).all()
+        else:
+            mtp_draft_tail(
+                argmax,
+                counts,
+                drafts,
+                token_ids=token_ids,
+                position_ids=position_ids,
+                base_positions=base,
+                depth=2,
+            )
+            zeros = torch.zeros(padded - active, dtype=torch.int64, device=DEVICE)
+            assert torch.equal(token_ids, torch.cat([argmax[:active], zeros]))
+            assert torch.equal(position_ids, torch.cat([base[:active] + 2, zeros]))
+        assert torch.equal(drafts, exp_drafts)

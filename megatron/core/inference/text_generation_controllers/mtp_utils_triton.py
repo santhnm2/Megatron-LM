@@ -488,9 +488,14 @@ def _mtp_draft_step_metadata_kernel(
     MHA_BLOCK_TABLE_PTR,
     # Active request count on the GPU (read when ACTIVE_FROM_PTR)
     ACTIVE_COUNT_PTR,
+    # FlashInfer DSA decode-rows plan (written when WRITE_DSA_PLAN)
+    DSA_DECODE_REQUESTS_PTR,
+    DSA_DECODE_LENGTHS_PTR,
+    DSA_PAGE_TABLE_PTR,
     # Strides / limits
     src_block_table_stride,
     mha_block_table_stride,
+    dsa_page_table_stride,
     num_block_columns,
     active_request_count,
     padded_count,
@@ -501,6 +506,8 @@ def _mtp_draft_step_metadata_kernel(
     BLOCK_R: tl.constexpr,  # request slots per program
     BLOCK_C: tl.constexpr,  # block-table columns per program
     SCAN_BLOCK: tl.constexpr,  # request slots per step of the cumulative-length scan
+    WRITE_DSA_PLAN: tl.constexpr,  # also stage the FlashInfer DSA decode-rows plan
+    DSA_PAGES_PER_BLOCK: tl.constexpr,  # FlashInfer 64-key pages per KV block
 ):
     """Write one draft depth's KV write maps and MHA read metadata.
 
@@ -515,6 +522,12 @@ def _mtp_draft_step_metadata_kernel(
     OFFSETS) and attends over P + 1 keys. Slots in [active_request_count, padded_count) are
     padding: their tokens go to the dummy block and their requests get zero lengths and a -1
     block table.
+
+    With WRITE_DSA_PLAN, also stage the FlashInfer DSA all-decode-path plan of the depth (what
+    `FlashInferDSAMetadata.stage_decode_rows` stages for the real slots): row r reads the first
+    P + 1 keys of block-table row r, padding rows read none, and the page table maps every
+    block of a real request (unused -1 entries and padding requests: the dummy block) to its
+    DSA_PAGES_PER_BLOCK 64-key pages.
     """
     pid_r = tl.program_id(0)
     pid_c = tl.program_id(1)
@@ -535,6 +548,21 @@ def _mtp_draft_step_metadata_kernel(
         mask=real_2d & col_mask,
         other=0,
     )
+    if WRITE_DSA_PLAN:
+        # Pages of every block a real row reads; -1 entries and padding requests: the dummy
+        # block's.
+        blocks = tl.where(real_2d & (values >= 0), values, dummy_block_idx)
+        page_ptrs = (
+            DSA_PAGE_TABLE_PTR
+            + rows.to(tl.int64)[:, None] * dsa_page_table_stride
+            + cols * DSA_PAGES_PER_BLOCK
+        )
+        for page in tl.static_range(DSA_PAGES_PER_BLOCK):
+            tl.store(
+                page_ptrs + page,
+                (blocks * DSA_PAGES_PER_BLOCK + page).to(DSA_PAGE_TABLE_PTR.dtype.element_ty),
+                mask=padded[:, None] & col_mask,
+            )
     values = tl.where(real_2d, values, -1)
     tl.store(
         MHA_BLOCK_TABLE_PTR + rows.to(tl.int64)[:, None] * mha_block_table_stride + cols,
@@ -566,6 +594,10 @@ def _mtp_draft_step_metadata_kernel(
         tl.store(STAGED_KV_LENGTHS_PTR + rows, kv_lengths, mask=real)
         tl.store(MHA_QUERY_LENGTHS_PTR + rows, query_lengths, mask=padded)
         tl.store(MHA_KV_LENGTHS_PTR + rows, kv_lengths, mask=padded)
+        if WRITE_DSA_PLAN:
+            # --- DSA decode rows: one per slot, reading its request's first P + 1 keys ---
+            tl.store(DSA_DECODE_REQUESTS_PTR + rows, tl.where(real, rows, 0), mask=padded)
+            tl.store(DSA_DECODE_LENGTHS_PTR + rows, kv_lengths, mask=padded)
 
     if (pid_r == 0) & (pid_c == 0):
         # --- Cumulative lengths: entry 0 is 0, entry r + 1 sums slots 0..r. Padding slots add
@@ -629,6 +661,7 @@ def mtp_draft_step_metadata(
     block_size_tokens,
     dummy_block_idx,
     active_count_gpu=None,
+    dsa_plan=None,
 ):
     """Launch the per-depth MTP draft metadata kernel.
 
@@ -651,6 +684,9 @@ def mtp_draft_step_metadata(
         active_count_gpu: Optional `(1,)` int64 GPU tensor holding the active request count,
             read in place of `active_request_count` so one CUDA-graph capture serves every
             count.
+        dsa_plan: Optional `(decode_requests, decode_lengths, page_table, pages_per_block)` of
+            a FlashInfer DSA plan (`FlashInferDSAMetadata.decode_rows_targets`), staged with
+            one decode row per slot (see the kernel).
     """
     if padded_count == 0:
         return
@@ -660,6 +696,9 @@ def mtp_draft_step_metadata(
 
     grid, block_r, block_c, scan_block = _draft_step_metadata_launch_config(
         padded_count, num_block_columns
+    )
+    dsa_requests, dsa_lengths, dsa_page_table, dsa_pages_per_block = _dsa_plan_args(
+        dsa_plan, padded_count, padded_count, num_block_columns, offsets
     )
     _mtp_draft_step_metadata_kernel[grid](
         offsets,
@@ -677,8 +716,12 @@ def mtp_draft_step_metadata(
         gpu_view.mha_cu_kv_seq_lengths,
         gpu_view.mha_block_table,
         active_count_gpu if active_count_gpu is not None else offsets,
+        dsa_requests,
+        dsa_lengths,
+        dsa_page_table,
         src_block_table_stride=block_table.stride(0),
         mha_block_table_stride=gpu_view.mha_block_table.stride(0),
+        dsa_page_table_stride=dsa_page_table.stride(0),
         num_block_columns=num_block_columns,
         active_request_count=active_request_count,
         padded_count=padded_count,
@@ -688,7 +731,22 @@ def mtp_draft_step_metadata(
         BLOCK_R=block_r,
         BLOCK_C=block_c,
         SCAN_BLOCK=scan_block,
+        WRITE_DSA_PLAN=dsa_plan is not None,
+        DSA_PAGES_PER_BLOCK=dsa_pages_per_block,
     )
+
+
+def _dsa_plan_args(dsa_plan, padded_rows, padded_requests, num_block_columns, placeholder):
+    """Kernel arguments of an optional FlashInfer DSA decode-rows plan: (decode_requests,
+    decode_lengths, page_table, pages_per_block), with unread placeholders when there is none."""
+    if dsa_plan is None:
+        return placeholder, placeholder, placeholder.view(1, -1), 1
+    requests, lengths, page_table, pages_per_block = dsa_plan
+    assert padded_rows <= min(requests.numel(), lengths.numel())
+    assert padded_requests <= page_table.shape[0]
+    assert num_block_columns * pages_per_block <= page_table.shape[1]
+    assert page_table.stride(1) == 1
+    return requests, lengths, page_table, pages_per_block
 
 
 # ---------------------------------------------------------------------------
@@ -716,10 +774,14 @@ def _mtp_commit_step_metadata_kernel(
     ACTIVE_COUNT_PTR,
     # Main-decode-only outputs (see MAIN_DECODE)
     REQUEST_KV_OFFSETS_PTR,
+    # FlashInfer DSA plan (see WRITE_DSA_LENGTHS and WRITE_DSA_PLAN)
     DSA_DECODE_LENGTHS_PTR,
+    DSA_DECODE_REQUESTS_PTR,
+    DSA_PAGE_TABLE_PTR,
     # Strides / limits
     src_block_table_stride,
     mha_block_table_stride,
+    dsa_page_table_stride,
     num_block_columns,
     active_request_count,
     padded_count,
@@ -734,6 +796,8 @@ def _mtp_commit_step_metadata_kernel(
     SCAN_BLOCK: tl.constexpr,  # request slots per step of the cumulative-length scan
     MAIN_DECODE: tl.constexpr,  # lay out the main decode forward instead of the MTP commit pass
     WRITE_DSA_LENGTHS: tl.constexpr,  # MAIN_DECODE only: also write the DSA decode-row lengths
+    WRITE_DSA_PLAN: tl.constexpr,  # MTP commit only: also stage the DSA decode-rows plan
+    DSA_PAGES_PER_BLOCK: tl.constexpr,  # FlashInfer 64-key pages per KV block
 ):
     """Write the fixed-shape metadata of the fused commit + draft-0 MTP forward of a decode step.
 
@@ -756,6 +820,12 @@ def _mtp_commit_step_metadata_kernel(
     draft depth 0. Requests at or past active_request_count are padding: dummy-block writes and
     zero lengths. Block-table entries that are padding or unused (-1) read the dummy block, as
     on the main path: the decode kernel treats -1 as a page index.
+
+    With WRITE_DSA_PLAN, also stage the FlashInfer DSA all-decode-path plan of the forward (what
+    `FlashInferDSAMetadata.stage_decode_rows` stages for the real requests' rows): row j of a
+    real request reads its first start_r + j + 1 keys (the MHA kernel's causal bound), padding
+    requests' rows read none, and the page table maps each request's (dummy-mapped) blocks to
+    their DSA_PAGES_PER_BLOCK 64-key pages.
 
     Grid: (cdiv(padded_count, BLOCK_R), cdiv(num_block_columns, BLOCK_C)), so the work per
     program is bounded whatever the batch and table width.
@@ -791,6 +861,18 @@ def _mtp_commit_step_metadata_kernel(
             values.to(MHA_BLOCK_TABLE_PTR.dtype.element_ty),
             mask=padded[:, None] & col_mask,
         )
+        if WRITE_DSA_PLAN:
+            page_ptrs = (
+                DSA_PAGE_TABLE_PTR
+                + rows.to(tl.int64)[:, None] * dsa_page_table_stride
+                + cols * DSA_PAGES_PER_BLOCK
+            )
+            for page in tl.static_range(DSA_PAGES_PER_BLOCK):
+                tl.store(
+                    page_ptrs + page,
+                    (values * DSA_PAGES_PER_BLOCK + page).to(DSA_PAGE_TABLE_PTR.dtype.element_ty),
+                    mask=padded[:, None] & col_mask,
+                )
 
     if pid_c == 0:
         base = tl.load(BASE_POSITIONS_PTR + rows, mask=real, other=1).to(tl.int32)
@@ -835,6 +917,19 @@ def _mtp_commit_step_metadata_kernel(
         )
         tl.store(TOKEN_TO_POS_IN_REQUEST_PTR + tokens, request_positions, mask=token_mask)
         tl.store(TOKEN_TO_POS_IDS_PTR + tokens, request_positions.to(tl.int64), mask=token_mask)
+
+        if WRITE_DSA_PLAN:
+            # --- DSA decode rows: row j of a real request reads keys 0 .. start_r + j ---
+            tl.store(
+                DSA_DECODE_REQUESTS_PTR + tokens,
+                tl.where(real[:, None], rows[:, None] + tl.zeros_like(tokens), 0),
+                mask=token_mask,
+            )
+            tl.store(
+                DSA_DECODE_LENGTHS_PTR + tokens,
+                tl.where(real[:, None], tl.maximum(positions + 1, 0), 0),
+                mask=token_mask,
+            )
 
         # --- Per-request lengths ---
         tl.store(MHA_QUERY_LENGTHS_PTR + rows, tl.where(real, SLOTS, 0), mask=padded)
@@ -911,6 +1006,7 @@ def mtp_commit_step_metadata(
     main_decode=False,
     request_kv_offsets=None,
     dsa_decode_lengths=None,
+    dsa_plan=None,
 ):
     """Launch the metadata kernel of the fixed-shape fused commit + draft-0 MTP forward.
 
@@ -942,6 +1038,10 @@ def mtp_commit_step_metadata(
             each request's KV offset (`base_positions`).
         dsa_decode_lengths: `main_decode` only, optional: the FlashInfer DSA plan's int32
             decode-row lengths, written with each real row's causal key count.
+        dsa_plan: Not `main_decode`, optional: `(decode_requests, decode_lengths, page_table,
+            pages_per_block)` of a FlashInfer DSA plan
+            (`FlashInferDSAMetadata.decode_rows_targets`), staged with the forward's
+            `padded_count * num_slots` decode rows (see the kernel).
     """
     if padded_count == 0:
         return
@@ -953,7 +1053,7 @@ def mtp_commit_step_metadata(
         padded_count, num_block_columns, num_slots
     )
     if main_decode:
-        assert request_kv_offsets is not None
+        assert request_kv_offsets is not None and dsa_plan is None
         # Only the first column of programs does work in this mode.
         grid = (grid[0], 1)
         if accepted_counts is None:
@@ -965,6 +1065,11 @@ def mtp_commit_step_metadata(
     write_dsa_lengths = dsa_decode_lengths is not None
     if not write_dsa_lengths:
         dsa_decode_lengths = request_kv_offsets
+    dsa_requests, plan_lengths, dsa_page_table, dsa_pages_per_block = _dsa_plan_args(
+        dsa_plan, padded_count * num_slots, padded_count, num_block_columns, request_kv_offsets
+    )
+    if dsa_plan is not None:
+        dsa_decode_lengths = plan_lengths
     _mtp_commit_step_metadata_kernel[grid](
         accepted_counts,
         base_positions,
@@ -982,8 +1087,11 @@ def mtp_commit_step_metadata(
         active_count_gpu if active_count_gpu is not None else accepted_counts,
         request_kv_offsets,
         dsa_decode_lengths,
+        dsa_requests,
+        dsa_page_table,
         src_block_table_stride=block_table.stride(0),
         mha_block_table_stride=gpu_view.mha_block_table.stride(0),
+        dsa_page_table_stride=dsa_page_table.stride(0),
         num_block_columns=num_block_columns,
         active_request_count=active_request_count,
         padded_count=padded_count,
@@ -997,4 +1105,265 @@ def mtp_commit_step_metadata(
         SCAN_BLOCK=scan_block,
         MAIN_DECODE=main_decode,
         WRITE_DSA_LENGTHS=write_dsa_lengths,
+        WRITE_DSA_PLAN=dsa_plan is not None,
+        DSA_PAGES_PER_BLOCK=dsa_pages_per_block,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Kernel 7: Input staging of the fixed-shape fused MTP commit + draft-0 forward
+# ---------------------------------------------------------------------------
+@triton.jit
+def _mtp_stage_fixed_inputs_kernel(
+    # Inputs (read-only)
+    MAIN_HIDDEN_PTR,
+    TOKEN_ROW_MAP_PTR,
+    COUNTS_PTR,
+    ACCEPTED_COUNTS_PTR,
+    LAST_ACCEPTED_PTR,
+    INPUT_IDS_PTR,
+    SAMPLED_TOKENS_PTR,
+    # Outputs
+    HIDDEN_PTR,
+    TOKEN_IDS_PTR,
+    DRAFT_ROWS_PTR,
+    REAL_TOKEN_COUNT_PTR,
+    # Strides / limits
+    main_hidden_stride,
+    hidden_stride,
+    main_hidden_rows,
+    num_input_ids,
+    first_row,
+    hidden_rows,
+    padded_count,
+    hidden_size,
+    # Compile-time constants
+    SLOTS: tl.constexpr,  # num_speculative_tokens + 1: rows per request
+    TOKENS_PER_PROGRAM: tl.constexpr,
+    REQUESTS_PER_PROGRAM: tl.constexpr,
+    BLOCK_T: tl.constexpr,  # next_power_of_2(TOKENS_PER_PROGRAM)
+    BLOCK_Q: tl.constexpr,  # next_power_of_2(REQUESTS_PER_PROGRAM)
+    BLOCK_H: tl.constexpr,
+):
+    """Write the inputs of the fixed-shape fused commit + draft-0 MTP forward.
+
+    Request r accepted a_r drafts. Its row r * SLOTS + j (j < a_r) pairs the main hidden of main
+    row j with the input token of main row j + 1, both read through the token-row map; its
+    draft-0 row (j == a_r) pairs the last accepted main hidden with the newly sampled token; rows
+    of active requests at or past `active * SLOTS` (COUNTS[0] requests, COUNTS[1] map entries)
+    are zero. Map reads clamp to its last entry, and every row index to its tensor.
+
+    Grid: (max(hidden_rows, 1),). Program p copies hidden row `first_row + p` (this rank's shard
+    under sequence parallelism), writes the token ids of rows
+    [p * TOKENS_PER_PROGRAM, (p + 1) * TOKENS_PER_PROGRAM) and the draft-0 row of requests
+    [p * REQUESTS_PER_PROGRAM, (p + 1) * REQUESTS_PER_PROGRAM). Program 0 also writes the real
+    token count `active * SLOTS`.
+    """
+    pid = tl.program_id(0)
+    active = tl.load(COUNTS_PTR)
+    last_map_row = tl.load(COUNTS_PTR + 1) - 1
+    real_rows = active * SLOTS
+    num_rows = padded_count * SLOTS
+
+    # --- Hidden state of this program's row ---
+    if pid < hidden_rows:
+        row = first_row + pid
+        request = row // SLOTS
+        real = row < real_rows
+        if real:
+            accepted = tl.load(ACCEPTED_COUNTS_PTR + request)
+            if row - request * SLOTS == accepted:
+                src = tl.load(LAST_ACCEPTED_PTR + request)
+            else:
+                src = tl.load(TOKEN_ROW_MAP_PTR + tl.minimum(row, last_map_row))
+            src = tl.minimum(tl.maximum(src, 0), main_hidden_rows - 1)
+        else:
+            src = tl.zeros([], tl.int64)
+        src_row = MAIN_HIDDEN_PTR + src.to(tl.int64) * main_hidden_stride
+        dst_row = HIDDEN_PTR + pid.to(tl.int64) * hidden_stride
+        for start in range(0, hidden_size, BLOCK_H):
+            cols = start + tl.arange(0, BLOCK_H)
+            in_row = cols < hidden_size
+            values = tl.load(src_row + cols, mask=in_row & real, other=0.0)
+            tl.store(dst_row + cols, values, mask=in_row)
+
+    # --- Input token ids ---
+    rows = pid * TOKENS_PER_PROGRAM + tl.arange(0, BLOCK_T)
+    in_range = (rows < (pid + 1) * TOKENS_PER_PROGRAM) & (rows < num_rows)
+    real_tokens = in_range & (rows < real_rows)
+    requests = rows // SLOTS
+    accepted = tl.load(ACCEPTED_COUNTS_PTR + requests, mask=real_tokens, other=-1)
+    draft_slot = (rows - requests * SLOTS) == accepted
+    token_rows = tl.load(
+        TOKEN_ROW_MAP_PTR + tl.minimum(rows + 1, last_map_row),
+        mask=real_tokens & ~draft_slot,
+        other=0,
+    )
+    token_rows = tl.minimum(token_rows, num_input_ids - 1)
+    input_tokens = tl.load(INPUT_IDS_PTR + token_rows, mask=real_tokens & ~draft_slot, other=0)
+    sampled = tl.load(SAMPLED_TOKENS_PTR + requests, mask=real_tokens & draft_slot, other=0)
+    sampled = sampled.to(INPUT_IDS_PTR.dtype.element_ty)
+    tokens = tl.where(draft_slot, sampled, input_tokens)
+    tokens = tl.where(real_tokens, tokens, 0)
+    tl.store(TOKEN_IDS_PTR + rows, tokens.to(TOKEN_IDS_PTR.dtype.element_ty), mask=in_range)
+
+    # --- Draft-0 row of each request: first slot + a_r; padding requests: their first slot ---
+    reqs = pid * REQUESTS_PER_PROGRAM + tl.arange(0, BLOCK_Q)
+    req_in_range = (reqs < (pid + 1) * REQUESTS_PER_PROGRAM) & (reqs < padded_count)
+    req_accepted = tl.load(ACCEPTED_COUNTS_PTR + reqs, mask=req_in_range, other=0)
+    first_slot = reqs.to(tl.int64) * SLOTS
+    draft_rows = first_slot + tl.minimum(tl.maximum(req_accepted, 0), SLOTS - 1)
+    draft_rows = tl.where(reqs < active, draft_rows, first_slot)
+    tl.store(
+        DRAFT_ROWS_PTR + reqs, draft_rows.to(DRAFT_ROWS_PTR.dtype.element_ty), mask=req_in_range
+    )
+
+    if pid == 0:
+        tl.store(REAL_TOKEN_COUNT_PTR, real_rows.to(REAL_TOKEN_COUNT_PTR.dtype.element_ty))
+
+
+def mtp_stage_fixed_inputs(
+    main_hidden,
+    token_row_map,
+    counts,
+    accepted_counts,
+    last_accepted,
+    input_ids,
+    sampled_tokens,
+    hidden,
+    token_ids,
+    draft_rows,
+    real_token_count,
+    num_slots,
+    first_row,
+):
+    """Launch the input staging of the fixed-shape fused commit + draft-0 MTP forward.
+
+    One launch, no host syncs; the grid depends only on the output shapes, so it is graph-safe.
+
+    Args:
+        main_hidden: `[T, 1, H]` main-forward decoder hidden states (every row).
+        token_row_map: int64 map from fused-forward row to main-forward row.
+        counts: `(2,)` int64 GPU tensor: active request count, map length.
+        accepted_counts: `(>=padded_count,)` int64 accepted drafts per request.
+        last_accepted: `(>=padded_count,)` int64 main row of each request's last accepted token.
+        input_ids: main-forward input token per row.
+        sampled_tokens: `(>=padded_count,)` newly sampled base token per request.
+        hidden: `[hidden_rows, 1, H]` output: this rank's rows, from `first_row`.
+        token_ids: `(padded_count * num_slots,)` output input token ids.
+        draft_rows: `(padded_count,)` output: each request's draft-0 row.
+        real_token_count: `(1,)` output: `active * num_slots`.
+        num_slots: Rows per request (`num_speculative_tokens + 1`).
+        first_row: First fused-forward row of `hidden`.
+    """
+    padded_count = draft_rows.numel()
+    num_rows = padded_count * num_slots
+    assert token_ids.numel() == num_rows
+    hidden_rows = hidden.shape[0]
+    hidden_size = hidden.shape[-1]
+    assert main_hidden.shape[-1] == hidden_size and main_hidden.stride(-1) == 1
+    assert hidden.stride(-1) == 1 and hidden.dtype == main_hidden.dtype
+    programs = max(hidden_rows, 1)
+    tokens_per_program = triton.cdiv(num_rows, programs)
+    requests_per_program = triton.cdiv(padded_count, programs)
+    _mtp_stage_fixed_inputs_kernel[(programs,)](
+        main_hidden,
+        token_row_map,
+        counts,
+        accepted_counts,
+        last_accepted,
+        input_ids,
+        sampled_tokens,
+        hidden,
+        token_ids,
+        draft_rows,
+        real_token_count,
+        main_hidden_stride=main_hidden.stride(0),
+        hidden_stride=hidden.stride(0),
+        main_hidden_rows=main_hidden.shape[0],
+        num_input_ids=input_ids.numel(),
+        first_row=first_row,
+        hidden_rows=hidden_rows,
+        padded_count=padded_count,
+        hidden_size=hidden_size,
+        SLOTS=num_slots,
+        TOKENS_PER_PROGRAM=tokens_per_program,
+        REQUESTS_PER_PROGRAM=requests_per_program,
+        BLOCK_T=triton.next_power_of_2(tokens_per_program),
+        BLOCK_Q=triton.next_power_of_2(requests_per_program),
+        BLOCK_H=min(triton.next_power_of_2(hidden_size), 2048),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Kernel 8: Draft tail of a greedy MTP draft depth
+# ---------------------------------------------------------------------------
+@triton.jit
+def _mtp_draft_tail_kernel(
+    ARGMAX_PTR,
+    COUNTS_PTR,
+    DRAFTS_PTR,
+    TOKEN_IDS_PTR,
+    POSITION_IDS_PTR,
+    BASE_POSITIONS_PTR,
+    padded_count,
+    depth,
+    WRITE_INPUTS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Record a depth's greedy drafts and write the next depth's inputs, in one launch.
+
+    Slots below the active request count (COUNTS[0]) record their argmax as the draft; padding
+    slots keep their draft. With WRITE_INPUTS, every slot's next input token is its draft (0 for
+    padding) at position base + depth (0 for padding).
+    """
+    active = tl.load(COUNTS_PTR)
+    for start in range(0, padded_count, BLOCK):
+        rows = start + tl.arange(0, BLOCK)
+        in_range = rows < padded_count
+        real = in_range & (rows < active)
+        tokens = tl.load(ARGMAX_PTR + rows, mask=real, other=0)
+        tl.store(DRAFTS_PTR + rows, tokens.to(DRAFTS_PTR.dtype.element_ty), mask=real)
+        if WRITE_INPUTS:
+            tl.store(TOKEN_IDS_PTR + rows, tokens.to(TOKEN_IDS_PTR.dtype.element_ty), mask=in_range)
+            base = tl.load(BASE_POSITIONS_PTR + rows, mask=real, other=0)
+            positions = tl.where(real, base + depth, 0)
+            tl.store(
+                POSITION_IDS_PTR + rows,
+                positions.to(POSITION_IDS_PTR.dtype.element_ty),
+                mask=in_range,
+            )
+
+
+def mtp_draft_tail(
+    argmax, counts, drafts, token_ids=None, position_ids=None, base_positions=None, depth=0
+):
+    """Launch the draft tail of a greedy MTP draft depth (see `_mtp_draft_tail_kernel`).
+
+    Args:
+        argmax: `(padded_count,)` int64 argmax of each slot's logits.
+        counts: `(>=1,)` int64 GPU tensor whose first entry is the active request count.
+        drafts: `(padded_count,)` the depth's draft buffer.
+        token_ids, position_ids: `(padded_count,)` the next depth's input buffers, or None at the
+            last depth.
+        base_positions: `(>=padded_count,)` base position per request (with `token_ids`).
+        depth: Position offset of the next depth's inputs.
+    """
+    padded_count = argmax.numel()
+    if padded_count == 0:
+        return
+    write_inputs = token_ids is not None
+    if not write_inputs:
+        token_ids = position_ids = base_positions = drafts
+    _mtp_draft_tail_kernel[(1,)](
+        argmax,
+        counts,
+        drafts,
+        token_ids,
+        position_ids,
+        base_positions,
+        padded_count,
+        depth,
+        WRITE_INPUTS=write_inputs,
+        BLOCK=min(triton.next_power_of_2(padded_count), 1024),
     )

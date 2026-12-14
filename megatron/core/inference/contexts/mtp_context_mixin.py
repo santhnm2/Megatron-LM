@@ -18,6 +18,7 @@ from torch import Tensor
 
 from megatron.core.inference.config import PrefixCachingEvictionPolicy
 from megatron.core.inference.inference_request import DynamicInferenceRequest
+from megatron.core.inference.text_generation_controllers.mtp_utils_triton import HAVE_TRITON
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.parallel_state import TeardownStage, register_model_parallel_teardown
 from megatron.core.transformer.enums import InferenceCudaGraphScope
@@ -511,30 +512,29 @@ class MTPContextMixin:
         padded = mtp.padded_count
 
         # Token write maps (one token per active request at its MTP write position P_r, padded
-        # rows sent to the dummy block) and MHA read metadata (query_length=1 per request,
-        # kv_length = P_r + 1, write-then-attend), in one sync-free launch.
-        kv_len = mtp.write_draft_step_metadata(self.gpu_view, active_count_gpu=active_count_gpu)
-        if getattr(self, "cache_dsa_indexer_keys", False):
-            # One query row per request, reading its first `position + 1` keys.
-            block_table = self.gpu_view.mha_block_table[:padded]
-            if active_count_gpu is None:
-                self.dsa_metadata.stage_decode_rows(
-                    row_requests=mtp.row_ids[:n],
-                    row_lengths=kv_len,
-                    padded_rows=padded,
-                    padded_requests=padded,
-                    block_table=block_table,
-                    dummy_block=self.kv_block_allocator.dummy_block_idx,
-                )
-            else:
-                self.dsa_metadata.stage_leading_decode_rows(
-                    row_requests=mtp.row_ids[:padded],
-                    row_lengths=mtp.kv_lengths[:padded],
-                    real_rows=active_count_gpu[:1],
-                    padded_requests=padded,
-                    block_table=block_table,
-                    dummy_block=self.kv_block_allocator.dummy_block_idx,
-                )
+        # rows sent to the dummy block), MHA read metadata (query_length=1 per request,
+        # kv_length = P_r + 1, write-then-attend) and, with cached indexer keys, the DSA plan
+        # (one query row per request, reading its first `position + 1` keys), in one sync-free
+        # launch.
+        stage_dsa = getattr(self, "cache_dsa_indexer_keys", False)
+        if stage_dsa and not HAVE_TRITON:
+            kv_len = mtp.write_draft_step_metadata(self.gpu_view)
+            self.dsa_metadata.stage_decode_rows(
+                row_requests=mtp.row_ids[:n],
+                row_lengths=kv_len,
+                padded_rows=padded,
+                padded_requests=padded,
+                block_table=self.gpu_view.mha_block_table[:padded],
+                dummy_block=self.kv_block_allocator.dummy_block_idx,
+            )
+            return kv_len
+        kv_len = mtp.write_draft_step_metadata(
+            self.gpu_view,
+            active_count_gpu=active_count_gpu,
+            dsa_plan=self.dsa_metadata.decode_rows_targets(padded, padded) if stage_dsa else None,
+        )
+        if stage_dsa:
+            self.dsa_metadata._set_decode_rows_plan(padded, padded)
         return kv_len
 
     def _mtp_activate_decode_step(self, kv_len: Optional[Tensor] = None) -> None:
@@ -717,47 +717,26 @@ class MTPContextMixin:
         """
         mtp = self.mtp_metadata
         num_slots = self.num_speculative_tokens + 1
-        active_request_count = mtp.active_request_count
         padded_count = mtp.padded_count
+        # With cached indexer keys, the same launch stages the DSA plan: `num_slots` causal rows
+        # per real request, row j of a request with `kv` keys reading its first
+        # `kv - num_slots + j + 1` (= start + j + 1), as the MHA kernel's bottom-right causal mask
+        # does; padding requests' rows read none.
+        stage_dsa = getattr(self, "cache_dsa_indexer_keys", False)
         mtp.write_commit_step_metadata(
             self.gpu_view,
             accepted_counts,
             base_positions,
             num_slots=num_slots,
             active_count_gpu=active_count_gpu,
+            dsa_plan=(
+                self.dsa_metadata.decode_rows_targets(padded_count * num_slots, padded_count)
+                if stage_dsa
+                else None
+            ),
         )
-        if getattr(self, "cache_dsa_indexer_keys", False):
-            # `num_slots` causal rows per real request: row j of a request with `kv` keys reads
-            # its first `kv - num_slots + j + 1` (= start + j + 1), as the MHA kernel's
-            # bottom-right causal mask does. Padding requests' rows read none.
-            block_table = self.gpu_view.mha_block_table[:padded_count]
-            dummy_block = self.kv_block_allocator.dummy_block_idx
-            if active_count_gpu is None:
-                kv_lengths = self.gpu_view.mha_kv_seq_lengths[:active_request_count]
-                slot = torch.arange(num_slots, device=kv_lengths.device, dtype=kv_lengths.dtype)
-                self.dsa_metadata.stage_decode_rows(
-                    row_requests=mtp.row_ids[:active_request_count].repeat_interleave(num_slots),
-                    row_lengths=(kv_lengths[:, None] - num_slots + 1 + slot)
-                    .clamp_(min=0)
-                    .flatten(),
-                    padded_rows=padded_count * num_slots,
-                    padded_requests=padded_count,
-                    block_table=block_table,
-                    dummy_block=dummy_block,
-                )
-            else:
-                kv_lengths = self.gpu_view.mha_kv_seq_lengths[:padded_count]
-                slot = torch.arange(num_slots, device=kv_lengths.device, dtype=kv_lengths.dtype)
-                self.dsa_metadata.stage_leading_decode_rows(
-                    row_requests=mtp.row_ids[:padded_count].repeat_interleave(num_slots),
-                    row_lengths=(kv_lengths[:, None] - num_slots + 1 + slot)
-                    .clamp_(min=0)
-                    .flatten(),
-                    real_rows=active_count_gpu[:1] * num_slots,
-                    padded_requests=padded_count,
-                    block_table=block_table,
-                    dummy_block=dummy_block,
-                )
+        if stage_dsa:
+            self.dsa_metadata._set_decode_rows_plan(padded_count * num_slots, padded_count)
 
     def _mtp_activate_commit_graphed(self) -> None:
         """Host half of `_mtp_setup_commit_graphed`: select the fused forward's attention

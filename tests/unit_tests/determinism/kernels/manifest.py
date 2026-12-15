@@ -412,6 +412,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             K + "test_tensor_parallel_kernels.py",
             "tests/unit_tests/optimizer/test_grad_norm_gtp_invariance.py",
+            "tests/unit_tests/tensor_parallel/test_gather_last_dim_into.py",
         ),
         kind="torch-op",
         notes="VocabParallelEmbedding (weight[idx] deterministic branch vs F.embedding, and the main_grad "
@@ -443,6 +444,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             C + "test_gpt_model.py",
             K + "test_csa_packed_kernels.py",
             K + "test_ordered_reduce_kernels.py",
+            "tests/unit_tests/tensor_parallel/test_gather_last_dim_into.py",
         ),
         kind="external-lib",
         notes="NCCL floating-point reductions pinned by NCCL_ALGO=Ring; covered by the TP/EP/FSDP cells of the model-level suite. "
@@ -1310,7 +1312,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="inference_tp_layers",
         sources=("megatron/core/tensor_parallel/inference_layers.py",),
-        tests=(K + "test_inference_rmsnorm.py",),
+        tests=(
+            K + "test_inference_rmsnorm.py",
+            "tests/unit_tests/tensor_parallel/test_gather_last_dim_into.py",
+        ),
         kind="dispatch",
         training_path=False,
         notes="Inference-only TP layers composing FlashInfer RMSNorm (replayed eager, under "

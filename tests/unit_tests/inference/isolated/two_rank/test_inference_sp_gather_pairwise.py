@@ -269,15 +269,86 @@ def test_lm_head_gather_takes_the_multimem_path(tp2_runtime, multimem_calls):
         _replay_matches(forward, hidden, reference)
 
 
+@pytest.mark.parametrize("nvls", [True, False], ids=["multimem", "nccl"])
+@torch.inference_mode()
+def test_lm_head_gathers_logits_into_the_persistent_buffer(
+    tp2_runtime, multimem_calls, cat_widths, nvls
+):
+    """Under CUDA graphs the controller sets ``logits_output_buffer``: the LM head gathers the
+    logits straight into its rows, bit-identical to gathering first and copying them in."""
+    clear_nvte_env_vars()
+    model_parallel_cuda_manual_seed(123)
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=256,
+        num_attention_heads=4,
+        use_cpu_initialization=True,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        tensor_model_parallel_size=TP_SIZE,
+        sequence_parallel=True,
+    )
+    model = HybridModel(
+        config=config,
+        hybrid_stack_spec=hybrid_stack_spec,
+        vocab_size=128,
+        max_sequence_length=64,
+        hybrid_layer_pattern="-",
+        position_embedding_type="none",
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+    )
+    model.decoder = _PassThroughDecoder()
+    model = model.cuda().eval()
+    model.output_layer.use_inference_optimized_all_gather = True
+
+    padded_tokens = 16
+    context = _LastTokenContext(padded_tokens, torch.tensor([3, 9, 15], device="cuda"))
+    hidden = [(_rank_randn(padded_tokens // TP_SIZE, 1, 256, seed=s),) for s in (5, 6)]
+    # Padded rows past this step's three stay untouched.
+    buffer = torch.full((1, 8, 128), -7.0, device="cuda")
+
+    def forward(decoder_input):
+        logits = model(
+            input_ids=None,
+            position_ids=None,
+            attention_mask=None,
+            decoder_input=decoder_input,
+            inference_context=context,
+            runtime_gather_output=True,
+        )
+        return (logits,)
+
+    with InferenceMode.active():
+        config.inference_disable_triton_nvls_kernels = not nvls
+        # Reference: no persistent buffer, so the gathered logits are concatenated.
+        reference = [forward(*h) for h in hidden]
+        # The gathered logits (vocab 128), concatenated.
+        assert cat_widths.count(128) == len(hidden)
+
+        context.logits_output_buffer = buffer
+        multimem_calls.clear()
+        cat_widths.clear()
+        (logits,) = forward(*hidden[0])
+        assert multimem_calls == ([True, True] if nvls else [])
+        assert 128 not in cat_widths  # concatenated straight into the buffer instead
+        assert logits.data_ptr() == buffer.data_ptr()
+        assert torch.equal(logits, reference[0][0])
+        assert torch.all(buffer[0, 3:] == -7.0)
+        _replay_matches(forward, hidden, reference)
+        assert torch.all(buffer[0, 3:] == -7.0)
+    config.inference_disable_triton_nvls_kernels = False
+
+
 @pytest.fixture
 def cat_widths(monkeypatch):
-    """Record the output width of every last-dimension ``torch.cat`` (the full concatenation
-    of the gathered columns used to be one)."""
+    """Record the output width of every last-dimension ``torch.cat`` into a new tensor (the
+    full concatenation of the gathered columns used to be one); a ``torch.cat`` into an
+    existing ``out`` tensor is not recorded."""
     widths = []
     original = torch.cat
 
     def record(tensors, dim=0, **kwargs):
-        if dim in (-1, tensors[0].dim() - 1):
+        if dim in (-1, tensors[0].dim() - 1) and kwargs.get("out") is None:
             widths.append(sum(t.size(-1) for t in tensors))
         return original(tensors, dim, **kwargs)
 

@@ -1332,6 +1332,15 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                     if model_config.inference_moe_combine_precision == 'bf16'
                     else torch.float32
                 ),
+                # The FlashInfer experts take int32 expert ids.
+                routing_dtype=(
+                    torch.int32
+                    if InferenceGroupedGemmBackend.from_config(
+                        model_config.inference_grouped_gemm_backend
+                    )
+                    == InferenceGroupedGemmBackend.FLASHINFER
+                    else torch.int64
+                ),
             )
 
         # Pre-allocate the vLLM fused-MoE intermediates so no allocation happens

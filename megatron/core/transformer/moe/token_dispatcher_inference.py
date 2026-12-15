@@ -393,7 +393,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
     _real_token_count_tensor: Optional[torch.Tensor] = None
 
     # ── Class-level symmetric buffer handles (allocated once at model init) ───────
-    # Dtypes: hidden=bf16, routing=int64, probs=fp32,
+    # Dtypes: hidden=bf16, routing=int64 (int32 for the FlashInfer experts), probs=fp32,
     # rsv=fp32 or bf16 (config.inference_moe_combine_precision).
     _symm_agv_hidden: Optional[dict] = None  # {"tensor": ..., "handle": ...}
     _symm_agv_routing: Optional[dict] = None
@@ -465,6 +465,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         tp_ep_group: torch.distributed.ProcessGroup,
         ep_invariant_combine: bool = False,
         combine_dtype: torch.dtype = torch.float32,
+        routing_dtype: torch.dtype = torch.int64,
     ) -> None:
         """Allocate all symmetric buffers and initialize class-level metadata.
 
@@ -484,8 +485,12 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
             combine_dtype: Dtype of the RSV (combine) buffer that the experts write their
                 per-rank partial outputs into (config.inference_moe_combine_precision).
                 The reduce-scatter-v reduces in the buffer's dtype (bf16x2 multimem for bf16).
+            routing_dtype: Dtype of the gathered routing map (expert ids). int32 for the
+                FlashInfer experts, which take int32 ids, so the router's ids go to the kernel
+                without a cast.
         """
         assert combine_dtype in (torch.float32, torch.bfloat16), combine_dtype
+        assert routing_dtype in (torch.int64, torch.int32), routing_dtype
         tp_ep_size = get_pg_size(tp_ep_group)
         cls._ep_invariant_combine = ep_invariant_combine
         cls._per_rank_worst_case_token_count = per_rank_worst_case_token_count
@@ -516,8 +521,8 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         ).maybe_get_tensor(agv_h_shape, dtype=torch.bfloat16)
 
         cls._symm_agv_routing = SymmetricMemoryManager.get_buffer(
-            "ep_agv_r", process_group=tp_ep_group, size_mb=_size_mb(agv_r_shape, torch.int64)
-        ).maybe_get_tensor(agv_r_shape, dtype=torch.int64)
+            "ep_agv_r", process_group=tp_ep_group, size_mb=_size_mb(agv_r_shape, routing_dtype)
+        ).maybe_get_tensor(agv_r_shape, dtype=routing_dtype)
 
         cls._symm_agv_probs = SymmetricMemoryManager.get_buffer(
             "ep_agv_p", process_group=tp_ep_group, size_mb=_size_mb(agv_p_shape, torch.float32)
@@ -634,6 +639,11 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         # [S/TP, B, H] -> [S*B/TP, H]
         hidden_states = hidden_states.view(-1, self.hidden_shape[-1])
         self._local_tokens = hidden_states.shape[0]
+        agv_r = self.__class__._symm_agv_routing
+        if agv_r is not None and agv_r["tensor"] is not None:
+            # The routers that feed the FlashInfer experts emit int32 ids already; others
+            # (e.g. the compiled top-k) are cast to the gathered buffer's dtype here.
+            routing_map = routing_map.to(agv_r["tensor"].dtype)
         self.routing_map = routing_map
         return hidden_states, probs
 
@@ -650,7 +660,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
 
         Returns:
             (hidden_states, probs) gathered to [global_max, *] shape.
-            Also updates self.routing_map to [global_max, topk] int64.
+            Also updates self.routing_map to [global_max, topk] in the routing buffer's dtype.
         """
         # Mask out CUDA-graph padding rows of the local routing map so padding
         # tokens route to no expert. At ep_size > 1 this also makes the AGV

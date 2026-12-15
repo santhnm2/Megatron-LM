@@ -8,6 +8,7 @@ from typing import Optional, Sequence, Union
 
 import torch
 
+from megatron.core.inference.moe import InferenceGroupedGemmBackend
 from megatron.core.inference.moe.sigmoid_topk import HAVE_TRITON as HAVE_SIGMOID_TOPK_KERNEL
 from megatron.core.inference.moe.sigmoid_topk import is_sigmoid_topk_supported, sigmoid_topk_routing
 from megatron.core.inference.utils import InferenceMode
@@ -1689,7 +1690,7 @@ class InferenceTopKRouter(TopKRouter):
         """Whether this inference call uses the fused sigmoid top-k kernel.
 
         It is selected by config.inference_moe_router_backend='triton' and covers sigmoid
-        scores with an expert bias, fp32 logits and supported shapes, without
+        scores with an expert bias in score or logit space, fp32 logits and supported shapes, without
         group-limited routing, router replay, precomputed indices or TE's fused
         router. Batch-invariant mode routes through topk_routing_with_score_function,
         which runs this kernel with a batch-invariant launch in both training and
@@ -1701,7 +1702,7 @@ class InferenceTopKRouter(TopKRouter):
         """
         return (
             self.config.inference_moe_router_backend == 'triton'
-            and self.qb_bias_space == "score"
+            and self.qb_bias_space in ("score", "logit")
             and HAVE_SIGMOID_TOPK_KERNEL
             and logits.is_cuda
             and logits.dtype == torch.float32
@@ -1746,11 +1747,18 @@ class InferenceTopKRouter(TopKRouter):
             else self._compiled_topk_routing
         )
         if self._uses_sigmoid_topk_kernel(logits, precomputed_indices):
+            # The FlashInfer experts and the NVLS dispatcher's routing buffer take int32 ids.
+            flashinfer = (
+                InferenceGroupedGemmBackend.from_config(self.config.inference_grouped_gemm_backend)
+                == InferenceGroupedGemmBackend.FLASHINFER
+            )
             return sigmoid_topk_routing(
                 logits.contiguous(),
                 self.expert_bias.float(),
                 self.topk,
                 self.config.moe_router_topk_scaling_factor,
+                bias_on_logits=self.qb_bias_space == "logit",
+                index_dtype=torch.int32 if flashinfer else torch.int64,
             )
         probs, top_indices = routing(
             logits,

@@ -55,10 +55,12 @@ def _sigmoid_topk_kernel(
     TOPK_POW2: tl.constexpr,
     USE_TL_TOPK: tl.constexpr,
     APPLY_SCALING: tl.constexpr,
+    BIAS_ON_LOGITS: tl.constexpr,
     BLOCK_T: tl.constexpr,
     USE_PDL: tl.constexpr = False,
 ):
-    """Top-k of sigmoid(logits) + bias, probabilities from sigmoid(logits).
+    """Top-k of sigmoid(logits) + bias (logits + bias with BIAS_ON_LOGITS), probabilities
+    from sigmoid(logits).
 
     Matches the compiled reference:
       * selection and order follow aten topk(sorted=False): a row's k-th largest
@@ -81,7 +83,10 @@ def _sigmoid_topk_kernel(
     logits = tl.load(logits_ptr + rows64[:, None] * NUM_EXPERTS + cols[None, :], mask=mask)
     bias = tl.load(expert_bias_ptr + cols * BIAS_STRIDE, mask=col_mask)
     scores = tl.sigmoid(logits)
-    routing_scores = scores + bias[None, :]
+    if BIAS_ON_LOGITS:
+        routing_scores = logits + bias[None, :]
+    else:
+        routing_scores = scores + bias[None, :]
 
     # Radix-order keys: a signed-int compare of these equals aten's unsigned
     # compare of its converted floats (-0.0 < +0.0). Padding columns get the
@@ -120,7 +125,7 @@ def _sigmoid_topk_kernel(
     out_base = rows64 * TOPK
     tl.store(
         indices_ptr + out_base[:, None] + slot,
-        tl.broadcast_to(cols[None, :], (BLOCK_T, EXPERTS_POW2)).to(tl.int64),
+        tl.broadcast_to(cols[None, :], (BLOCK_T, EXPERTS_POW2)).to(indices_ptr.dtype.element_ty),
         mask=selected & row_mask[:, None],
     )
 
@@ -153,6 +158,8 @@ def sigmoid_topk_routing(
     scaling_factor: Optional[float] = None,
     block_tokens: Optional[int] = None,
     batch_invariant: bool = False,
+    bias_on_logits: bool = False,
+    index_dtype: torch.dtype = torch.int64,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Dense sigmoid top-k routing with an expert bias.
 
@@ -175,9 +182,12 @@ def sigmoid_topk_routing(
             more or up to 128 experts, and four otherwise.
         batch_invariant: keep the launch configuration independent of the number of
             tokens, so each row's probabilities and indices do not depend on the batch.
+        bias_on_logits: select on logits + bias instead of sigmoid(logits) + bias, as
+            ``qb_bias_space="logit"`` does. Probabilities still come from sigmoid(logits).
+        index_dtype: dtype of the returned indices, torch.int64 or torch.int32.
 
     Returns:
-        probs [num_tokens, topk] fp32 and top_indices [num_tokens, topk] int64.
+        probs [num_tokens, topk] fp32 and top_indices [num_tokens, topk] of index_dtype.
     """
     assert logits.dim() == 2 and logits.dtype == torch.float32 and logits.is_contiguous()
     assert expert_bias.dim() == 1, "expert_bias must be one-dimensional"
@@ -199,7 +209,8 @@ def sigmoid_topk_routing(
             num_warps = 1 if num_experts <= 128 else 4
     assert block_tokens > 0 and block_tokens & (block_tokens - 1) == 0
     probs = torch.empty(num_tokens, topk, dtype=torch.float32, device=logits.device)
-    indices = torch.empty(num_tokens, topk, dtype=torch.int64, device=logits.device)
+    assert index_dtype in (torch.int64, torch.int32), index_dtype
+    indices = torch.empty(num_tokens, topk, dtype=index_dtype, device=logits.device)
     if num_tokens == 0:
         return probs, indices
     _sigmoid_topk_kernel[(triton.cdiv(num_tokens, block_tokens),)](
@@ -216,6 +227,7 @@ def sigmoid_topk_routing(
         TOPK_POW2=triton.next_power_of_2(topk),
         USE_TL_TOPK=topk >= 8 and hasattr(tl, "topk"),
         APPLY_SCALING=bool(scaling_factor),
+        BIAS_ON_LOGITS=bias_on_logits,
         BLOCK_T=block_tokens,
         num_warps=num_warps,
         **pdl_kwargs(),

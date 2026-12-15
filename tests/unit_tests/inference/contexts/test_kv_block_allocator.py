@@ -945,3 +945,37 @@ def test_lru_workload_matches_full_heap_peel_hits_and_ref_counts():
         _assert_prefix_invariant(new)
     # The workload must actually exercise prefix hits and eviction on a full pool.
     assert stats["hits"] > 100 and stats["evictions"] > 50, stats
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize(
+    "num_valid_tokens, expected",
+    # Blocks 1..4 of 4-token blocks; their next tokens sit at positions 8, 12, 16, 20.
+    [
+        (21, [108, 112, 116, 120]),
+        (20, [108, 112, 116, -1]),
+        (13, [108, 112, -1, -1]),
+        (8, [-1] * 4),
+    ],
+    ids=["all-in-range", "ends-on-boundary", "partial-tail", "none-in-range"],
+)
+def test_record_mtp_next_tokens_at_block_boundaries(device, num_valid_tokens, expected):
+    """Each newly registered block records the token after it, or -1 past the valid tokens;
+    blocks not newly registered keep their metadata."""
+    state = PrefixCacheBlockState(POOL_SIZE, PrefixCachingEvictionPolicy.LRU)
+    state.block_mtp_next_token[7] = 55
+    tokens = torch.arange(100, 124, device=device)
+    blocks = [3, 7, 1, 5]
+    state.record_mtp_next_tokens(
+        blocks,
+        [3, 1, 5],
+        first_block_index=1,
+        block_size=4,
+        tokens=tokens,
+        num_valid_tokens=num_valid_tokens,
+    )
+    # Block 7 was registered before (not newly): its producer's token stays.
+    expected = [expected[0], 55, *expected[2:]]
+    assert state.block_mtp_next_token[blocks].tolist() == expected
+    others = [b for b in range(POOL_SIZE) if b not in blocks]
+    assert (state.block_mtp_next_token[others] == -1).all()

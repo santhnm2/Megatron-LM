@@ -1527,16 +1527,14 @@ class InferenceStateHandoffMixin:
             if getattr(self.context, "enable_mtp_kv_cache", False):
                 # The token each imported block's final draft slot is paired with, as the local
                 # prefill records it: the prompt's next token, or -1 at the end of the prompt.
-                block_size = self.context.block_size_tokens
-                newly_registered = set(registered)
-                for block_idx in range(cached_prefix_block_count, registration_end):
-                    block_id = local_blocks[block_idx]
-                    if block_id not in newly_registered:
-                        continue
-                    next_index = (block_idx + 1) * block_size
-                    allocator.pc_state.block_mtp_next_token[block_id] = (
-                        int(pending.prompt[next_index]) if next_index < len(pending.prompt) else -1
-                    )
+                allocator.pc_state.record_mtp_next_tokens(
+                    local_blocks[cached_prefix_block_count:registration_end],
+                    registered,
+                    first_block_index=cached_prefix_block_count,
+                    block_size=self.context.block_size_tokens,
+                    tokens=pending.prompt,
+                    num_valid_tokens=len(pending.prompt),
+                )
         self._release_handoff_hash_reservations(
             pending.request_id, pending.hashes[cached_prefix_block_count:registration_end]
         )

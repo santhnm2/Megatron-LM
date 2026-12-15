@@ -203,6 +203,39 @@ class PrefixCacheBlockState:
                 torch.ones(int(has_parent.sum()), dtype=torch.int64),
             )
 
+    def record_mtp_next_tokens(
+        self,
+        block_ids: List[int],
+        registered_block_ids: List[int],
+        first_block_index: int,
+        block_size: int,
+        tokens: Tensor,
+        num_valid_tokens: int,
+    ) -> None:
+        """Record the token each newly registered block's final MTP draft slot is paired with.
+
+        `block_ids[j]` holds tokens of block `first_block_index + j` of `tokens`. For each of
+        those in `registered_block_ids`, the recorded token is the one after the block, or -1
+        when it lies at or beyond `num_valid_tokens`. Other blocks keep their metadata.
+        """
+        if not registered_block_ids:
+            return
+        id_tensor = torch.tensor(block_ids, dtype=torch.int64)
+        registered = torch.isin(id_tensor, torch.tensor(registered_block_ids, dtype=torch.int64))
+        next_tokens = torch.full((len(block_ids),), -1, dtype=torch.int64)
+        # Block j's next token is at (first_block_index + j + 1) * block_size; the ones inside
+        # the valid tokens are a prefix of the blocks. A strided slice reads them in one copy.
+        first_position = (first_block_index + 1) * block_size
+        num_in_range = min(
+            len(block_ids),
+            max(0, (num_valid_tokens - first_position + block_size - 1) // block_size),
+        )
+        if num_in_range > 0:
+            next_tokens[:num_in_range] = tokens[
+                first_position : first_position + (num_in_range - 1) * block_size + 1 : block_size
+            ].to(device="cpu", dtype=torch.int64)
+        self.block_mtp_next_token[id_tensor[registered]] = next_tokens[registered]
+
     # =========================================================================
     # Reference counting
     # =========================================================================

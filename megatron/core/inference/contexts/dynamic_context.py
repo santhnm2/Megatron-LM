@@ -5036,16 +5036,14 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                     # records -1 here and is upgraded below once that chunk arrives.
                     # A prior chunk's partial block may already be shared. Preserve its
                     # producer's metadata when registration skips it.
-                    newly_registered = set(registered_block_ids)
-                    for offset, block_id in enumerate(block_ids_to_hash):
-                        if block_id not in newly_registered:
-                            continue
-                        next_token_idx = (start + offset + 1) * self.block_size_tokens
-                        self.kv_block_allocator.pc_state.block_mtp_next_token[block_id] = (
-                            int(req.prompt_tokens[next_token_idx])
-                            if next_token_idx < total_tokens_after
-                            else -1
-                        )
+                    self.kv_block_allocator.pc_state.record_mtp_next_tokens(
+                        block_ids_to_hash,
+                        registered_block_ids,
+                        first_block_index=start,
+                        block_size=self.block_size_tokens,
+                        tokens=req.prompt_tokens,
+                        num_valid_tokens=total_tokens_after,
+                    )
                 if self.dynamo_helper.has_kv_event_listeners:
                     token_start = start * self.block_size_tokens
                     token_end = end * self.block_size_tokens

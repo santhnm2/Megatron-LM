@@ -488,10 +488,10 @@ def test_inference_moe_stream_has_default_priority(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("sm_count", "expected"), [(152, 64), (148, 64), (132, 56), (8, 8), (16, 8)]
+    ("sm_count", "expected"), [(152, 80), (148, 80), (132, 72), (8, 8), (16, 8)]
 )
 def test_inference_moe_green_context_sm_count(sm_count, expected):
-    """2/5 of the SMs, rounded up to the green-context granularity of 8."""
+    """Half the SMs, rounded up to the green-context granularity of 8."""
     assert ShortcutMoEBlock._moe_overlap_sm_count(sm_count) == expected
 
 
@@ -504,9 +504,9 @@ def _unset_reserved_sms(monkeypatch):
     monkeypatch.delenv(_RESERVED_SMS_ENV)
 
 
-@pytest.mark.parametrize(("preset", "expected"), [(None, "88"), ("100", "100"), ("8", None)])
+@pytest.mark.parametrize(("preset", "expected"), [(None, "72"), ("100", "100"), ("8", None)])
 def test_inference_moe_stream_uses_green_context(monkeypatch, preset, expected):
-    """With green contexts, the routed-expert stream belongs to a context of 2/5 of the SMs.
+    """With green contexts, the routed-expert stream belongs to a context of half the SMs.
 
     FlashInfer's cooperative MoE routing must reserve at least the SMs outside it.
     """
@@ -547,7 +547,7 @@ def test_inference_moe_stream_uses_green_context(monkeypatch, preset, expected):
     assert os.environ[_RESERVED_SMS_ENV] == expected
     assert ShortcutMoEBlock._get_moe_overlap_stream() is stream
     assert len(created) == 1
-    assert (created[0].num_sms, created[0].device_id) == (64, 3)
+    assert (created[0].num_sms, created[0].device_id) == (80, 3)
     assert stream.ctx is created[0] is ShortcutMoEBlock._moe_green_context
     assert stream.priority == 0
 

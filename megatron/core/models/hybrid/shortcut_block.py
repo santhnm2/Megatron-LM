@@ -190,13 +190,13 @@ class ShortcutMoEBlock(MegatronModule):
 
     @staticmethod
     def _moe_overlap_sm_count(device_sm_count: int) -> int:
-        """SMs of the routed-expert green context: 2/5 of the device, rounded up to a multiple of 8.
+        """SMs of the routed-expert green context: half the device, rounded up to a multiple of 8.
 
-        Green-context SM groups come in multiples of 8. On a 152-SM GPU this is 64 SMs. The
-        decode experts are bound by HBM bandwidth, so they lose little time on 2/5 of the SMs,
-        while the main stream keeps at least 3/5 of the SMs to itself.
+        Green-context SM groups come in multiples of 8. On a 152-SM GPU this is 80 SMs. The
+        decode experts are bound mostly by HBM bandwidth, so they lose little time on half the
+        SMs, while the main stream keeps the other half to itself.
         """
-        return min(device_sm_count, -(-(device_sm_count * 2 // 5) // 8) * 8)
+        return min(device_sm_count, -(-(device_sm_count // 2) // 8) * 8)
 
     @classmethod
     def _create_moe_overlap_stream(cls) -> torch.cuda.Stream:

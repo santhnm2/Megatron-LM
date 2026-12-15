@@ -252,6 +252,9 @@ class StepPostProcessingMixin:
             handoff_log_probs_by_request,
         )
 
+        # Per-position MTP acceptance counts of this step, added to the engine totals once.
+        spec_proposed_per_pos = [0] * self.num_speculative_tokens
+        spec_accepted_per_pos = [0] * self.num_speculative_tokens
         for req_idx, (request_id, tokens, accepted_tokens_list, request_log_probs) in enumerate(
             zip(request_id_list, sample.tolist(), accepted_tokens_iter, log_probs_iter)
         ):
@@ -438,12 +441,9 @@ class StepPostProcessingMixin:
                         accepted_token_count,
                         semantic_terminal_position,
                     )
-                    if actual_proposed > 0:
-                        self._spec_tokens_proposed_per_pos[:actual_proposed] += 1
-                        accepted_t = torch.tensor(accepted_tokens_list[:actual_proposed])
-                        self._spec_tokens_accepted_per_pos[:actual_proposed] += (
-                            accepted_t != -1
-                        ).long()
+                    for pos in range(actual_proposed):
+                        spec_proposed_per_pos[pos] += 1
+                        spec_accepted_per_pos[pos] += accepted_tokens_list[pos] != -1
 
                 if (
                     stop_word_hit or eos_mid_block_hit
@@ -610,6 +610,10 @@ class StepPostProcessingMixin:
                         count,
                     )
                 finished_requests.append(finished)
+
+        if any(spec_proposed_per_pos):
+            self._spec_tokens_proposed_per_pos += torch.tensor(spec_proposed_per_pos)
+            self._spec_tokens_accepted_per_pos += torch.tensor(spec_accepted_per_pos)
 
         return active_request_ids, finished_requests, tpot_updates
 

@@ -189,4 +189,7 @@ async def test_finalization_precedes_reuse_but_publication_waits_for_bookkeeping
     assert engine.get_request(11).generated_tokens == ([9, 7, 2] if mtp else [9, 2])
     assert engine.finished_request_count == 1
     assert engine._spec_steps == int(mtp)
+    # Both requests verified two drafts; only the first draft of each was accepted.
+    assert engine._spec_tokens_proposed_per_pos.tolist() == ([2, 2] if mtp else [0, 0])
+    assert engine._spec_tokens_accepted_per_pos.tolist() == ([2, 0] if mtp else [0, 0])
     np.testing.assert_array_equal(finished[0].routing_indices, expected_routing[: 2 + kept])

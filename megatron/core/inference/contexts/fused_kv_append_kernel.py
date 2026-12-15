@@ -200,3 +200,66 @@ def triton_append_key_value_cache(
         BLOCK_SIZE_H=BLOCK_SIZE_H,
         **pdl_kwargs(),
     )
+
+
+@triton.jit
+def _append_index_key_cache_kernel(
+    key_ptr,
+    cache_ptr,
+    block_idx_ptr,
+    local_pos_ptr,
+    stride_key_token,
+    stride_cache_block,
+    stride_cache_pos,
+    H_DIM: tl.constexpr,
+    BLOCK_SIZE_H: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
+):
+    """Write one token's index-key row to cache[block_idx[t], local_pos[t], :]."""
+    if USE_PDL:
+        gdc_wait()
+    token_idx = tl.program_id(0)
+    # int64: block_idx * stride_cache_block can exceed 2^31 elements on large pools.
+    block_idx = tl.load(block_idx_ptr + token_idx).to(tl.int64)
+    local_pos = tl.load(local_pos_ptr + token_idx).to(tl.int64)
+    offs_h = tl.arange(0, BLOCK_SIZE_H)
+    mask_h = offs_h < H_DIM
+    row = tl.load(key_ptr + token_idx * stride_key_token + offs_h, mask=mask_h)
+    tl.store(
+        cache_ptr + block_idx * stride_cache_block + local_pos * stride_cache_pos + offs_h,
+        row,
+        mask=mask_h,
+    )
+
+
+def triton_append_index_key_cache(
+    key: Tensor,
+    cache: Tensor,
+    token_to_block_idx: Tensor,
+    token_to_local_position_within_kv_block: Tensor,
+    n_tokens: int,
+) -> None:
+    """Append ``key[:n_tokens]`` (``[T, Di]``) to a layer's ``[blocks, block_size, Di]`` index-key
+    cache at each token's block and in-block position, in one launch.
+
+    Equivalent to ``cache[token_to_block_idx[:n], token_to_local_position_within_kv_block[:n]] =
+    key[:n]`` (every row is written, including padding rows' dummy-block slots), which runs as
+    an index_put plus index preparation kernels.
+    """
+    if n_tokens == 0:
+        return
+    assert key.dim() == 2 and cache.dim() == 3 and key.shape[-1] == cache.shape[-1]
+    assert key.stride(-1) == 1 and cache.stride(-1) == 1
+    h_dim = key.shape[-1]
+    _append_index_key_cache_kernel[(n_tokens,)](
+        key,
+        cache,
+        token_to_block_idx[:n_tokens].contiguous(),
+        token_to_local_position_within_kv_block[:n_tokens].contiguous(),
+        key.stride(0),
+        cache.stride(0),
+        cache.stride(1),
+        H_DIM=h_dim,
+        BLOCK_SIZE_H=triton.next_power_of_2(h_dim),
+        **pdl_kwargs(),
+    )

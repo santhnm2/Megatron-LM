@@ -2935,9 +2935,17 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 block_idx,
                 local_kv_seq_idx,
             )
-        self.dsa_memory_buffer[attention_layer_number, block_idx, local_kv_seq_idx] = key[
-            : self.padded_active_token_count
-        ]
+        from megatron.core.inference.contexts.fused_kv_append_kernel import (
+            triton_append_index_key_cache,
+        )
+
+        triton_append_index_key_cache(
+            key,
+            self.dsa_memory_buffer[attention_layer_number],
+            block_idx,
+            local_kv_seq_idx,
+            self.padded_active_token_count,
+        )
         return None
 
     def dsa_key_cache(self, layer_number: int) -> Tuple[Tensor, Tensor]:

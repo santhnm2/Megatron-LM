@@ -21,6 +21,7 @@ import time
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
+import numpy as np
 import torch
 
 from megatron.core.inference.disaggregation.kv_reshard import KVShardLayout, plan_kv_reshard
@@ -71,27 +72,69 @@ _POLL_TIMEOUT_S = 30.0
 
 
 def _contiguous_block_runs(
-    src_block_ids: List[int], dst_block_ids: List[int]
-) -> List[tuple[int, int, int]]:
-    """Group block pairs into (src_start, dst_start, count) runs consecutive on both sides."""
-    runs: List[List[int]] = []
-    for src_b, dst_b in zip(src_block_ids, dst_block_ids):
-        src_b, dst_b = int(src_b), int(dst_b)
-        if runs and src_b == runs[-1][0] + runs[-1][2] and dst_b == runs[-1][1] + runs[-1][2]:
-            runs[-1][2] += 1
-        else:
-            runs.append([src_b, dst_b, 1])
-    return [(src_b, dst_b, count) for src_b, dst_b, count in runs]
+    src_block_ids: np.ndarray, dst_block_ids: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Group block pairs into runs consecutive on both sides.
+
+    Returns:
+        The source start, destination start, and block count of each run, as int64 arrays.
+    """
+    if len(src_block_ids) == 0:
+        return src_block_ids, dst_block_ids, src_block_ids
+    run_ends = np.flatnonzero((np.diff(src_block_ids) != 1) | (np.diff(dst_block_ids) != 1))
+    starts = np.concatenate(([0], run_ends + 1))
+    counts = np.diff(starts, append=len(src_block_ids))
+    return src_block_ids[starts], dst_block_ids[starts], counts
+
+
+def _xfer_desc_array(addresses: np.ndarray, lengths: Any, device_id: int) -> np.ndarray:
+    """Build an Nx3 (address, length, device) NIXL descriptor array in `addresses` order.
+
+    Building descriptors as one array keeps a transfer of thousands of ranges from
+    creating a Python tuple per range. `lengths` broadcasts against `addresses`.
+    """
+    descs = np.empty(addresses.shape + (3,), dtype=np.uint64)
+    descs[..., 0] = addresses
+    descs[..., 1] = lengths
+    descs[..., 2] = device_id
+    return descs.reshape(-1, 3)
+
+
+def _read_only(array: np.ndarray) -> np.ndarray:
+    array.setflags(write=False)
+    return array
+
+
+@functools.lru_cache(maxsize=256)
+def _outer_offsets(start: int, count: int, stride: int) -> np.ndarray:
+    """Byte offsets of outer slices `start .. start + count - 1` (static per buffer)."""
+    return _read_only(np.arange(start, start + count, dtype=np.int64) * stride)
+
+
+def _ssm_transfer_ranges(transfers: Tuple[SSMReshardTransfer, ...]) -> np.ndarray:
+    """Read-only [transfers, 5] int64 rows: src layer, dst layer, src start, dst start, width."""
+    return _read_only(
+        np.array(
+            [
+                (t.src_layer, t.dst_layer, t.src_lo, t.dst_lo, t.src_hi - t.src_lo)
+                for t in transfers
+            ],
+            dtype=np.int64,
+        ).reshape(-1, 5)
+    )
 
 
 @functools.lru_cache(maxsize=256)
 def _ssm_pull_plan(
     sources: Tuple[SSMShardLayout, ...], local: SSMShardLayout, state_kind: str
-) -> Tuple[Tuple[int, Tuple[SSMReshardTransfer, ...]], ...]:
+) -> Tuple[Tuple[int, np.ndarray], ...]:
     """Coalesced ranges of one SSM state kind to read from each source rank.
 
     Validates that the ranges tile every local layer exactly and stay inside one
     layer slot on both sides. Layouts are static, so the result is cached.
+
+    Returns:
+        Each source rank with its ranges as `_ssm_transfer_ranges` rows.
     """
     is_conv = state_kind == "conv"
 
@@ -117,7 +160,10 @@ def _ssm_pull_plan(
         ):
             raise ValueError(f"SSM transfer {t} is outside a layer slot")
     ranks = sorted({t.src_rank for t in transfers})
-    return tuple((rank, tuple(t for t in transfers if t.src_rank == rank)) for rank in ranks)
+    return tuple(
+        (rank, _ssm_transfer_ranges(tuple(t for t in transfers if t.src_rank == rank)))
+        for rank in ranks
+    )
 
 
 def _validate_ucx_transport_config(memory_buffer: torch.Tensor) -> None:
@@ -532,14 +578,14 @@ class NixlTransferBackend:
                 f"source/destination block_id length mismatch for peer "
                 f"{meta.get('agent_name')!r}: {len(src_block_ids)} vs {len(dst_block_ids)}"
             )
-        for block in src_block_ids:
-            if not 0 <= block < int(meta["num_blocks"]):
-                raise ValueError(f"source block {block} is outside pool [0, {meta['num_blocks']})")
-        for block in dst_block_ids:
-            if not 0 <= block < self._num_blocks:
-                raise ValueError(
-                    f"destination block {block} is outside pool [0, {self._num_blocks})"
-                )
+        src_blocks = np.asarray(src_block_ids, dtype=np.int64)
+        bad = src_blocks[(src_blocks < 0) | (src_blocks >= int(meta["num_blocks"]))]
+        if bad.size:
+            raise ValueError(f"source block {bad[0]} is outside pool [0, {meta['num_blocks']})")
+        dst_blocks = np.asarray(dst_block_ids, dtype=np.int64)
+        bad = dst_blocks[(dst_blocks < 0) | (dst_blocks >= self._num_blocks)]
+        if bad.size:
+            raise ValueError(f"destination block {bad[0]} is outside pool [0, {self._num_blocks})")
 
         local = {
             "head_dim": self._head_dim,
@@ -657,11 +703,11 @@ class NixlTransferBackend:
 
                 # One NIXL request per source peer carrying all of its ranges: per-request
                 # setup and completion polling cost far more than a descriptor.
-                for src_rank, transfers in _ssm_pull_plan(
+                for src_rank, ranges in _ssm_pull_plan(
                     tuple(sources), self._ssm_layout, state_kind
                 ):
                     meta, blocks = peers_by_rank[src_rank]
-                    xfer, ctx = self._begin_ssm_transfer(meta, blocks, dst_block_ids, transfers)
+                    xfer, ctx = self._begin_ssm_transfer(meta, blocks, dst_block_ids, ranges)
                     xfers.append(xfer)
                     contexts.append(ctx)
             elif self._layout is not None:
@@ -809,86 +855,77 @@ class NixlTransferBackend:
         bps = self._bytes_per_slice
         local_os = self._outer_stride_bytes
 
-        src_tuples: List[Any] = []
-        dst_tuples: List[Any] = []
+        src_blocks = np.asarray(src_block_ids, dtype=np.int64)
+        dst_blocks = np.asarray(dst_block_ids, dtype=np.int64)
+        src_outer_offsets = _outer_offsets(src_o_start, n_outer, peer_os)
+        dst_outer_offsets = _outer_offsets(dst_o_start, n_outer, local_os)
 
         if n_heads == 0:
             # One descriptor per outer slice and run of blocks: within an outer slice,
             # consecutive blocks are adjacent, so consecutive source blocks read into
             # consecutive destination blocks are one contiguous range on each side.
             # Fewer, larger descriptors cut per-descriptor transport cost (UCX cuda_ipc
-            # issues one copy per descriptor).
+            # issues one copy per descriptor). Descriptors are ordered run-major.
             if peer_bps == bps:
-                runs = _contiguous_block_runs(src_block_ids, dst_block_ids)
+                src_starts, dst_starts, counts = _contiguous_block_runs(src_blocks, dst_blocks)
             else:
-                runs = [(int(s), int(d), 1) for s, d in zip(src_block_ids, dst_block_ids)]
-            for src_b, dst_b, count in runs:
-                for i in range(n_outer):
-                    src_o = src_o_start + i
-                    dst_o = dst_o_start + i
-                    src_tuples.append(
-                        (
-                            peer_base + src_o * peer_os + src_b * peer_bps,
-                            count * peer_bps,
-                            peer_device_id,
-                        )
-                    )
-                    dst_tuples.append(
-                        (
-                            self._buf_ptr + dst_o * local_os + dst_b * bps,
-                            count * bps,
-                            self._device_id,
-                        )
-                    )
+                src_starts, dst_starts = src_blocks, dst_blocks
+                counts = np.ones(len(src_blocks), dtype=np.int64)
+            src_descs = _xfer_desc_array(
+                peer_base + src_starts[:, None] * peer_bps + src_outer_offsets[None, :],
+                (counts * peer_bps)[:, None],
+                peer_device_id,
+            )
+            dst_descs = _xfer_desc_array(
+                self._buf_ptr + dst_starts[:, None] * bps + dst_outer_offsets[None, :],
+                (counts * bps)[:, None],
+                self._device_id,
+            )
             ctx = (
                 f"matched peer={peer_id} outer[{src_o_start}:+{n_outer}] "
                 f"blocks={len(src_block_ids)}"
             )
         else:
-            # Head sub-range copy: one descriptor per token.
+            # Head sub-range copy: one descriptor per token, ordered (block, outer, token).
             assert self._head_dim is not None
             assert self._heads_per_partition is not None
             assert self._tokens_per_block is not None
             d_bytes = self._head_dim * self._element_size
             local_token_stride = self._heads_per_partition * d_bytes
             peer_token_stride = pm["heads_per_partition"] * d_bytes
-            T = self._tokens_per_block
+            tokens = np.arange(self._tokens_per_block, dtype=np.int64)
             frag_bytes = n_heads * d_bytes
-            src_h_off = src_h0 * d_bytes
-            dst_h_off = dst_h0 * d_bytes
-
-            for src_b, dst_b in zip(src_block_ids, dst_block_ids):
-                for i in range(n_outer):
-                    src_o = src_o_start + i
-                    dst_o = dst_o_start + i
-                    src_slice = peer_base + src_o * peer_os + src_b * peer_bps + src_h_off
-                    dst_slice = self._buf_ptr + dst_o * local_os + dst_b * bps + dst_h_off
-                    for t in range(T):
-                        src_tuples.append(
-                            (src_slice + t * peer_token_stride, frag_bytes, peer_device_id)
-                        )
-                        dst_tuples.append(
-                            (dst_slice + t * local_token_stride, frag_bytes, self._device_id)
-                        )
+            src_slices = (
+                peer_base + src_blocks[:, None] * peer_bps + src_outer_offsets[None, :]
+            ) + src_h0 * d_bytes
+            dst_slices = (
+                self._buf_ptr + dst_blocks[:, None] * bps + dst_outer_offsets[None, :]
+            ) + dst_h0 * d_bytes
+            src_descs = _xfer_desc_array(
+                src_slices[:, :, None] + tokens * peer_token_stride, frag_bytes, peer_device_id
+            )
+            dst_descs = _xfer_desc_array(
+                dst_slices[:, :, None] + tokens * local_token_stride, frag_bytes, self._device_id
+            )
             ctx = (
                 f"reshard peer={peer_id} outer[{src_o_start}:+{n_outer}] "
                 f"heads[{src_h0}:+{n_heads}] blocks={len(src_block_ids)}"
             )
 
-        return self._submit_read(peer_id, src_tuples, dst_tuples, ctx)
+        return self._submit_read(peer_id, src_descs, dst_descs, ctx)
 
     def _begin_ssm_transfer(
         self,
         peer_meta: Dict[str, Any],
         src_slots: List[int],
         dst_slots: List[int],
-        transfers: Tuple[SSMReshardTransfer, ...],
+        ranges: np.ndarray,
     ) -> tuple[Any, str]:
         """Submit one NIXL READ for every (layer, channel range, slot) from one peer.
 
-        Each transfer is a channel (conv) or head (recurrent) range of one layer's
-        slot (checked by ``_ssm_pull_plan``); a slot's per-layer state is contiguous,
-        so each range is one descriptor.
+        Each of `ranges` (rows of `_ssm_transfer_ranges`) is a channel (conv) or head
+        (recurrent) range of one layer's slot (checked by ``_ssm_pull_plan``); a slot's
+        per-layer state is contiguous, so each range is one descriptor.
         """
         pm = peer_meta
         peer_id = self._ensure_peer_registered(pm)
@@ -896,43 +933,36 @@ class NixlTransferBackend:
         unit = self._head_dim * self._element_size
         peer_base, peer_device_id = pm["base_addr"], pm.get("device_id", 0)
         peer_os, peer_bps = pm["outer_stride_bytes"], pm["bytes_per_slice"]
-        src_tuples: List[Any] = []
-        dst_tuples: List[Any] = []
-        for src_slot, dst_slot in zip(src_slots, dst_slots):
-            for t in transfers:
-                nbytes = (t.src_hi - t.src_lo) * unit
-                src_tuples.append(
-                    (
-                        peer_base
-                        + t.src_layer * peer_os
-                        + int(src_slot) * peer_bps
-                        + t.src_lo * unit,
-                        nbytes,
-                        peer_device_id,
-                    )
-                )
-                dst_tuples.append(
-                    (
-                        self._buf_ptr
-                        + t.dst_layer * self._outer_stride_bytes
-                        + int(dst_slot) * self._bytes_per_slice
-                        + t.dst_lo * unit,
-                        nbytes,
-                        self._device_id,
-                    )
-                )
+        src_layers, dst_layers, src_starts, dst_starts, widths = ranges.T
+        lengths = widths * unit
+        # Ordered slot-major, then by range.
+        src_descs = _xfer_desc_array(
+            (peer_base + src_layers * peer_os + src_starts * unit)
+            + np.asarray(src_slots, dtype=np.int64)[:, None] * peer_bps,
+            lengths,
+            peer_device_id,
+        )
+        dst_descs = _xfer_desc_array(
+            (self._buf_ptr + dst_layers * self._outer_stride_bytes + dst_starts * unit)
+            + np.asarray(dst_slots, dtype=np.int64)[:, None] * self._bytes_per_slice,
+            lengths,
+            self._device_id,
+        )
         ctx = (
-            f"ssm {self._ssm_state_kind} peer={peer_id} ranges={len(transfers)} "
+            f"ssm {self._ssm_state_kind} peer={peer_id} ranges={len(ranges)} "
             f"slots={len(dst_slots)}"
         )
-        return self._submit_read(peer_id, src_tuples, dst_tuples, ctx)
+        return self._submit_read(peer_id, src_descs, dst_descs, ctx)
 
     def _submit_read(
-        self, peer_id: str, src_tuples: List[Any], dst_tuples: List[Any], ctx: str
+        self, peer_id: str, src_desc_array: np.ndarray, dst_desc_array: np.ndarray, ctx: str
     ) -> tuple[Any, str]:
-        """Post one NIXL READ request (remote ``src_tuples`` into local ``dst_tuples``)."""
-        src_descs = self._agent.get_xfer_descs(src_tuples, mem_type="VRAM")
-        dst_descs = self._agent.get_xfer_descs(dst_tuples, mem_type="VRAM")
+        """Post one NIXL READ request (remote ``src_desc_array`` into local ``dst_desc_array``).
+
+        Each array is Nx3 rows of (address, length, device id).
+        """
+        src_descs = self._agent.get_xfer_descs(src_desc_array, mem_type="VRAM")
+        dst_descs = self._agent.get_xfer_descs(dst_desc_array, mem_type="VRAM")
         # READ pulls remote -> local. Signature is (op, local, remote, peer).
         xfer = self._agent.initialize_xfer("READ", dst_descs, src_descs, peer_id)
         try:

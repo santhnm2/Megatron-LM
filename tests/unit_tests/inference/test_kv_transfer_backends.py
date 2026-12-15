@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import numpy as np
 import pytest
 import torch
 
@@ -433,7 +434,23 @@ def test_nixl_begin_pull_blocks_uses_remote_metadata_with_fake_agent(monkeypatch
     assert backend._agent.transferred is True
 
 
-def test_nixl_pull_coalesces_consecutive_blocks_per_outer_slice(monkeypatch):
+def _desc_rows(descs):
+    """NIXL descriptors as (address, length, device) tuples; the backend passes Nx3 arrays."""
+    assert isinstance(descs, np.ndarray) and descs.dtype == np.uint64 and descs.shape[1] == 3
+    return [tuple(int(value) for value in row) for row in descs]
+
+
+@pytest.mark.parametrize(
+    "src, dst, runs",
+    [
+        # Runs: 3,4,5 -> 7,8,9 (3 blocks); 9 -> 2; 10 -> 4 (src consecutive, dst not).
+        ([3, 4, 5, 9, 10], [7, 8, 9, 2, 4], [(3, 7, 3), (9, 2, 1), (10, 4, 1)]),
+        (list(range(2, 12)), list(range(0, 10)), [(2, 0, 10)]),
+        ([11, 1, 6, 0], [0, 5, 10, 2], [(11, 0, 1), (1, 5, 1), (6, 10, 1), (0, 2, 1)]),
+    ],
+    ids=["mixed", "contiguous", "fragmented"],
+)
+def test_nixl_pull_coalesces_consecutive_blocks_per_outer_slice(monkeypatch, src, dst, runs):
     """Consecutive (src, dst) block runs become one descriptor per outer slice."""
     from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
 
@@ -450,8 +467,8 @@ def test_nixl_pull_coalesces_consecutive_blocks_per_outer_slice(monkeypatch):
         def add_remote_agent(self, metadata):
             return "peer"
 
-        def get_xfer_descs(self, tuples, mem_type):
-            return list(tuples)
+        def get_xfer_descs(self, descs, mem_type):
+            return _desc_rows(descs)
 
         def initialize_xfer(self, op, local_desc, remote_desc, peer_id):
             self.xfers.append((local_desc, remote_desc))
@@ -485,18 +502,16 @@ def test_nixl_pull_coalesces_consecutive_blocks_per_outer_slice(monkeypatch):
         "device_id": 0,
         "blocks_axis": 1,
     }
-    # Runs: 3,4,5 -> 7,8,9 (3 blocks); 9 -> 2; 10 -> 4 (src consecutive, dst not).
-    backend.begin_pull_blocks(peer_meta, [3, 4, 5, 9, 10], [7, 8, 9, 2, 4]).wait()
+    backend.begin_pull_blocks(peer_meta, src, dst).wait()
 
     ((local, remote),) = backend._agent.xfers
     local_base = buffer.data_ptr()
-    expected_runs = [(3, 7, 3), (9, 2, 1), (10, 4, 1)]
     expected_remote = [
-        (peer_base + o * 240 + s * 20, n * 20, 0) for s, _, n in expected_runs for o in range(2)
+        (peer_base + o * 240 + s * 20, n * 20, 0) for s, _, n in runs for o in range(2)
     ]
     expected_local = [
         (local_base + o * 240 + d * 20, n * 20, backend._device_id)
-        for _, d, n in expected_runs
+        for _, d, n in runs
         for o in range(2)
     ]
     assert remote == expected_remote
@@ -721,8 +736,8 @@ def _install_copying_nixl_agent(monkeypatch, nixl_mod):
         def add_remote_agent(self, metadata):
             return metadata.decode()
 
-        def get_xfer_descs(self, tuples, mem_type):
-            return list(tuples)
+        def get_xfer_descs(self, descs, mem_type):
+            return _desc_rows(descs)
 
         def initialize_xfer(self, op, local_desc, remote_desc, peer_id):
             assert op == "READ" and len(local_desc) == len(remote_desc)
@@ -839,3 +854,50 @@ def test_nixl_ssm_pull_is_bit_exact_with_one_request_per_peer(
             if src_tp == dst_tp:
                 ((local_desc, _),) = requests
                 assert [n for _, n, _ in local_desc] == [slot_bytes] * layers
+
+
+def test_nixl_kv_head_reshard_pull_is_bit_exact(monkeypatch):
+    """A TP2 -> TP1 KV pull reads each source rank's head into its slot of the decode heads, token
+    by token, for every K/V plane and layer of the pulled blocks, and writes nothing else."""
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    _install_copying_nixl_agent(monkeypatch, nixl_mod)
+    layers, heads, head_dim, tokens, blocks = 2, 2, 2, 3, 4
+
+    def backend(name, buffer, tp_size, tp_rank, global_rank):
+        return nixl_mod.NixlTransferBackend(
+            name,
+            buffer,
+            expected_num_blocks=blocks,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+            num_kv_heads_global=heads,
+            heads_per_partition=buffer.shape[4],
+            head_dim=head_dim,
+            tokens_per_block=tokens,
+            global_rank=global_rank,
+            pp_size=1,
+            pp_rank=0,
+            num_layers_global=layers,
+            layer_start=0,
+            layer_end=layers,
+        )
+
+    # [K/V, layer, block, token, head, head dim], unique values per element.
+    sources = [
+        torch.arange(2 * layers * blocks * tokens * head_dim)
+        .float()
+        .reshape(2, layers, blocks, tokens, 1, head_dim)
+        + 1000 * (rank + 1)
+        for rank in range(2)
+    ]
+    metas = [backend(f"prefill{r}", sources[r], 2, r, r).export_meta() for r in range(2)]
+    decode_buffer = torch.full((2, layers, blocks, tokens, heads, head_dim), -1.0)
+    decode = backend("decode", decode_buffer, 1, 0, 2)
+    decode.begin_pull_blocks({"tp_metas": metas}, [1, 3], [2, 0]).wait()
+
+    expected = torch.full_like(decode_buffer, -1.0)
+    for rank in range(2):
+        expected[:, :, 2, :, rank] = sources[rank][:, :, 1, :, 0]
+        expected[:, :, 0, :, rank] = sources[rank][:, :, 3, :, 0]
+    assert torch.equal(decode_buffer, expected)

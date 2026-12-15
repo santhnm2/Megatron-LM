@@ -201,3 +201,114 @@ class TestKVAppendDummyBlockSkip:
 
         assert torch.equal(memory_buffer[0, layer, 2, 0], key.squeeze(1)[0])
         assert torch.equal(memory_buffer[1, layer, 2, 0], value.squeeze(1)[0])
+
+
+def _index_key_slots(n_tokens, blocks, block_size, dummy, generator, first_block=0):
+    """Distinct (block, position) slots for ``n_tokens`` rows, with about one in five rows (and
+    always the last when there are two or more) as padding: dummy block, position 0."""
+    slots = torch.randperm((blocks - 1 - first_block) * block_size, generator=generator)
+    slots = slots[:n_tokens] + first_block * block_size
+    block_idx = (slots // block_size).to(torch.int64)
+    local_pos = (slots % block_size).to(torch.int32)
+    padding = torch.rand(n_tokens, generator=generator) < 0.2
+    padding[-1] = n_tokens > 1
+    block_idx[padding] = dummy
+    local_pos[padding] = 0
+    return block_idx.cuda(), local_pos.cuda(), padding.cuda()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.skipif(not HAVE_TRITON, reason="Triton required")
+class TestIndexKeyAppendMatchesIndexPut:
+    """``triton_append_index_key_cache`` writes exactly what the advanced-indexing assignment
+    ``cache[block_idx[:n], local_pos[:n]] = key[:n]`` it replaced writes, byte for byte, over
+    the whole cache including the dummy block. Padding rows carry zero keys, as the indexer's
+    RoPE leaves them, so their duplicate dummy-block writes agree in any order."""
+
+    @staticmethod
+    def _check(key, n_tokens, blocks, block_size, generator, first_block=0):
+        from megatron.core.inference.contexts.fused_kv_append_kernel import (
+            triton_append_index_key_cache,
+        )
+
+        dummy = blocks - 1
+        block_idx, local_pos, padding = _index_key_slots(
+            n_tokens, blocks, block_size, dummy, generator, first_block
+        )
+        key[:n_tokens][padding] = 0
+        cache = torch.empty(blocks, block_size, key.shape[-1], device="cuda", dtype=key.dtype)
+        cache.normal_()
+        expected = cache.clone()
+        expected[block_idx, local_pos] = key[:n_tokens]
+        triton_append_index_key_cache(key, cache, block_idx, local_pos, n_tokens)
+        assert torch.equal(cache.view(torch.uint8), expected.view(torch.uint8))
+
+    @pytest.mark.parametrize("n_tokens", [1, 2, 3, 63, 64, 65, 192, 257, 512])
+    @pytest.mark.parametrize(
+        "dtype,head_dim", [(torch.bfloat16, 128), (torch.float32, 128), (torch.bfloat16, 96)]
+    )
+    def test_matches_index_put(self, n_tokens, dtype, head_dim):
+        generator = torch.Generator().manual_seed(n_tokens)
+        key = torch.randn(n_tokens, head_dim, device="cuda").to(dtype)
+        self._check(key, n_tokens, blocks=64, block_size=64, generator=generator)
+
+    @pytest.mark.parametrize("layout", ["column_slice", "row_stride_2", "extra_rows"])
+    def test_strided_and_longer_keys(self, layout):
+        """Keys strided along dim 0, and keys with more rows than ``n_tokens``."""
+        n_tokens, head_dim = 100, 128
+        generator = torch.Generator().manual_seed(7)
+        if layout == "column_slice":
+            wide = torch.randn(n_tokens, 3 * head_dim, device="cuda").bfloat16()
+            key = wide[:, head_dim:-head_dim]
+        elif layout == "row_stride_2":
+            key = torch.randn(2 * n_tokens, head_dim, device="cuda").bfloat16()[::2]
+        else:
+            key = torch.randn(n_tokens + 13, head_dim, device="cuda").bfloat16()
+        assert layout == "extra_rows" or not key.is_contiguous()
+        self._check(key, n_tokens, blocks=64, block_size=64, generator=generator)
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not torch.cuda.is_available() or _gpu_memory_gb() < 10.0,
+        reason="Needs >= 10 GiB free GPU memory to allocate the overflow-sized cache",
+    )
+    def test_large_block_offset(self):
+        """Blocks whose element offset exceeds 2^31 (block * 64 * 128 >= 2^31 from block 2^18)."""
+        blocks = 2**18 + 64
+        generator = torch.Generator().manual_seed(3)
+        key = torch.randn(64, 128, device="cuda").bfloat16()
+        self._check(key, 64, blocks, 64, generator, first_block=2**18)
+
+    def test_cuda_graph_replay_follows_updated_slots(self):
+        """A captured append replays with the slots and keys refilled in place."""
+        from megatron.core.inference.contexts.fused_kv_append_kernel import (
+            triton_append_index_key_cache,
+        )
+
+        n_tokens, blocks, block_size, head_dim = 48, 64, 64, 128
+        generator = torch.Generator().manual_seed(11)
+        block_idx = torch.zeros(n_tokens, dtype=torch.int64, device="cuda")
+        local_pos = torch.zeros(n_tokens, dtype=torch.int32, device="cuda")
+        key = torch.zeros(n_tokens, head_dim, dtype=torch.bfloat16, device="cuda")
+        cache = torch.zeros(blocks, block_size, head_dim, dtype=torch.bfloat16, device="cuda")
+        with torch.inference_mode():
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                triton_append_index_key_cache(key, cache, block_idx, local_pos, n_tokens)
+            torch.cuda.current_stream().wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                triton_append_index_key_cache(key, cache, block_idx, local_pos, n_tokens)
+            for _ in range(3):
+                slots, positions, padding = _index_key_slots(
+                    n_tokens, blocks, block_size, blocks - 1, generator
+                )
+                block_idx.copy_(slots)
+                local_pos.copy_(positions)
+                key.copy_(torch.randn(n_tokens, head_dim, generator=generator).bfloat16())
+                key[padding] = 0
+                expected = cache.clone()
+                expected[block_idx, local_pos] = key
+                graph.replay()
+                assert torch.equal(cache.view(torch.uint8), expected.view(torch.uint8))

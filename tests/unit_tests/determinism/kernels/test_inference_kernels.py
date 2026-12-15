@@ -8,7 +8,7 @@ fused KV append, the inference MoE activations and MXFP8 quantisation, the infer
 permute/unpermute (batch-invariant path bit-exact; the atomic default path is the negative
 control), the FlashInfer per-token NVFP4 quantizer and MoE, the vLLM-derived fused MoE GEMM
 and top-k sum, the batch-invariant GEMM / log-softmax / mean kernels, the CUDA-graph
-routing-map padding mask, and the zeroing of padding-token rows. Multi-rank NVLS
+routing-map padding mask, the zeroing of padding-token rows, and the DSA index-key append. Multi-rank NVLS
 symmetric-memory collectives are exempted in the manifest (they need NVLink peers).
 """
 
@@ -390,6 +390,30 @@ def test_fused_kv_append_replays():
     assert_replays_bit_exact(
         fn, (key, value, memory), backward=False, what="triton_append_key_value_cache"
     )
+
+
+def test_fused_index_key_append_replays():
+    from megatron.core.inference.contexts.fused_kv_append_kernel import (
+        triton_append_index_key_cache,
+    )
+
+    seeded()
+    n_tokens, dim, block, blocks = 8192, 128, 64, 2048
+    key = torch.randn(n_tokens, dim, device="cuda", dtype=torch.bfloat16)
+    slots = torch.randperm((blocks - 1) * block, device="cuda")[:n_tokens]
+    token_to_block = slots // block
+    token_to_pos = (slots % block).to(torch.int32)
+    padding = torch.rand(n_tokens, device="cuda") < 0.1
+    token_to_block[padding] = blocks - 1
+    token_to_pos[padding] = 0
+    key[padding] = 0  # padding rows share one dummy slot; the indexer's RoPE zeroes their keys
+    cache = torch.zeros(2, blocks, block, dim, device="cuda", dtype=torch.bfloat16)
+
+    def fn(key, cache):
+        triton_append_index_key_cache(key, cache[1], token_to_block, token_to_pos, n_tokens)
+        return cache
+
+    assert_replays_bit_exact(fn, (key, cache), backward=False, what="triton_append_index_key_cache")
 
 
 # --- inference MoE activations / quantisation ------------------------------------------------

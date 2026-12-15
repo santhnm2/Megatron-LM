@@ -307,6 +307,24 @@ def _append_key_value_cache():
     return dict(call=call, root=key, make_input=lambda i: seeded_randn(key, i), reset=memory.zero_)
 
 
+def _append_index_key_cache():
+    from megatron.core.inference.contexts.fused_kv_append_kernel import (
+        triton_append_index_key_cache,
+    )
+
+    tokens, head_dim = 186, 128
+    cache = torch.empty(4, 64, head_dim, device="cuda", dtype=torch.bfloat16)
+    key = torch.empty(tokens, head_dim, device="cuda", dtype=torch.bfloat16)
+    token = torch.arange(tokens, device="cuda")
+    block, position = (token // 64).to(torch.int64), (token % 64).to(torch.int32)
+
+    def call():
+        triton_append_index_key_cache(key, cache, block, position, tokens)
+        return [cache[:3]]
+
+    return dict(call=call, root=key, make_input=lambda i: seeded_randn(key, i), reset=cache.zero_)
+
+
 # --- SSM decode kernels ------------------------------------------------------------------------
 
 
@@ -596,6 +614,7 @@ _CASES = {
     "mxfp8_quantize_into": _mxfp8_quantize_into,
     "mxfp8_quantize_rows": _mxfp8_quantize_rows,
     "append_key_value_cache": _append_key_value_cache,
+    "append_index_key_cache": _append_index_key_cache,
     **_VLLM_MOE_CASES,
     **_SSM_CASES,
     **_STREAMWISE_CASES,

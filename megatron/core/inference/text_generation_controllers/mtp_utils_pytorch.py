@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import numpy as np
 import torch
 
 
@@ -33,91 +34,71 @@ def rewind_kv_cache(
     only the main write pointer and token offsets. This keeps the upcoming draft loop
     within allocated memory even after rejection crosses a block boundary.
 
-    Mutates the input tensors in-place.
+    Mutates the input tensors in-place. All tensors must be on the CPU.
 
     Returns (blocks_to_release, remove_mask).
     """
     N = accepted_counts.shape[0]
-    if num_active_requests is None:
-        num_active_requests = N
+    n = N if num_active_requests is None else min(num_active_requests, N)
+    # The bookkeeping lives on the CPU: operate on zero-copy numpy views, whose per-op cost
+    # is a fraction of a CPU tensor op's at decode batch sizes.
+    accepted, in_prefill, offsets, lengths, block_counts, last_block_ids, block_ids = (
+        t.numpy()
+        for t in (
+            accepted_counts,
+            prefill_status,
+            last_kv_block_offset,
+            kv_length_offsets,
+            kv_block_counts,
+            last_kv_block_id,
+            kv_block_ids,
+        )
+    )
 
-    # Bulk-extract scalars once via .tolist() instead of per-element .item().
-    # Avoids N round-trips through the Python/C++ boundary inside the loop.
-    accepted_list = accepted_counts.tolist()
-    prefill_list = prefill_status.tolist()
-    offset_list = last_kv_block_offset.tolist()
-    length_list = kv_length_offsets.tolist()
-    block_count_list = kv_block_counts.tolist()
-    last_block_list = last_kv_block_id.tolist()
-    kv_block_ids_list = kv_block_ids.tolist()
-    max_blocks = kv_block_ids.shape[1]
+    # Rows past the active count keep their state and release nothing.
+    blocks_to_release = np.zeros(N, dtype=last_block_ids.dtype)
+    remove_mask = np.zeros(N, dtype=bool)
+    blocks_to_release[:n] = last_block_ids[:n]
 
-    blocks_to_release = torch.empty_like(last_kv_block_id)
-    remove_mask = torch.empty(N, device=accepted_counts.device, dtype=torch.bool)
+    # Number of tokens to rewind (rejected speculative tokens). Prefill requests forwarded
+    # no speculative tokens, so there is nothing to rewind.
+    in_prefill = in_prefill[:n] == 1
+    num_to_rewind = np.where(in_prefill, 0, num_speculative_tokens - accepted[:n].astype(np.int64))
+    # A request crosses back to its previous block if its original offset minus the
+    # rewind is negative.
+    diff = offsets[:n] - num_to_rewind
+    remove = diff < 0
+    new_lengths = lengths[:n] - num_to_rewind
+    offsets[:n] = diff % block_size_tokens
+    lengths[:n] = new_lengths
+    rows = np.arange(n)
 
-    for i in range(N):
-        if i >= num_active_requests:
-            blocks_to_release[i] = 0
-            remove_mask[i] = False
-            continue
+    if keep_extra_blocks:
+        # Rejection moves the main pointer back, but the next MTP draft loop still
+        # needs the lookahead reserved before verification. Retain ownership until
+        # the request advances into these blocks or releases its entire row.
+        lookahead_cols = np.where(
+            in_prefill, 0, (new_lengths + num_speculative_tokens) // block_size_tokens
+        )
+        last_block_ids[:n] = np.where(
+            in_prefill, last_block_ids[:n], block_ids[rows, lookahead_cols]
+        )
+        return torch.from_numpy(blocks_to_release), torch.from_numpy(remove_mask)
 
-        accepted = accepted_list[i]
-        prefill = prefill_list[i]
-        last_offset = offset_list[i]
-        kv_length = length_list[i]
-        block_count = block_count_list[i]
-        last_block = last_block_list[i]
+    # For requests that crossed back to a previous block: reduce the block count,
+    # point last_kv_block_id at the previous block (index new_count - 1), and clear
+    # the released entry (index new_count, the old last block). The caller releases
+    # the block back to the allocator.
+    new_counts = block_counts[:n] - remove
+    last_block_ids[:n] = np.where(
+        remove, block_ids[rows, np.maximum(new_counts - 1, 0)], last_block_ids[:n]
+    )
+    block_counts[:n] = new_counts
+    removed_rows = np.flatnonzero(remove)
+    block_ids[removed_rows, np.minimum(new_counts[removed_rows], block_ids.shape[1] - 1)] = -1
+    remove_mask[:n] = remove
 
-        # Number of tokens to rewind (rejected speculative tokens).
-        # For prefill requests, no speculative tokens were forwarded through the model,
-        # so there is nothing to rewind.
-        num_to_rewind = 0 if prefill == 1 else num_speculative_tokens - accepted
-
-        # Save the original offset BEFORE modifying to correctly detect block boundary crossing.
-        # A request crosses back to a previous block if: original_offset - num_to_rewind < 0
-        diff = last_offset - num_to_rewind
-        remove = diff < 0
-
-        # Update the offsets
-        new_offset = diff % block_size_tokens
-        last_kv_block_offset[i] = new_offset
-        kv_length_offsets[i] = kv_length - num_to_rewind
-
-        # For requests that crossed back to a previous block, we need to:
-        # 1. Reduce the block count by 1
-        # 2. Get the block ID to release (current last_kv_block_id)
-        # 3. Update last_kv_block_id to point to the previous block
-        # 4. Clear the entry in kv_block_ids for the released block
-        # 5. Release the block back to the allocator
-        blocks_to_release[i] = last_block
-
-        if keep_extra_blocks:
-            # Rejection moves the main pointer back, but the next MTP draft loop still
-            # needs the lookahead reserved before verification. Retain ownership until
-            # the request advances into these blocks or releases its entire row.
-            if prefill != 1:
-                last_position = kv_length - num_to_rewind + num_speculative_tokens
-                last_kv_block_id[i] = kv_block_ids_list[i][last_position // block_size_tokens]
-            remove_mask[i] = False
-            continue
-
-        # Reduce block counts for requests that crossed back
-        new_block_count = block_count - 1 if remove else block_count
-        kv_block_counts[i] = new_block_count
-
-        # Update last_kv_block_id to point to the previous block (at index new_count - 1)
-        prev_idx = max(new_block_count - 1, 0)
-        prev_block_id = kv_block_ids_list[i][prev_idx]
-        last_kv_block_id[i] = prev_block_id if remove else last_block
-
-        # Clear the released block entry (at index new_count, which was the old last block)
-        scatter_idx = min(new_block_count, max_blocks - 1)
-        if remove:
-            kv_block_ids[i, scatter_idx] = -1
-
-        remove_mask[i] = remove
-
-    return blocks_to_release, remove_mask
+    return torch.from_numpy(blocks_to_release), torch.from_numpy(remove_mask)
 
 
 # pylint: disable=line-too-long

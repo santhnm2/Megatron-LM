@@ -23,7 +23,7 @@ from megatron.core.inference.text_generation_controllers.mtp_utils_pytorch impor
     prepare_next_forward_pass as prepare_next_forward_pass_pytorch,
 )
 from megatron.core.inference.text_generation_controllers.mtp_utils_pytorch import (
-    rewind_kv_cache as rewind_kv_cache_pytorch,
+    rewind_kv_cache as rewind_kv_cache_cpu,
 )
 from megatron.core.inference.text_generation_controllers.mtp_utils_pytorch import (
     verify_speculative_tokens as verify_speculative_tokens_pytorch,
@@ -49,6 +49,16 @@ DEVICE = "cuda"
 def _clone_tensors(*tensors):
     """Return a tuple of cloned tensors (for running reference vs kernel on the same data)."""
     return tuple(t.clone() for t in tensors)
+
+
+def rewind_kv_cache_pytorch(*args, **kwargs):
+    """The CPU rewind (the reference) on CPU copies of device tensors, written back in place."""
+    tensors = [arg for arg in args if isinstance(arg, torch.Tensor)]
+    cpu_tensors = [t.cpu() for t in tensors]
+    release, mask = rewind_kv_cache_cpu(*cpu_tensors, *args[len(tensors) :], **kwargs)
+    for tensor, cpu_tensor in zip(tensors, cpu_tensors):
+        tensor.copy_(cpu_tensor)
+    return release.to(tensors[0].device), mask.to(tensors[0].device)
 
 
 # ---------------------------------------------------------------------------
@@ -288,6 +298,54 @@ class TestRewindKvCache:
         # Padding slots: release=0, mask=False.
         assert (tri_release[active:] == 0).all()
         assert (~tri_mask[active:]).all()
+
+    @pytest.mark.parametrize("keep_extra_blocks", [False, True])
+    def test_cpu_bookkeeping_matches_per_row_rule(self, keep_extra_blocks):
+        """The CPU rewind (the context's int32 bookkeeping) against the per-row rule, over
+        block-boundary crossings, prefill rows, and padding rows past the active count."""
+        g = torch.Generator().manual_seed(0)
+        n, active, k, bs, cols = 64, 57, 2, 8, 24
+
+        def i32(t):
+            return t.to(torch.int32)
+
+        accepted = i32(torch.randint(0, k + 1, (n,), generator=g))
+        prefill = i32(torch.rand(n, generator=g) < 0.1)
+        kv_len = torch.randint(k + 1, (cols - 2) * bs, (n,), generator=g)
+        state = [
+            i32(torch.randint(0, 3, (n,), generator=g)),  # offset: crossings when < k
+            i32(kv_len),
+            i32(kv_len // bs + 1),
+            i32(torch.randint(0, 1000, (n,), generator=g)),
+            i32(torch.randint(0, 1000, (n, cols), generator=g)),
+        ]
+        expected = [t.clone() for t in state]
+        exp_release = torch.zeros(n, dtype=torch.int32)
+        exp_mask = torch.zeros(n, dtype=torch.bool)
+        e_off, e_len, e_cnt, e_last, e_ids = expected
+        for i in range(active):
+            rewind = 0 if prefill[i] == 1 else k - int(accepted[i])
+            crossed = int(e_off[i]) - rewind < 0
+            exp_release[i] = e_last[i]
+            e_off[i] = (int(e_off[i]) - rewind) % bs
+            e_len[i] -= rewind
+            if keep_extra_blocks:
+                if prefill[i] != 1:
+                    e_last[i] = e_ids[i, (int(e_len[i]) + k) // bs]
+            elif crossed:
+                e_cnt[i] -= 1
+                e_last[i] = e_ids[i, max(int(e_cnt[i]) - 1, 0)]
+                e_ids[i, int(e_cnt[i])] = -1
+                exp_mask[i] = True
+
+        with torch.inference_mode():
+            release, mask = rewind_kv_cache_cpu(
+                accepted, prefill, *state, k, bs, active, keep_extra_blocks=keep_extra_blocks
+            )
+        assert torch.equal(release, exp_release) and torch.equal(mask, exp_mask)
+        for actual, ref in zip(state, expected):
+            assert torch.equal(actual, ref)
+        assert bool(exp_mask.any()) != keep_extra_blocks
 
     def test_empty(self):
         N = 0

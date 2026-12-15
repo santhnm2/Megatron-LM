@@ -5,12 +5,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import uuid
 from collections import deque
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Dict
 
+import numpy as np
 import torch
 
 from megatron.core.inference.config import KVCacheManagementMode
@@ -67,10 +69,35 @@ if TYPE_CHECKING:
 
 _SSM_STATE_KINDS = ("conv", "recurrent")
 
+# kv_meta key of the prefill request's prompt block hashes (base64 of little-endian int64),
+# so decode does not hash the prompt again. Decode hashes locally when the key is absent.
+BLOCK_HASHES_KEY = "block_hashes"
+
 
 def _pack_block_hash_salt(block_hash_salt: dict[int, str]) -> list[tuple[int, str]]:
     """Encode an integer-keyed salt map without MessagePack map keys."""
     return sorted(block_hash_salt.items())
+
+
+def _pack_block_hashes(block_hashes: list[int]) -> str:
+    """Encode prompt block hashes for handoff metadata; a string survives msgpack and JSON."""
+    return base64.b64encode(np.asarray(block_hashes, dtype="<i8").tobytes()).decode("ascii")
+
+
+def _unpack_block_hashes(packed_hashes: Any, num_complete_blocks: int) -> list[int]:
+    """Decode and validate the prefill's block hashes for a prompt of `num_complete_blocks`."""
+    if not isinstance(packed_hashes, str):
+        raise TypeError("block_hashes must be a base64 string")
+    raw = base64.b64decode(packed_hashes.encode("ascii"), validate=True)
+    if len(raw) != 8 * num_complete_blocks:
+        raise RuntimeError(
+            f"Handoff carries {len(raw) / 8:g} block hashes for a prompt with "
+            f"{num_complete_blocks} complete blocks"
+        )
+    hashes = np.frombuffer(raw, dtype="<i8")
+    if hashes.size and hashes.min() < 1:
+        raise ValueError("Handoff block hashes must be positive")
+    return hashes.tolist()
 
 
 def _unpack_block_hash_salt(packed_salt) -> dict[int, str] | None:
@@ -878,6 +905,11 @@ class InferenceStateHandoffMixin:
             kv_meta[MTP_DRAFT_Q_KEY] = prepared.mtp_draft_q
         if request.block_hash_salt is not None:
             kv_meta["block_hash_salt"] = _pack_block_hash_salt(request.block_hash_salt)
+        if request.precomputed_block_hashes and len(request.precomputed_block_hashes) == (
+            len(request.prompt_tokens) // self.context.block_size_tokens
+        ):
+            # Computed with the salt sent above, over the prompt decode receives.
+            kv_meta[BLOCK_HASHES_KEY] = _pack_block_hashes(request.precomputed_block_hashes)
         if prepared.resume_log_probs:
             kv_meta["resume_log_probs"] = prepared.resume_log_probs
         if ssm_meta is not None:
@@ -1038,9 +1070,16 @@ class InferenceStateHandoffMixin:
             if isinstance(prompt, torch.Tensor)
             else torch.tensor(prompt, dtype=torch.int64)
         )
-        hashes = compute_block_hashes_batched(
-            prompt_tensor, self.context.block_size_tokens, cache_salt=block_hash_salt
-        )
+        packed_hashes = kv_meta.get(BLOCK_HASHES_KEY)
+        if packed_hashes is None:
+            # A prefill peer that does not send its hashes.
+            hashes = compute_block_hashes_batched(
+                prompt_tensor, self.context.block_size_tokens, cache_salt=block_hash_salt
+            )
+        else:
+            hashes = _unpack_block_hashes(
+                packed_hashes, len(prompt_tensor) // self.context.block_size_tokens
+            )
         num_blocks = transfer_block_count(kv_meta, src_block_ids)
         expected_blocks = (
             len(prompt_tensor) + self.context.block_size_tokens - 1

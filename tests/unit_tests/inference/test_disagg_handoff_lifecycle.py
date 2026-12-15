@@ -38,6 +38,7 @@ from megatron.core.inference.disaggregation.handoff_wire_protocol import (
     unpack_handoff_prompt,
 )
 from megatron.core.inference.disaggregation.inference_state_handoff import (
+    BLOCK_HASHES_KEY,
     InferenceStateHandoffMixin,
 )
 from megatron.core.inference.disaggregation.kv_reshard import KVShardLayout, plan_kv_reshard
@@ -732,22 +733,58 @@ def test_setup_counts_no_kv_layer_for_a_stage_with_only_a_placeholder_plane():
     assert [(t.src_rank, t.global_layer_lo, t.global_layer_hi) for t in plan] == [(0, 0, 1)]
 
 
-def test_handoff_salt_is_used_for_lookup_and_retained_after_import(handoff_loop):
+@pytest.mark.parametrize("shipped_hashes", [False, True])
+def test_handoff_salt_is_used_for_lookup_and_retained_after_import(handoff_loop, shipped_hashes):
     engine = _HandoffHarness(handoff_loop)
     prompt = [1, 2, 3, 4]
     stale_hashes = compute_block_hashes_batched(torch.tensor(prompt), 4)
-    engine.context.kv_block_allocator.registry.kv_hash_to_block_id[stale_hashes[0]] = 4
-    engine.add_request_with_kv_handoff(
-        7,
-        prompt,
-        SamplingParams(num_tokens_to_generate=3),
-        {"resume_tokens": [99], "block_hash_salt": [[0, "weights-v2"]]},
-        [100],
-    )
-    pending = engine._pending_kv_imports[0]
-    assert pending.hashes == compute_block_hashes_batched(
+    salted_hashes = compute_block_hashes_batched(
         torch.tensor(prompt), 4, cache_salt={0: "weights-v2"}
     )
+    engine.context.kv_block_allocator.registry.kv_hash_to_block_id[stale_hashes[0]] = 4
+    kv_meta = {"resume_tokens": [99], "block_hash_salt": [[0, "weights-v2"]]}
+    if shipped_hashes:
+        # The prefill's hashes, as packed into its handoff metadata.
+        prefill_request = SimpleNamespace(
+            request_id=7,
+            prompt_tokens=torch.tensor(prompt),
+            block_hash_salt={0: "weights-v2"},
+            precomputed_block_hashes=salted_hashes,
+        )
+        prefill = object.__new__(InferenceStateHandoffMixin)
+        prefill._initialize_disaggregation_state()
+        prefill.context = SimpleNamespace(block_size_tokens=4, num_speculative_tokens=0)
+        prefill._capture_handoff_meta(
+            prefill_request,
+            SimpleNamespace(
+                local_blocks=[100],
+                local_ssm_slot=None,
+                kv_meta={},
+                ssm_meta=None,
+                resume_tokens=[99],
+                resume_log_probs=[],
+                mtp_draft_q=None,
+            ),
+        )
+        kv_meta = prefill_request.disaggregated_params["kv_meta"]
+        assert set(kv_meta) == {"resume_tokens", "block_hash_salt", BLOCK_HASHES_KEY}
+        # Decode must not hash the prompt again.
+        hash_fn = "megatron.core.inference.disaggregation.inference_state_handoff."
+        hash_fn += "compute_block_hashes_batched"
+        with mock.patch(hash_fn, side_effect=AssertionError("decode re-hashed the prompt")):
+            with pytest.raises(RuntimeError, match="block hashes for a prompt"):
+                engine.add_request_with_kv_handoff(
+                    6, [*prompt, *prompt], SamplingParams(), kv_meta, [100, 101]
+                )
+            engine.add_request_with_kv_handoff(
+                7, prompt, SamplingParams(num_tokens_to_generate=3), kv_meta, [100]
+            )
+    else:
+        engine.add_request_with_kv_handoff(
+            7, prompt, SamplingParams(num_tokens_to_generate=3), kv_meta, [100]
+        )
+    pending = engine._pending_kv_imports[0]
+    assert pending.hashes == salted_hashes
     assert pending.cached_prefix_block_count == 0
     # Other evicted requests may still be waiting when an import completes.
     engine.waiting_request_ids.append(8)
@@ -1668,11 +1705,13 @@ def test_handoff_metadata_batches_completed_requests_across_pipeline(monkeypatch
     engine._kv_peer_metas = {"global_rank": 0}
     engine._pp_kv_peer_metas = [{"global_rank": 0}, {"global_rank": 1}]
     engine._pp_ssm_peer_metas = [{}, {}]
+    salted_hashes = compute_block_hashes_batched(torch.arange(8), 4, cache_salt={0: "weights-v2"})
     requests = [
         SimpleNamespace(
             request_id=7,
             prompt_tokens=torch.arange(8),
             block_hash_salt={0: "weights-v2"},
+            precomputed_block_hashes=salted_hashes,
             sampling_params=SamplingParams(
                 do_kv_handoff=True, return_log_probs=True, skip_prompt_log_probs=True
             ),
@@ -1682,6 +1721,7 @@ def test_handoff_metadata_batches_completed_requests_across_pipeline(monkeypatch
             request_id=8,
             prompt_tokens=torch.arange(12),
             block_hash_salt=None,
+            precomputed_block_hashes=[],
             sampling_params=SamplingParams(do_kv_handoff=True),
             disaggregated_params=None,
         ),
@@ -1709,6 +1749,9 @@ def test_handoff_metadata_batches_completed_requests_across_pipeline(monkeypatch
         "kv_meta": {
             "resume_tokens": [71],
             "block_hash_salt": [(0, "weights-v2")],
+            BLOCK_HASHES_KEY: base64.b64encode(
+                b"".join(h.to_bytes(8, "little") for h in salted_hashes)
+            ).decode("ascii"),
             "resume_log_probs": [-0.1],
             "pp_metas": [
                 {"tp_metas": {"global_rank": 0}, "block_ids": [10, 11]},
@@ -1720,6 +1763,8 @@ def test_handoff_metadata_batches_completed_requests_across_pipeline(monkeypatch
         msgpack.packb(requests[0].disaggregated_params, use_bin_type=True), raw=False
     )["kv_meta"]["block_hash_salt"] == [[0, "weights-v2"]]
     assert "resume_log_probs" not in requests[1].disaggregated_params["kv_meta"]
+    # Without hashes on the prefill request, decode hashes the prompt itself.
+    assert BLOCK_HASHES_KEY not in requests[1].disaggregated_params["kv_meta"]
     assert requests[1].disaggregated_params["kv_meta"]["pp_metas"][1]["block_ids"] == [12, 13, 14]
 
 
@@ -1773,6 +1818,7 @@ def test_hybrid_handoff_keeps_partial_block_for_exact_decode_resume():
         request_id=7,
         prompt_tokens=torch.arange(10),
         block_hash_salt=None,
+        precomputed_block_hashes=[],
         sampling_params=SamplingParams(do_kv_handoff=True),
         disaggregated_params=None,
     )
@@ -2719,6 +2765,7 @@ def test_hybrid_handoff_uses_mirrored_slots_without_request_collectives():
             request_id=2,
             prompt_tokens=[0] * 16,
             block_hash_salt=None,
+            precomputed_block_hashes=[],
             sampling_params=SamplingParams(do_kv_handoff=True),
             disaggregated_params=None,
         ),
@@ -2726,6 +2773,7 @@ def test_hybrid_handoff_uses_mirrored_slots_without_request_collectives():
             request_id=3,
             prompt_tokens=[0] * 12,
             block_hash_salt=None,
+            precomputed_block_hashes=[],
             sampling_params=SamplingParams(do_kv_handoff=True),
             disaggregated_params=None,
         ),

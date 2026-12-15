@@ -203,6 +203,24 @@ adding bespoke logging flows to `megatron/training/activation_logging.py`
 for routing metrics — that file handles lightweight count monitoring
 (`tokens_per_expert`) and uses a different output format.
 
+### Nemotron Nano and Super on AGA GB300
+
+Source the shared FlashInfer build inside each `nt4-20260916.sqsh` job before launching
+the benchmark. Use the same command for prefill and decode.
+
+```bash
+source /lustre/fsw/portfolios/nemotron/users/helenn/nemotron-wide-ep-20261207/activate.sh
+```
+
+Set `--expert-tensor-parallel-size 1` when using model TP greater than one.
+With ETP1, NVLS and the FlashInfer grouped GEMM backend, the release provides
+precompiled MXFP8 experts for EP4, EP8 and EP32. Each model has objects for
+256, 512, 1024, 2048 and 4096 padded tokens per rank (gathered capacity divided
+by EP). The plan uses the step’s gathered row bound when available and the full
+dispatcher capacity otherwise. Other supported capacities compile on first use. Set
+`NEMOTRON_REQUIRE_AOT=1` to fail on a missing Nemotron object during warmup.
+Super EP32 skips input quantization for rows with no local expert.
+
 ### See also
 
 - API reference: [`megatron/core/inference/README.md`](../../megatron/core/inference/README.md)

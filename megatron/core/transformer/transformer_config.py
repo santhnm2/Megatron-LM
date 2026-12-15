@@ -1692,6 +1692,7 @@ class TransformerConfig(ModelParallelConfig):
       block-scale MoE for MXFP8, including tanh-clamped squared ReLU. MXFP8
       refits write through to the shuffled execution weights; no second
       canonical expert-weight allocation is retained.
+      Supported GB300 Nemotron MXFP8 experts retain canonical and packed weights for refit.
     - 'torch': Uses torch.nn.functional.grouped_mm (mcore_fused_moe with Triton kernels).
       Supports both BF16 and MXFP8.
     - 'vllm': Uses vLLM's Triton fused MoE kernel for BF16. Avoids physical token

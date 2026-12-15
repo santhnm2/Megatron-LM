@@ -559,6 +559,28 @@ class DynamicInferenceEngine(
         # reset; replacing them can strand waiters on the old asyncio objects.
         self.use_coordinator = use_coordinator
 
+    def _autotune_mtp_moe(self, mtp: torch.nn.Module, rows_per_request: int) -> None:
+        """Tune the FlashInfer BF16 MoE GEMM tactics of the MTP block (kept in BF16 in MXFP8 and
+        NVFP4 models) with FlashInfer's autotuner, for up to `max_requests * rows_per_request`
+        rows; without tuning it runs FlashInfer's fallback tactics. The main model's MoE is not
+        retuned. Each rank tunes its own experts (no collectives)."""
+        from megatron.core.transformer.moe.experts import InferenceGroupedMLP
+
+        max_rows = self.context.max_requests * rows_per_request
+        start = time.time()
+        tuned = sum(
+            module.autotune_flashinfer_bf16_moe(max_rows)
+            for module in mtp.modules()
+            if isinstance(module, InferenceGroupedMLP)
+        )
+        if tuned:
+            logger.info(
+                "autotuned the FlashInfer BF16 MoE of %d MTP layer(s) for up to %d rows in %.1f s",
+                tuned,
+                max_rows,
+                time.time() - start,
+            )
+
     def create_cuda_graphs(self, reset_context: bool = True):
         """Create cuda graphs.
 
@@ -646,6 +668,8 @@ class DynamicInferenceEngine(
             controller._clear_mtp_staging_graphs()
             if context.enable_mtp_kv_cache:
                 context._mtp_clear_metadata_graphs()
+            # Before any capture bakes the MTP MoE's GEMM tactics.
+            self._autotune_mtp_moe(unwrapped.mtp, controller.num_speculative_tokens + 1)
 
         tbar = enumerate(context.cuda_graph_batch_dimensions_list)
         if HAVE_TQDM:

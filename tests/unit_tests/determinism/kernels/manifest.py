@@ -640,7 +640,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="te-wrapper",
         notes="TEGroupedMLP / SequentialMLP on uneven expert loads including an empty expert. "
         "FlashInfer MXFP8/BF16 experts: top-k=1 side-stream graph replay matches serial; written in "
-        "place into a BF16 NVLS combine buffer they replay bit-exactly and equal the FP32-buffer path.",
+        "place into a BF16 NVLS combine buffer they replay bit-exactly and equal the FP32-buffer path. "
+        "BF16 experts with FlashInfer-autotuned tactics replay bit-exactly, eager and graphed.",
     ),
     KernelEntry(
         name="moe_fused_a2a",

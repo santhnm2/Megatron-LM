@@ -1451,6 +1451,81 @@ def _bf16_combine_rows(combine_buffer: Optional[torch.Tensor], rows: int) -> Opt
     return combine_buffer[:rows]
 
 
+def _flashinfer_bf16_moe(module, hidden_states, routing_map, probs, output=None):
+    """FlashInfer's BF16 CUTLASS fused MoE over `module`'s BF16 expert stacks.
+
+    Its GEMM tactics are the ones FlashInfer's autotuner chose for these shapes when
+    `_autotune_flashinfer_bf16_moe` ran (looked up per call under the same tuning bound), else
+    FlashInfer's fallback tactics.
+    """
+    kwargs = {}
+    if module._activation_clamp_scale is not None:
+        kwargs["clamped_relu2_limit"] = module._flashinfer_clamp_limit
+    tune_max_tokens = getattr(module, "_flashinfer_bf16_tune_max_tokens", None)
+    if tune_max_tokens is not None:
+        kwargs["tune_max_num_tokens"] = tune_max_tokens
+    return fused_moe.cutlass_fused_moe(
+        hidden_states,
+        routing_map,
+        probs,
+        module._fc1_weight,
+        module._fc2_weight,
+        hidden_states.dtype,
+        quant_scales=None,
+        activation_type=module._flashinfer_activation_type,
+        ep_size=module.ep_group.size(),
+        ep_rank=module.ep_group.rank(),
+        output=output,
+        **kwargs,
+    )[0]
+
+
+@torch.no_grad()
+def _autotune_flashinfer_bf16_moe(module, max_rows: int) -> bool:
+    """Tune the GEMM tactics of `module`'s FlashInfer BF16 CUTLASS MoE with FlashInfer's
+    autotuner, for every row bucket up to `max_rows` (rounded up to a power of two), on synthetic
+    inputs of the layer's shapes. Later calls (`_flashinfer_bf16_moe`) look the tactics up.
+
+    Without it the kernel runs FlashInfer's fallback tactics. The tuned tactics change the GEMMs'
+    accumulation, so results are not bit-identical to the fallback's. Tuning is local to the rank
+    (no collectives) and happens once per module.
+
+    Returns:
+        bool: Whether `module` is tuned (False if FlashInfer cannot tune this kernel).
+    """
+    if getattr(module, "_flashinfer_bf16_tune_max_tokens", None) is not None:
+        return True
+    if "tune_max_num_tokens" not in inspect.signature(fused_moe.cutlass_fused_moe).parameters:
+        return False
+    from flashinfer.autotuner import autotune
+
+    rows = 1 << max(int(max_rows) - 1, 0).bit_length()
+    weight = module._fc1_weight
+    device = weight.device
+    num_experts = module.num_local_experts * module.ep_group.size()
+    top_k = module.config.moe_router_topk
+    generator = torch.Generator(device=device).manual_seed(0)
+    hidden = torch.randn(rows, weight.shape[-1], device=device, generator=generator).to(
+        weight.dtype
+    )
+    # Distinct experts per row, as the router produces.
+    routing = (
+        torch.rand(rows, num_experts, device=device, generator=generator)
+        .argsort(dim=1)[:, :top_k]
+        .to(torch.int32)
+    )
+    probs = torch.rand(rows, top_k, device=device, generator=generator)
+    module._flashinfer_bf16_tune_max_tokens = rows
+    with autotune(True):
+        _flashinfer_bf16_moe(module, hidden, routing, probs)
+    del hidden, routing, probs
+    # Hand the profiling buffers' memory back to the device: CUDA-graph warmup, which follows,
+    # captures into its own memory pool and cannot reuse the caching allocator's free blocks.
+    torch.cuda.current_stream(device).synchronize()
+    torch.cuda.empty_cache()
+    return True
+
+
 class InferenceGroupedMLP(TEGroupedMLP):
     """Inference-optimized GroupedMLP with GPU-resident offsets.
 
@@ -1504,6 +1579,8 @@ class InferenceGroupedMLP(TEGroupedMLP):
         # A registered floating-point buffer would be cast by Module.bfloat16(),
         # violating FlashInfer's FP32 ABI. Keep this graph-stable tensor unregistered.
         self._flashinfer_clamp_limit = None
+        # The FlashInfer BF16 MoE's autotuning bound, once `autotune_flashinfer_bf16_moe` ran.
+        self._flashinfer_bf16_tune_max_tokens = None
         self._nvls_dispatcher = config.inference_moe_token_dispatcher_type == 'nvls'
 
     @torch.inference_mode(False)
@@ -1898,33 +1975,41 @@ class InferenceGroupedMLP(TEGroupedMLP):
         rows = active_rows if bounded else full_rows
         if bounded:
             log_routed_moe_token_policy(policy, active_rows, full_rows)
-        output = fused_moe.cutlass_fused_moe(
+        output = _flashinfer_bf16_moe(
+            self,
             hidden_states[:rows],
             routing_map[:rows].int(),
             probs[:rows],
-            self._fc1_weight,
-            self._fc2_weight,
-            hidden_states.dtype,
-            quant_scales=None,
-            activation_type=self._flashinfer_activation_type,
-            **(
-                {"clamped_relu2_limit": self._flashinfer_clamp_limit}
-                if self._activation_clamp_scale is not None
-                else {}
-            ),
-            ep_size=self.ep_group.size(),
-            ep_rank=self.ep_group.rank(),
             # FlashInfer's BF16 CUTLASS kernel requires a BF16 output. It writes a BF16
             # NVLS combine buffer in place. With an FP32 one it returns BF16; a bounded
             # prefix is copied into the buffer here, a full output by token_combine().
             output=_bf16_combine_rows(rsv, rows),
-        )[0]
+        )
         if rsv is not None and output.data_ptr() == rsv.data_ptr():
             return rsv, None
         if bounded:
             rsv[:rows].copy_(output)
             return rsv, None
         return output, None
+
+    def autotune_flashinfer_bf16_moe(self, max_rows: int) -> bool:
+        """Tune this layer's FlashInfer BF16 CUTLASS MoE GEMM tactics with FlashInfer's autotuner
+        (`_autotune_flashinfer_bf16_moe`), when it runs that path. Call once during engine warmup,
+        before CUDA-graph capture: the captured graphs bake the tactics.
+
+        Returns:
+            bool: Whether this layer runs the BF16 FlashInfer path and is tuned.
+        """
+        if not (
+            HAVE_FLASHINFER
+            and InferenceMode.is_active()
+            and self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
+        ):
+            return False
+        self.build_inference_weights()
+        if self._uses_mxfp8_weights or self._nvfp4_weights is not None:
+            return False
+        return _autotune_flashinfer_bf16_moe(self, max_rows)
 
     def _batch_invariant_kwargs(self) -> Optional[EPInvariantCombineArgs]:
         """``moe_ep_invariant_combine``: this rank's subtree of the combine tree (token_combine

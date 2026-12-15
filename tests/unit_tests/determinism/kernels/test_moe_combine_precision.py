@@ -128,3 +128,54 @@ def test_flashinfer_experts_write_bf16_combine_buffer_in_place(precision, monkey
         replay, (), backward=False, what=f"bf16_combine_in_place_graph_{precision}"
     )
     torch.testing.assert_close(replay(), expected, rtol=0, atol=0)
+
+
+def test_flashinfer_bf16_experts_autotuned_tactics_replay():
+    """The FlashInfer BF16 experts after FlashInfer's autotuner chose their GEMM tactics
+    (``_autotune_flashinfer_bf16_moe``, run at engine warmup for the MTP block): eager calls and
+    CUDA-graph replays are bit-exact, and the output stays close to the fallback tactics'."""
+    fi = pytest.importorskip("flashinfer.fused_moe")
+    from flashinfer.fused_moe import ActivationType
+
+    if "tune_max_num_tokens" not in inspect.signature(fi.cutlass_fused_moe).parameters:
+        pytest.skip("FlashInfer cannot tune cutlass_fused_moe")
+    from megatron.core.transformer.moe.experts import (
+        _autotune_flashinfer_bf16_moe,
+        _flashinfer_bf16_moe,
+    )
+
+    seeded()
+    rows, hidden, ffn, local_experts, top_k = 192, 512, 1024, 4, 2
+    module = SimpleNamespace(
+        _fc1_weight=(
+            torch.randn(local_experts, ffn, hidden, device="cuda") / hidden**0.5
+        ).bfloat16(),
+        _fc2_weight=(torch.randn(local_experts, hidden, ffn, device="cuda") / ffn**0.5).bfloat16(),
+        _flashinfer_activation_type=ActivationType.Relu2,
+        _activation_clamp_scale=None,
+        _flashinfer_clamp_limit=None,
+        num_local_experts=local_experts,
+        ep_group=SimpleNamespace(size=lambda: 2, rank=lambda: 0),
+        config=SimpleNamespace(moe_router_topk=top_k),
+    )
+    x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
+    routing = torch.stack(
+        [torch.randperm(2 * local_experts, device="cuda")[:top_k] for _ in range(rows)]
+    ).to(torch.int32)
+    probabilities = torch.rand(rows, top_k, device="cuda", dtype=torch.float32)
+
+    def run():
+        return _flashinfer_bf16_moe(module, x, routing, probabilities).clone()
+
+    fallback = run()
+    assert _autotune_flashinfer_bf16_moe(module, rows)
+    assert module._flashinfer_bf16_tune_max_tokens == 256
+    tuned = run()
+    torch.testing.assert_close(tuned.float(), fallback.float(), rtol=2e-2, atol=2e-2)
+    assert_replays_bit_exact(run, (), backward=False, contention=True, what="bf16_moe_autotuned")
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = _flashinfer_bf16_moe(module, x, routing, probabilities)
+    graph.replay()
+    torch.testing.assert_close(captured, tuned, rtol=0, atol=0)

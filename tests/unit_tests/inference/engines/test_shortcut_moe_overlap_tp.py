@@ -2,10 +2,10 @@
 
 """Shortcut-MoE inference overlap at tensor-parallel size 2.
 
-With overlap, only routed expert compute runs on a side stream. Routing, NVLS dispatch
-and combine, the paired GDP or attention layer and the shared expert run on the calling
-stream, together with every TP sequence-parallel collective. The kernels and their inputs
-are the same as in the serial schedule, so the generated tokens and their log-probs must
+With overlap, the MoE path from the router to the NVLS combine runs on a side stream, and
+the paired GDP or attention layer and the shared expert, with their TP sequence-parallel
+collectives, run on the calling stream. The kernels and their inputs are the same as in the
+serial schedule, so the generated tokens and their log-probs must
 match it exactly, in eager mode and with CUDA graphs, for expert-tensor-parallel and
 expert-parallel layouts.
 
@@ -76,10 +76,9 @@ _SM90 = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
 _FLASH_VERSION = (3 if HAVE_FA3 else None) if _SM90 else FLASH_ATTENTION_VERSION
 
 # (expert TP, EP, TP collectives, layer pattern, fused residual seams) at TP 2. "nccl" forces
-# the TP layers onto their NCCL fallback. NCCL TP and NVLS dispatch collectives both run on the
-# calling stream. "*E*E" pairs each MoE with attention; "ME*E" also pairs one with GDP. With
-# fused seams ("*EME": the GDP pair follows a deferred write) the GDP pair's input all-gather
-# rides in the dispatch kernel.
+# the TP layers onto their NCCL fallback (on the calling stream; the NVLS dispatch collectives
+# run on the side stream). "*E*E" pairs each MoE with attention; "ME*E" also pairs one with
+# GDP; "*EME" with fused seams has the GDP pair follow a deferred write.
 LAYOUTS = [
     pytest.param(2, 1, "nvls", "*E*E", False, id="tp2_etp2"),
     pytest.param(1, 2, "nvls", "*E*E", False, id="tp2_ep2"),
@@ -304,7 +303,8 @@ class TestShortcutMoEOverlapTP:
         return calls
 
     def _count_fused_collectives(self, monkeypatch):
-        """Count dispatcher collectives that carry a fused SP all-gather / reduce-scatter."""
+        """Count dispatcher collectives that carry a fused SP all-gather / reduce-scatter
+        (neither schedule fuses them: the overlap runs the dispatcher on the side stream)."""
         counts = {"gather": 0, "reduce_scatter": 0}
         all_gatherv = token_dispatcher_inference.multimem_all_gatherv_3tensor
         reduce_scatter_v = token_dispatcher_inference.multimem_reduce_scatter_v
@@ -339,8 +339,8 @@ class TestShortcutMoEOverlapTP:
     @pytest.mark.parametrize("expert_tp,ep,tp_comm,pattern,fused", LAYOUTS)
     @torch.inference_mode()
     def test_overlap_matches_serial(self, monkeypatch, expert_tp, ep, tp_comm, pattern, fused):
-        """The serial schedule keeps every collective separate, so this also checks that the
-        overlap schedule's fused SP + dispatcher collectives reproduce them exactly."""
+        """Both schedules keep every collective separate; the overlap runs the dispatcher's
+        on the side stream."""
         if "M" in pattern:
             _skip_without_gdp()
         Utils.initialize_model_parallel(
@@ -376,13 +376,7 @@ class TestShortcutMoEOverlapTP:
             )
             assert overlap_calls, "the overlap schedule never ran"
             overlap_calls.clear()
-            # Every pair's shared-expert reduce-scatter joins the combine on the NVLS TP path;
-            # the GDP pair's input gather joins the dispatch only with fused seams. The NCCL TP
-            # path keeps both separate.
-            nvls = tp_comm == "nvls"
-            assert (fused_counts["reduce_scatter"] > 0) == nvls, fused_counts
-            assert (fused_counts["gather"] > 0) == (nvls and fused), fused_counts
-            fused_counts.update(gather=0, reduce_scatter=0)
+            assert fused_counts == {"gather": 0, "reduce_scatter": 0}
 
             self._compare(serial, overlapped, len(prompts), idle=False)
             assert any(overlap_graphed) == (num_cuda_graphs is not None), overlap_graphed

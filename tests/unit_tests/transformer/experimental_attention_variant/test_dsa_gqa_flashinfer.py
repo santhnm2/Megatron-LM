@@ -622,17 +622,212 @@ def test_mtp_forwards_stage_their_dsa_plan(index_key_dtype):
             context.dsa_memory_buffer[main_plane].data_ptr()
         )
 
+        # The capture-time fused forward: no draft accepted (slot 0 is each request's draft-0
+        # row), so of each request's 1 + 2 rows only slot 0 reads keys, its causal bound.
+        slots = 3
         context._mtp_setup_commit_graphed(padded, padded)
         plan = context.dsa_metadata.plan()
         kv = context.gpu_view.mha_kv_seq_lengths[:padded].tolist()
-        assert plan.decode_rows == padded * 2
-        assert plan.decode_requests.tolist() == [r for r in range(padded) for _ in range(2)]
+        assert plan.decode_rows == padded * slots
+        assert plan.decode_requests.tolist() == [r for r in range(padded) for _ in range(slots)]
         assert plan.decode_lengths.tolist() == [
-            max(0, length - 2 + 1 + j) for length in kv for j in range(2)
+            max(0, length - slots + 1 + j) if j == 0 else 0 for length in kv for j in range(slots)
         ]
         context.mtp_metadata.end_forward()
     finally:
         Utils.destroy_model_parallel()
+
+
+def _commit_gpu_view(requests, slots, columns):
+    """The token maps and MHA metadata buffers the fused MTP forward's metadata kernel writes."""
+
+    def full(*shape, dtype=torch.int32):
+        return torch.full(shape, -7, dtype=dtype, device="cuda")
+
+    tokens = requests * slots
+    return SimpleNamespace(
+        token_to_block_idx=full(tokens, dtype=torch.int64),
+        token_to_local_position_within_kv_block=full(tokens),
+        token_to_request_idx=full(tokens),
+        token_to_position_in_request=full(tokens),
+        token_to_pos_ids=full(tokens, dtype=torch.int64),
+        mha_query_lengths=full(requests),
+        mha_cu_query_seq_lengths=full(requests + 1),
+        mha_kv_seq_lengths=full(requests),
+        mha_cu_kv_seq_lengths=full(requests + 1),
+        mha_block_table=full(requests, columns),
+    )
+
+
+@requires_flashinfer_dsa
+@pytest.mark.parametrize("index_key_dtype", INDEX_KEY_DTYPES)
+@pytest.mark.parametrize("mode", ["default", "deterministic", "batch_invariant"])
+@pytest.mark.parametrize("slots", [2, 3, 4], ids=["k1", "k2", "k3"])
+@pytest.mark.parametrize("active, padded", [(1, 1), (1, 4), (3, 4), (12, 12), (61, 64), (250, 256)])
+def test_mtp_commit_draft_rows_attend_as_with_every_row_causal(
+    index_key_dtype, mode, slots, active, padded
+):
+    """The fused commit + draft-0 MTP forward's DSA plan (staged by its metadata kernel) gives
+    only each request's draft-0 row keys; its commit rows and the rows past it read none. Their
+    outputs are discarded, so the draft-0 rows must select exactly as with a plan in which every
+    row of a real request reads its full causal history (the indexer scores each row on its own
+    and the top-k is per row: bit-identical scores and the same top-k keys), and the other rows
+    come out zero, as padding rows do. With a deterministic selection (deterministic and
+    batch-invariant modes), the draft-0 rows' attention is bit-identical too (trtllm-gen splits a
+    row's keys by the row count only). The default gvr_2 top-k returns its keys in an order that
+    varies from run to run, even for the same plan, and attention sums them in that order, so
+    there the outputs agree to rounding (and a tie at the k-th score may be broken either way)."""
+    if index_key_dtype == "nvfp4" and mode != "default":
+        pytest.skip("deterministic and batch-invariant selection reject NVFP4 index keys")
+    from megatron.core.inference.text_generation_controllers.mtp_utils_triton import (
+        mtp_commit_step_metadata,
+    )
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.manual_seed(active * 1000 + padded * 10 + slots)
+    page_size, bound = 256, 8192
+    columns = bound // page_size
+    # Requests share a pool of pages (attention only reads them); the last page is the dummy.
+    num_pages = 160
+    dummy = num_pages - 1
+    keys = torch.randn(num_pages, page_size, 1, HEAD_DIM, device=device, dtype=torch.bfloat16)
+    values = torch.randn_like(keys)
+    index_keys = torch.randn(num_pages, page_size, INDEX_DIM, device=device, dtype=torch.bfloat16)
+    for cache in (keys, values, index_keys):
+        cache[dummy] = float("nan")
+    table = torch.randint(0, dummy, (padded, columns), device=device, dtype=torch.int32)
+    accepted = torch.randint(0, slots, (padded,), device=device)
+    # Short and long histories; base_r keys are committed (base_r - 1 - a_r >= 0).
+    base = torch.randint(slots + 1, bound - slots, (padded,), device=device)
+    base[::3] = torch.randint(slots + 1, 64, base[::3].shape, device=device)
+    rows = padded * slots
+
+    metadata = FlashInferDSAMetadata(
+        max_requests=padded,
+        max_tokens=rows,
+        max_kv_blocks=columns,
+        block_size_tokens=page_size,
+        max_sequence_length=bound,
+        query_heads=NUM_HEADS,
+        index_topk=TOPK,
+        decode_tokens=slots,
+    )
+    view = _commit_gpu_view(padded, slots, columns)
+    mtp_commit_step_metadata(
+        gpu_view=view,
+        accepted_counts=accepted,
+        base_positions=base,
+        block_table=table,
+        active_request_count=padded,
+        padded_count=padded,
+        num_slots=slots,
+        block_size_tokens=page_size,
+        dummy_block_idx=dummy,
+        active_count_gpu=torch.tensor([active], device=device),
+        dsa_plan=metadata.decode_rows_targets(rows, padded),
+    )
+    metadata._set_decode_rows_plan(rows, padded)
+    trimmed = metadata.plan()
+    trimmed_lengths = trimmed.decode_lengths.clone()
+
+    # Every row of a real request reads its causal history: start_r + j + 1 keys.
+    slot = torch.arange(slots, device=device)
+    starts = base - 1 - accepted
+    full_lengths = (starts[:, None] + slot + 1).to(torch.int32)
+    full_lengths[active:] = 0
+    draft = slot == accepted[:, None]
+    draft[active:] = False
+    assert torch.equal(trimmed_lengths.view(padded, slots), torch.where(draft, full_lengths, 0))
+
+    query = torch.full((rows, NUM_HEADS, HEAD_DIM), float("nan"), device=device)
+    query = query.to(torch.bfloat16)
+    index_query = torch.full((rows, INDEX_DIM), float("nan"), device=device)
+    index_query = index_query.to(torch.bfloat16)
+    real = active * slots
+    query[:real] = torch.randn(real, NUM_HEADS, HEAD_DIM, device=device, dtype=torch.bfloat16)
+    index_query[:real] = torch.randn(real, INDEX_DIM, device=device, dtype=torch.bfloat16)
+    index_kwargs = dict(index_query=index_query, index_key_cache=index_keys)
+    if index_key_dtype == "nvfp4":
+        cache = torch.zeros(
+            dsa_gqa_flashinfer.nvfp4_index_cache_shape(num_pages, page_size),
+            device=device,
+            dtype=torch.uint8,
+        )
+        packed, scales = _write_all_nvfp4(index_keys, index_query, cache)
+        index_kwargs = dict(index_query=packed, index_key_cache=cache, index_query_scales=scales)
+
+    def attend():
+        return dsa_gqa_flashinfer.flashinfer_sparse_attention(
+            query=query,
+            key_cache=keys,
+            value_cache=values,
+            plan=metadata.plan(),
+            index_topk=TOPK,
+            softmax_scale=HEAD_DIM**-0.5,
+            deterministic=mode == "deterministic",
+            batch_invariant=mode == "batch_invariant",
+            **index_kwargs,
+        )
+
+    width = dsa_gqa_flashinfer.ceil_div(max(bound, TOPK), dsa_gqa_flashinfer.SCORE_ALIGN)
+    width *= dsa_gqa_flashinfer.SCORE_ALIGN
+    if index_key_dtype == "nvfp4":
+        pages, key_scales = dsa_gqa_flashinfer.nvfp4_index_pages(index_kwargs["index_key_cache"])
+        query_scales = index_kwargs["index_query_scales"]
+    else:
+        pages, key_scales = index_keys.view(-1, dsa_gqa_flashinfer.FI_PAGE, INDEX_DIM), None
+        query_scales = None
+
+    def select():
+        """The plan's indexer scores and gvr_2 top-k keys of every row."""
+        plan = metadata.plan()
+        scores = torch.empty(rows, width, dtype=torch.float32, device=device)
+        dsa_gqa_flashinfer.indexer_scores(
+            index_kwargs["index_query"],
+            pages,
+            plan.page_table,
+            plan.decode_lengths,
+            requests=plan.decode_requests,
+            scores=scores,
+            query_scales=query_scales,
+            key_scales=key_scales,
+        )
+        _, _, workspace, _, _ = dsa_gqa_flashinfer._persistent(device.index, NUM_HEADS, 4096)
+        keys_selected = torch.empty(rows, TOPK, device=device, dtype=torch.int32)
+        dsa_gqa_flashinfer.run_varlen(
+            scores,
+            None,
+            plan.decode_lengths,
+            keys_selected,
+            next_n=1,
+            max_seq_len=width,
+            workspace=workspace,
+            top_k=TOPK,
+        )
+        return scores, keys_selected.sort(dim=-1).values
+
+    trimmed_out, trimmed_selection = attend(), select()
+    metadata.decode_lengths_view()[:rows].copy_(full_lengths.flatten())
+    full_out, full_selection = attend(), select()
+    draft = draft.flatten()
+    assert torch.isfinite(trimmed_out).all()
+    assert torch.count_nonzero(trimmed_out[~draft]) == 0
+    # gvr_2 admits either key of a tie at the k-th score, differently from run to run (for the
+    # same plan too), so rows with such a tie are left out of the key and default-mode checks.
+    untied = draft.clone()
+    for row, length in zip(draft.nonzero().flatten().tolist(), full_lengths.flatten()[draft]):
+        scores = trimmed_selection[0][row, :length]
+        assert torch.equal(scores, full_selection[0][row, :length])
+        if length > TOPK:
+            ranked = scores.sort(descending=True).values
+            untied[row] = bool(ranked[TOPK - 1] != ranked[TOPK])
+    assert torch.equal(trimmed_selection[1][untied], full_selection[1][untied])
+    if mode == "default":
+        torch.testing.assert_close(
+            trimmed_out[untied], full_out[untied], atol=2e-3, rtol=2e-2, check_dtype=True
+        )
+    else:
+        assert torch.equal(trimmed_out[draft], full_out[draft])
 
 
 @requires_flashinfer_dsa

@@ -718,10 +718,10 @@ class MTPContextMixin:
         mtp = self.mtp_metadata
         num_slots = self.num_speculative_tokens + 1
         padded_count = mtp.padded_count
-        # With cached indexer keys, the same launch stages the DSA plan: `num_slots` causal rows
-        # per real request, row j of a request with `kv` keys reading its first
-        # `kv - num_slots + j + 1` (= start + j + 1), as the MHA kernel's bottom-right causal mask
-        # does; padding requests' rows read none.
+        # With cached indexer keys, the same launch stages the DSA plan: `num_slots` rows per
+        # request, of which only a real request's draft-0 row reads keys (its causal bound,
+        # `base` keys). The other rows' outputs are discarded, so they read none, as padding
+        # requests' rows do; their KV and indexer-key writes do not depend on the plan.
         stage_dsa = getattr(self, "cache_dsa_indexer_keys", False)
         mtp.write_commit_step_metadata(
             self.gpu_view,

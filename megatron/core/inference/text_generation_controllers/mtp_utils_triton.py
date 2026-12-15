@@ -822,10 +822,12 @@ def _mtp_commit_step_metadata_kernel(
     on the main path: the decode kernel treats -1 as a page index.
 
     With WRITE_DSA_PLAN, also stage the FlashInfer DSA all-decode-path plan of the forward (what
-    `FlashInferDSAMetadata.stage_decode_rows` stages for the real requests' rows): row j of a
-    real request reads its first start_r + j + 1 keys (the MHA kernel's causal bound), padding
-    requests' rows read none, and the page table maps each request's (dummy-mapped) blocks to
-    their DSA_PAGES_PER_BLOCK 64-key pages.
+    `FlashInferDSAMetadata.stage_decode_rows` stages for the real requests' draft-0 rows): the
+    draft-0 row (slot a_r) of a real request reads its first start_r + a_r + 1 = base_r keys
+    (the MHA kernel's causal bound); every other row reads none, as padding rows do, so the
+    indexer scores one row per request. Only the draft-0 rows' outputs are kept, and the commit
+    rows' KV and indexer-key writes do not read the plan. The page table maps each request's
+    (dummy-mapped) blocks to their DSA_PAGES_PER_BLOCK 64-key pages.
 
     Grid: (cdiv(padded_count, BLOCK_R), cdiv(num_block_columns, BLOCK_C)), so the work per
     program is bounded whatever the batch and table width.
@@ -919,7 +921,12 @@ def _mtp_commit_step_metadata_kernel(
         tl.store(TOKEN_TO_POS_IDS_PTR + tokens, request_positions.to(tl.int64), mask=token_mask)
 
         if WRITE_DSA_PLAN:
-            # --- DSA decode rows: row j of a real request reads keys 0 .. start_r + j ---
+            # --- DSA decode rows: only the draft-0 row (slot a_r) of a real request reads keys,
+            # 0 .. start_r + a_r = base_r - 1. The other rows' outputs are discarded (their KV and
+            # indexer-key writes do not depend on the plan), so they read none, like padding. The
+            # slot is clamped as the input staging clamps each request's draft row. ---
+            draft_slot = tl.minimum(tl.maximum(accepted, 0), SLOTS - 1)
+            draft_row = real[:, None] & (slots[None, :] == draft_slot[:, None])
             tl.store(
                 DSA_DECODE_REQUESTS_PTR + tokens,
                 tl.where(real[:, None], rows[:, None] + tl.zeros_like(tokens), 0),
@@ -927,7 +934,7 @@ def _mtp_commit_step_metadata_kernel(
             )
             tl.store(
                 DSA_DECODE_LENGTHS_PTR + tokens,
-                tl.where(real[:, None], tl.maximum(positions + 1, 0), 0),
+                tl.where(draft_row, tl.maximum(positions + 1, 0), 0),
                 mask=token_mask,
             )
 
@@ -1041,7 +1048,8 @@ def mtp_commit_step_metadata(
         dsa_plan: Not `main_decode`, optional: `(decode_requests, decode_lengths, page_table,
             pages_per_block)` of a FlashInfer DSA plan
             (`FlashInferDSAMetadata.decode_rows_targets`), staged with the forward's
-            `padded_count * num_slots` decode rows (see the kernel).
+            `padded_count * num_slots` decode rows, of which only each real request's draft-0
+            row reads keys (see the kernel).
     """
     if padded_count == 0:
         return

@@ -1628,11 +1628,17 @@ class TestMtpFusedStaging:
         assert torch.equal(pages, ref_pages)
 
     @pytest.mark.parametrize("num_slots", [2, 3, 4])
-    @pytest.mark.parametrize("active, padded", [(1, 1), (1, 4), (5, 8), (16, 16), (0, 4)])
+    @pytest.mark.parametrize(
+        "active, padded",
+        [(1, 1), (1, 4), (5, 8), (16, 16), (0, 4), (61, 64), (100, 128), (255, 256), (256, 256)],
+    )
     @pytest.mark.parametrize("count_on_gpu", [False, True])
     def test_commit_kernel_stages_dsa_plan(self, num_slots, active, padded, count_on_gpu):
+        """Only each real request's draft-0 row (slot a_r) reads keys: its causal bound, the
+        `base_r` keys of a one-row draft depth 0. The commit rows, the rows past a_r and every
+        padding row read none (their outputs are discarded)."""
         torch.manual_seed(active * 100 + padded * 10 + num_slots)
-        max_requests, num_cols = 16, 6
+        max_requests, num_cols = max(16, padded), 6
         accepted = torch.randint(0, num_slots, (max_requests,), device=DEVICE)
         base = torch.randint(
             num_slots + 1, num_cols * self.BLOCK_SIZE - num_slots, (max_requests,), device=DEVICE
@@ -1664,9 +1670,11 @@ class TestMtpFusedStaging:
             else:
                 kv = view.mha_kv_seq_lengths[:active]
                 slot = torch.arange(num_slots, device=DEVICE, dtype=kv.dtype)
+                draft_slot = slot == accepted[:active, None]
+                lengths = (kv[:, None] - num_slots + 1 + slot).clamp_(min=0)
                 metadata.stage_decode_rows(
                     row_requests=torch.arange(active, device=DEVICE).repeat_interleave(num_slots),
-                    row_lengths=(kv[:, None] - num_slots + 1 + slot).clamp_(min=0).flatten(),
+                    row_lengths=torch.where(draft_slot, lengths, 0).flatten(),
                     padded_rows=padded * num_slots,
                     padded_requests=padded,
                     block_table=view.mha_block_table[:padded],
@@ -1677,6 +1685,14 @@ class TestMtpFusedStaging:
         for name, ref in vars(views[0]).items():
             assert torch.equal(getattr(views[1], name), ref), name
         self._assert_same_plan(plans[0], plans[1])
+        # The draft-0 row of a real request reads `base` keys; every other row reads none.
+        _, _, lengths, _ = self._plan(plans[1])
+        lengths = lengths.view(padded, num_slots).long()
+        assert torch.equal(lengths[:active].sum(1), base[:active])
+        assert torch.equal(
+            lengths[:active].gather(1, accepted[:active, None]).squeeze(1), base[:active]
+        )
+        assert lengths[active:].eq(0).all()
 
     @pytest.mark.parametrize("active, padded", [(1, 1), (3, 4), (16, 16), (0, 4), (9, 12)])
     @pytest.mark.parametrize("count_on_gpu", [False, True])

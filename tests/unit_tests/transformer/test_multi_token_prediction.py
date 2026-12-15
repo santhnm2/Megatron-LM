@@ -4777,6 +4777,8 @@ class TestMultiTokenPredictionHybrid:
             ),
             tp_group=None,
             _scale_logits=lambda logits: logits,
+            # No persistent logits buffer: the head returns the logits.
+            _inference_logits_destination=lambda *args: None,
         )
         return model, hidden_states, call_counts, metric_avg_group
 

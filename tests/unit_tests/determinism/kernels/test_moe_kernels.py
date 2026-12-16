@@ -1270,25 +1270,41 @@ class TestMoEModules:
         ids=["nano", "super-ultra"],
     )
     @pytest.mark.parametrize("num_tokens", [2, 512])
+    @pytest.mark.parametrize(
+        "bias_space,grouped_gemm_backend",
+        [("score", "vllm"), ("logit", "flashinfer")],
+        ids=["score-int64", "logit-int32"],
+    )
     @pytest.mark.single_rank
-    def test_inference_topk_router_replays(self, num_experts, topk, scaling_factor, num_tokens):
-        """Inference router replay through the fused sigmoid top-k kernel."""
+    def test_inference_topk_router_replays(
+        self, num_experts, topk, scaling_factor, num_tokens, bias_space, grouped_gemm_backend
+    ):
+        """Inference router replay through the fused sigmoid top-k kernel, for score- and
+        logit-space (global-batch QB) expert bias. The FlashInfer experts take int32 ids."""
         self._init()
         seeded()
+        balancing = dict(moe_router_load_balancing_type="none", moe_router_enable_expert_bias=True)
+        if bias_space == "logit":
+            balancing = dict(
+                moe_router_load_balancing_type="quantile_balancing",
+                moe_router_quantile_balancing_estimation_scope="global_batch",
+                moe_router_qb_bias_space="logit",
+            )
         config = _moe_config(
             num_moe_experts=num_experts,
             moe_router_topk=topk,
-            moe_router_load_balancing_type="none",
             moe_aux_loss_coeff=0.0,
             moe_router_score_function="sigmoid",
-            moe_router_enable_expert_bias=True,
             moe_router_topk_scaling_factor=scaling_factor,
             inference_moe_router_backend="triton",
+            **balancing,
         )
         router = InferenceTopKRouter(
             config, pg_collection=ProcessGroupCollection.use_mpu_process_groups()
         ).cuda()
         router.set_layer_number(0)
+        # Only the index dtype depends on the backend; the experts themselves are not built.
+        router.config.inference_grouped_gemm_backend = grouped_gemm_backend
         with torch.no_grad():
             router.expert_bias.uniform_(-0.05, 0.05)
         hidden = torch.randn(num_tokens, 1, 1024, device="cuda", dtype=torch.bfloat16)
@@ -1299,12 +1315,15 @@ class TestMoEModules:
             with InferenceMode.active(), torch.inference_mode():
                 return router(h)
 
+        index_dtype = torch.int32 if grouped_gemm_backend == "flashinfer" else torch.int64
+        assert route(hidden)[1].dtype == index_dtype
         assert_replays_bit_exact(
             route,
             (hidden,),
             replays=3,
             backward=False,
-            what=f"InferenceTopKRouter[sigmoid+bias, experts={num_experts}, topk={topk}]",
+            what=f"InferenceTopKRouter[sigmoid+{bias_space} bias, experts={num_experts}, "
+            f"topk={topk}]",
         )
 
     @pytest.mark.skipif(

@@ -1690,8 +1690,8 @@ class InferenceTopKRouter(TopKRouter):
         """Whether this inference call uses the fused sigmoid top-k kernel.
 
         It is selected by config.inference_moe_router_backend='triton' and covers sigmoid
-        scores with an expert bias in score or logit space, fp32 logits and supported shapes, without
-        group-limited routing, router replay, precomputed indices or TE's fused
+        scores with an expert bias in score or logit space, fp32 logits and supported shapes,
+        without group-limited routing, router replay, precomputed indices or TE's fused
         router. Batch-invariant mode routes through topk_routing_with_score_function,
         which runs this kernel with a batch-invariant launch in both training and
         inference, so it does not take this path. forward()

@@ -287,7 +287,7 @@ def test_flashinfer_bounded_rows_replay_and_match_full_rows(precision, monkeypat
         experts.NVLSAllGatherVDispatcher, "_get_rsv_tensor", classmethod(lambda cls: rsv)
     )
 
-    def run(bounded_rows):
+    def run(bounded_rows, routing=routing, probabilities=probabilities):
         InferenceMode.set_moe_row_bound(bounded_rows)
         out = InferenceGroupedMLP._flashinfer_forward(module, x, routing, probabilities)[0]
         return out[:prefix].float().clone()
@@ -297,6 +297,15 @@ def test_flashinfer_bounded_rows_replay_and_match_full_rows(precision, monkeypat
         bounded = run(prefix)
         assert torch.count_nonzero(full) > 0
         assert torch.equal(bounded, full), "the bounded prefix must equal the full-row kernel"
+        # The padding ids reach the kernel as -1 with their (nonzero) probabilities; they must
+        # give the rows that ids rewritten to a non-local expert with zero probability give.
+        padding = routing < 0
+        rewritten = run(
+            None,
+            routing=routing.masked_fill(padding, local_experts),
+            probabilities=probabilities.masked_fill(padding, 0),
+        )
+        assert torch.equal(rewritten, full), "-1 padding ids must route to no expert"
         assert_replays_bit_exact(
             run, (prefix,), backward=False, what=f"flashinfer_bounded_rows_{precision}"
         )
@@ -1092,18 +1101,33 @@ def test_vllm_moe_align_block_size_replays():
     ids=["nano", "512-experts", "super-ultra"],
 )
 @pytest.mark.parametrize("num_tokens", [2, 2048])
-def test_sigmoid_topk_routing_replay(num_experts, topk, scaling_factor, num_tokens):
+@pytest.mark.parametrize(
+    "bias_on_logits,index_dtype",
+    [(False, torch.int64), (True, torch.int32)],
+    ids=["score-int64", "logit-int32"],
+)
+def test_sigmoid_topk_routing_replay(
+    num_experts, topk, scaling_factor, num_tokens, bias_on_logits, index_dtype
+):
     from megatron.core.inference.moe.sigmoid_topk import sigmoid_topk_routing
 
     seeded()
     logits = torch.randn(num_tokens, num_experts, device="cuda")
     expert_bias = torch.randn(num_experts, device="cuda") * 0.05
+
+    def route(lg, b):
+        return sigmoid_topk_routing(
+            lg, b, topk, scaling_factor, bias_on_logits=bias_on_logits, index_dtype=index_dtype
+        )
+
+    assert route(logits, expert_bias)[1].dtype == index_dtype
     assert_replays_bit_exact(
-        lambda lg, b: sigmoid_topk_routing(lg, b, topk, scaling_factor),
+        route,
         (logits, expert_bias),
         replays=4,
         backward=False,
-        what=f"sigmoid_topk_routing[tokens={num_tokens}, experts={num_experts}, topk={topk}]",
+        what=f"sigmoid_topk_routing[tokens={num_tokens}, experts={num_experts}, topk={topk}, "
+        f"bias_on_logits={bias_on_logits}, {index_dtype}]",
     )
 
 
@@ -1189,18 +1213,26 @@ def test_batch_invariant_rmsnorm_replays_and_matches_reference(zero_centered_gam
     torch.testing.assert_close(w_bik.grad, w_ref.grad.to(w_bik.dtype))
 
 
-def test_mask_routing_padding_replays():
+@pytest.mark.parametrize("dtype", [torch.int64, torch.int32])
+def test_mask_routing_padding_replays(dtype):
     from megatron.core.transformer.moe.inference_routing_mask_kernel import mask_routing_padding
 
     seeded()
-    routing_map = torch.randint(0, 64, (8192, 8), device="cuda", dtype=torch.int64)
+    routing_map = torch.randint(0, 64, (8192, 8), device="cuda", dtype=dtype)
     real = _dev_scalar(37 + 8192)
 
     def fn(routing_map):
         mask_routing_padding(routing_map, real, tp_rank=1)
         return routing_map
 
-    assert_replays_bit_exact(fn, (routing_map,), backward=False, what="mask_routing_padding")
+    # Rows from the 38th on are padding (global row r + tp_rank * rows >= real count).
+    out = fn(routing_map.clone())
+    assert out.dtype == dtype
+    assert torch.equal(out[37:], torch.full_like(out[37:], -1))
+    assert torch.equal(out[:37], routing_map[:37])
+    assert_replays_bit_exact(
+        fn, (routing_map,), backward=False, what=f"mask_routing_padding[{dtype}]"
+    )
 
 
 def test_zero_padding_rows_replays():

@@ -166,9 +166,9 @@ class ShortcutMoEBlock(MegatronModule):
         """Return the process-wide inference stream for the shortcut MoE path.
 
         In inference this stream runs the router, the NVLS dispatch, the routed experts' grouped
-        GEMMs and the combine (see `_forward_inference_overlap`). Each grouped-GEMM CTA can fill an SM (its whole register file and
-        shared memory), so on a shared device the mixer kernels on the main stream wait for the
-        experts to drain whenever the expert grid covers every SM.
+        GEMMs and the combine (see `_forward_inference_overlap`). Each grouped-GEMM CTA can fill
+        an SM (its whole register file and shared memory), so on a shared device the mixer kernels
+        on the main stream wait for the experts to drain whenever the expert grid covers every SM.
 
         The stream therefore lives in a CUDA green context that owns a fixed share of the SMs
         (`_moe_overlap_sm_count`). The main stream stays in the primary context and can use

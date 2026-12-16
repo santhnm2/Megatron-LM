@@ -38,7 +38,7 @@ def _assert_matches_compiled(probs, indices, ref_probs, ref_indices, case=None):
         torch.testing.assert_close(probs, ref_probs, rtol=1e-6, atol=0, msg=str(case))
 
 
-def _compiled_reference(logits, expert_bias, topk, scaling_factor):
+def _compiled_reference(logits, expert_bias, topk, scaling_factor, qb_bias_space="score"):
     return InferenceTopKRouter._compiled_topk_routing(
         logits,
         topk,
@@ -52,6 +52,7 @@ def _compiled_reference(logits, expert_bias, topk, scaling_factor):
         None,
         True,
         None,
+        qb_bias_space=qb_bias_space,
     )
 
 
@@ -113,6 +114,40 @@ class TestSigmoidTopkRouting:
                     _assert_matches_compiled(
                         probs, indices, ref_probs, ref_indices, case=(kind, num_tokens)
                     )
+        finally:
+            torch._dynamo.reset()
+
+    @pytest.mark.parametrize(
+        "num_experts,topk,scaling_factor", [*MODEL_ROUTING_CONFIGS, (512, 10, 2.5), (64, 7, None)]
+    )
+    def test_logit_bias_matches_compiled_router(self, num_experts, topk, scaling_factor):
+        """bias_on_logits selects on logits + bias as the compiled qb_bias_space="logit" route
+        does, with probabilities from sigmoid(logits); int32 indices hold the same ids."""
+        torch._dynamo.reset()
+        try:
+            for kind in ("normal", "wide", "ties", "all_equal", "zero_scores"):
+                for num_tokens in (1, 3, 33, 2048):
+                    logits, bias = _inputs(kind, num_tokens, num_experts, seed=num_tokens)
+                    with torch.inference_mode():
+                        ref_probs, ref_indices = _compiled_reference(
+                            logits, bias, topk, scaling_factor, qb_bias_space="logit"
+                        )
+                        probs, indices = sigmoid_topk_routing(
+                            logits, bias, topk, scaling_factor, bias_on_logits=True
+                        )
+                        probs32, indices32 = sigmoid_topk_routing(
+                            logits,
+                            bias,
+                            topk,
+                            scaling_factor,
+                            bias_on_logits=True,
+                            index_dtype=torch.int32,
+                        )
+                    case = (kind, num_tokens)
+                    _assert_matches_compiled(probs, indices, ref_probs, ref_indices, case=case)
+                    assert indices32.dtype == torch.int32, case
+                    assert torch.equal(indices32.long(), indices), case
+                    assert torch.equal(probs32.view(torch.int32), probs.view(torch.int32)), case
         finally:
             torch._dynamo.reset()
 

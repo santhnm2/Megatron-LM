@@ -239,9 +239,10 @@ def test_overlap_graph_replay_preserves_inputs_and_updates_live_cache_once(
 
 @pytest.mark.internal
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-def test_overlap_keeps_every_collective_on_the_calling_stream(monkeypatch):
-    """Dispatch and combine spin-wait on EP peers, so they must share one stream with every other
-    collective; only the routed experts' local compute may run on the shortcut stream."""
+def test_overlap_runs_the_moe_path_on_the_shortcut_stream(monkeypatch):
+    """The MoE path from the router to the combine, with the dispatcher's collectives, runs on the
+    shortcut stream; the mixer and the shared expert, with their TP collectives, stay on the
+    calling stream, and the residual write runs there after the join."""
     config = _shortcut_config()
     config.transformer_impl = "inference_optimized"
     config.mlp_chunks_for_prefill = 1
@@ -297,8 +298,9 @@ def test_overlap_keeps_every_collective_on_the_calling_stream(monkeypatch):
     monkeypatch.setattr(
         block,
         "_postprocess",
-        lambda combined_output, shared_expert_output, *args, **kwargs: combined_output
-        + shared_expert_output,
+        lambda combined_output, shared_expert_output, *args, **kwargs: record(
+            "postprocess", combined_output + shared_expert_output
+        ),
     )
     main = torch.cuda.Stream()
     with torch.inference_mode(), InferenceMode.active(), torch.cuda.stream(main):
@@ -313,6 +315,7 @@ def test_overlap_keeps_every_collective_on_the_calling_stream(monkeypatch):
             quant_context_factory=lambda *args: nullcontext(),
         )
     torch.cuda.synchronize()
-    for name in ("router", "dispatch", "mixer", "shared", "combine"):
+    for name in ("router", "dispatch", "experts", "combine"):
+        assert streams[name] == side, name
+    for name in ("mixer", "shared", "postprocess"):
         assert streams[name] == main, name
-    assert streams["experts"] == side

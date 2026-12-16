@@ -74,9 +74,11 @@ def test_flashinfer_mxfp8_active_row_policy_rejects_nonpositive_rows():
 
 
 @pytest.mark.parametrize("local_expert_offset", [0, 2])
-def test_clamped_routed_mxfp8_preserves_probabilities_and_masks_padding(
+def test_clamped_routed_mxfp8_passes_probabilities_and_padding_ids_through(
     monkeypatch, local_expert_offset
 ):
+    """The FP32 probabilities and the expert ids reach FlashInfer unchanged. Padding keeps
+    expert id -1, which FlashInfer's routing never counts as a local expert."""
     adapter = flashinfer_mxfp8_module
     weight = adapter.FlashInferRoutedMXFP8Weight(
         data=torch.empty(2, 128, 128),
@@ -103,10 +105,10 @@ def test_clamped_routed_mxfp8_preserves_probabilities_and_masks_padding(
 
     def launch(**kwargs):
         ids, probs = kwargs["topk_ids"]
-        torch.testing.assert_close(ids[:2], routing[:2].to(torch.int32), rtol=0, atol=0)
-        torch.testing.assert_close(probs[:2], probabilities[:2], rtol=0, atol=0)
-        assert torch.all(ids[2] == (local_expert_offset + 2) % 4)
-        assert torch.count_nonzero(probs[2]) == 0
+        assert ids.dtype == torch.int32
+        torch.testing.assert_close(ids, routing.to(torch.int32), rtol=0, atol=0)
+        torch.testing.assert_close(probs, probabilities, rtol=0, atol=0)
+        assert torch.all(ids[2] == -1)
         assert kwargs["gemm1_clamp_limit"] is limit
         assert kwargs["local_expert_offset"] == local_expert_offset
         assert kwargs["local_num_experts"] == 2

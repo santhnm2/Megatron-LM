@@ -13,7 +13,7 @@ import signal
 import sys
 import threading
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
 from typing import Any, Optional
 
@@ -402,8 +402,20 @@ class MegatronLLMEngine(LLMEngine):
 
         released = False
         source_safe = False
+
+        def release_after_read() -> None:
+            # Decode finished reading the source state: release it now rather than
+            # after the first decoded chunk, so prefill can reuse the slot sooner.
+            nonlocal released, source_safe
+            source_safe = True
+            if not released and self.config.role == "decode":
+                self._schedule_cleanup(self._release_completed_handoff(release))
+                released = True
+
         try:
-            async for chunk in self._stream_chunks(stream, token_ids, params):
+            async for chunk in self._stream_chunks(
+                stream, token_ids, params, on_kv_read_done=release_after_read
+            ):
                 # A local cancellation is terminal for the consumer, but is not
                 # proof that remote KV reads have stopped.
                 source_safe = source_safe or chunk.get("finish_reason") != "cancelled"
@@ -471,12 +483,20 @@ class MegatronLLMEngine(LLMEngine):
         return params
 
     async def _stream_chunks(
-        self, stream, prompt_token_ids: list[int], params: SamplingParams
+        self,
+        stream,
+        prompt_token_ids: list[int],
+        params: SamplingParams,
+        on_kv_read_done: Callable[[], None] | None = None,
     ) -> AsyncGenerator[GenerateChunk, None]:
         completion_tokens = 0
         completed = False
         try:
             async for item in stream:
+                if item.get("kv_read_done"):
+                    if on_kv_read_done is not None:
+                        on_kv_read_done()
+                    continue
                 if "partial" in item:
                     partial = item["partial"]
                     tokens = list(partial.get("new_tokens") or [])
@@ -500,15 +520,10 @@ class MegatronLLMEngine(LLMEngine):
                 log_probs = all_log_probs[completion_tokens:]
                 self._validate_log_probs(tokens, log_probs, params)
                 completion_tokens = len(all_tokens)
-                max_tokens = params.num_tokens_to_generate
                 chunk: GenerateChunk = {
                     "token_ids": tokens,
                     "index": 0,
-                    "finish_reason": (
-                        "length"
-                        if max_tokens is not None and completion_tokens >= max_tokens
-                        else "stop"
-                    ),
+                    "finish_reason": self._final_finish_reason(final, params, completion_tokens),
                     "completion_usage": {
                         "prompt_tokens": len(prompt_token_ids),
                         "completion_tokens": completion_tokens,
@@ -553,6 +568,23 @@ class MegatronLLMEngine(LLMEngine):
                 f"{len(log_probs)} selected log probabilities for "
                 f"{len(token_ids)} generated tokens"
             )
+
+    @staticmethod
+    def _final_finish_reason(
+        final: dict[str, Any], params: SamplingParams, completion_tokens: int
+    ) -> str:
+        """Return the engine's termination reason for a completed request.
+
+        The engine records "stop" (EOS or stop word) or "length" (token limit, including
+        the model's context window when no max_tokens was requested). Inferring it from
+        max_tokens alone reports a request cut off by the context window as "stop".
+        Results without a recorded reason fall back to the max_tokens comparison.
+        """
+        reason = final.get("finish_reason")
+        if reason in ("stop", "length"):
+            return reason
+        max_tokens = params.num_tokens_to_generate
+        return "length" if max_tokens is not None and completion_tokens >= max_tokens else "stop"
 
     @staticmethod
     def _validate_final_result(final: dict[str, Any]) -> None:

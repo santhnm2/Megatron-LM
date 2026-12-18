@@ -90,6 +90,31 @@ def test_nixl_accepts_matching_variant_with_vram_support(monkeypatch):
     nixl_mod._validate_nixl_cuda_support(FakeAgent(), _FakeCudaBuffer())
 
 
+@pytest.mark.parametrize("version", [(1, 21, 0), (1, 21, 1), (1, 18, 0)])
+def test_nixl_rejects_ucx_before_1_22(version):
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    with pytest.raises(RuntimeError, match="openucx/ucx#11499"):
+        nixl_mod._validate_ucx_runtime_version([("/lib/libucp.so.0", version)])
+
+
+@pytest.mark.parametrize(
+    "versions", [[("/lib/libucp.so.0", (1, 22, 0))], [("/l/libucp.so", (2, 0, 0))], []]
+)
+def test_nixl_accepts_ucx_1_22_or_unknown(versions):
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    nixl_mod._validate_ucx_runtime_version(versions)
+
+
+def test_nixl_reads_loaded_ucx_versions():
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    for path, version in nixl_mod._loaded_ucx_versions():
+        assert "libucp" in path
+        assert len(version) == 3 and version[0] >= 1
+
+
 def test_nixl_start_failure_exposes_pollable_cleanup():
     from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
 

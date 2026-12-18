@@ -52,6 +52,7 @@ from megatron.core.inference.engines.dynamic_engine import (
     EngineState,
     RequestEntry,
 )
+from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_request import (
     DynamicInferenceRequest,
     DynamicInferenceRequestRecord,
@@ -2287,7 +2288,9 @@ def test_decode_role_rejects_prompt_scheduling(handoff_loop):
             "requires kv_cache_management_mode='persist'",
         ),
         (KVCacheManagementMode.PERSIST, True, False, "does not support MoE routing replay"),
-        (KVCacheManagementMode.PERSIST, False, True, "does not support DSA models with MTP"),
+        # DSA (with or without MTP) is supported, but not with an unsupported cache state.
+        (KVCacheManagementMode.OFFLOAD, False, True, "requires kv_cache_management_mode='persist'"),
+        (KVCacheManagementMode.PERSIST, True, True, "does not support MoE routing replay"),
     ],
 )
 @pytest.mark.parametrize("role", ["prefill", "decode"])
@@ -2300,12 +2303,87 @@ def test_transfer_rejects_unsupported_cache_state(mode, routing_replay, dsa, err
         kv_cache_management_mode=mode,
         moe_enable_routing_replay=routing_replay,
         cache_dsa_indexer_keys=dsa,
-        num_speculative_tokens=1 if dsa else 0,  # DSA itself is supported; DSA + MTP is not.
+        num_speculative_tokens=2 if dsa else 0,
+        enable_mtp_kv_cache=dsa,
     )
     with pytest.raises(ValueError, match=error):
         engine.setup_kv_transfer(role)
     assert engine._kv_transfer_agent is None
     assert engine._kv_transfer_role is None
+
+
+@pytest.mark.parametrize("mtp", [False, True], ids=["dsa", "dsa-mtp"])
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_transfer_accepts_dsa_with_and_without_mtp(mtp, role):
+    """DSA models (with MTP speculative decoding too) pass validation and register an index-key
+    transfer buffer next to the KV buffer; with the MTP KV cache both include its draft plane."""
+    engine = object.__new__(InferenceStateHandoffMixin)
+    engine._initialize_disaggregation_state()
+    layers, blocks, tokens = 3, 6, 4  # The last layer plane is the MTP draft plane with MTP.
+    allocator = SimpleNamespace(enable_prefix_caching=True, pool_size=blocks)
+    engine.context = SimpleNamespace(
+        config=SimpleNamespace(cuda_graph_all_prefills=False, kv_transport_backend="nccl"),
+        is_hybrid_model=False,
+        kv_cache_management_mode=KVCacheManagementMode.PERSIST,
+        moe_enable_routing_replay=False,
+        cache_dsa_indexer_keys=True,
+        num_speculative_tokens=2 if mtp else 0,
+        enable_mtp_kv_cache=mtp,
+        mtp_kv_layer_slot=layers - 1 if mtp else None,
+        kv_block_allocator=allocator,
+        num_attention_layers=layers,
+        num_mamba_layers=0,
+        num_attention_heads_per_partition=1,
+        hidden_size_per_attention_head=8,
+        block_size_tokens=tokens,
+        memory_buffer=torch.zeros(2, layers, blocks, tokens, 1, 8),
+        dsa_memory_buffer=torch.zeros(layers, blocks, tokens, 16),
+    )
+    engine.controller = SimpleNamespace(
+        inference_wrapped_model=SimpleNamespace(
+            model=SimpleNamespace(config=SimpleNamespace(num_query_groups=1))
+        )
+    )
+    engine.pg_collection = SimpleNamespace(tp=None, pp=None)
+    agents = []
+
+    class _Backend:
+        is_push = True
+
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            agents.append(self)
+
+        def new_registered_buffer(self, **kwargs):
+            return _Backend(**kwargs)
+
+        def export_meta(self):
+            return {"agent": self.kwargs["agent_name"], "element_size": 2}
+
+    with (
+        mock.patch(
+            "megatron.core.inference.disaggregation.inference_state_handoff."
+            "construct_kv_transfer_backend_class",
+            return_value=_Backend,
+        ),
+        mock.patch(
+            "megatron.core.inference.disaggregation.inference_state_handoff.get_pg_size",
+            return_value=1,
+        ),
+        mock.patch(
+            "megatron.core.inference.disaggregation.inference_state_handoff.get_pg_rank",
+            return_value=0,
+        ),
+    ):
+        engine.setup_kv_transfer(role)
+    kv_agent, dsa_agent = agents
+    assert engine._dsa_transfer_agent is dsa_agent
+    # Both buffers span every layer plane, including the MTP draft plane, over the same blocks.
+    assert kv_agent.kwargs["memory_buffer"].shape[1] == layers
+    assert dsa_agent.kwargs["memory_buffer"].shape[:4] == (1, layers, blocks, tokens)
+    for key in ("num_layers_global", "layer_start", "layer_end", "expected_num_blocks"):
+        assert dsa_agent.kwargs[key] == kv_agent.kwargs[key]
+    assert dsa_agent.kwargs["layer_end"] == layers
 
 
 def _mtp_import_harness(handoff_loop):
@@ -2627,7 +2705,7 @@ def test_hybrid_handoff_uses_mirrored_slots_without_request_collectives():
 class _CoordinatorLoopPrefillEngine(DisaggDynamicInferenceEngine):
     """Prefill engine shell that drives the real coordinator loop on scripted work."""
 
-    def __init__(self, *, ep_world_size, peer_work, iterations, dummy_forward) -> None:
+    def __init__(self, *, ep_world_size, peer_work, iterations) -> None:
         self._initialize_disaggregation_state()
         self._kv_transfer_role = "prefill"
         self.state = EngineState.RUNNING
@@ -2641,9 +2719,6 @@ class _CoordinatorLoopPrefillEngine(DisaggDynamicInferenceEngine):
         self.context = SimpleNamespace(
             step_count=0, prefix_cache_lru_clock=0, get_active_request_count=lambda: 0
         )
-        self.controller = SimpleNamespace(dummy_forward=dummy_forward)
-        self.step_start_event = mock.Mock()
-        self.step_end_event = mock.Mock()
         self.step_calls = 0
         self.all_reduce_inputs = []
         self._peer_work = peer_work
@@ -2683,35 +2758,44 @@ def test_idle_prefill_without_expert_parallelism_skips_dummy_forward(handoff_loo
     """A drained EP=1 engine must not act on a cached EP consensus.
 
     Pending handoffs may hold every request-owned recurrent-state slot, and EP=1 reserves no
-    dummy slot, so a dummy forward here fails to allocate a slot and kills the engine.
+    dummy slot, so stepping here would run a dummy forward that fails to allocate a slot and
+    kills the engine.
     """
-    dummy_forward = mock.Mock(
-        side_effect=AssertionError(
-            "No free recurrent-state slots for 1 expert-parallel dummy request(s)"
-        )
-    )
-    engine = _CoordinatorLoopPrefillEngine(
-        ep_world_size=1, peer_work=0, iterations=4, dummy_forward=dummy_forward
-    )
+    engine = _CoordinatorLoopPrefillEngine(ep_world_size=1, peer_work=0, iterations=4)
 
     _run_coordinator_loop(engine, handoff_loop)
 
     assert engine.step_calls == 1
-    dummy_forward.assert_not_called()
-    assert engine.context.step_count == 0
     assert engine._last_ep_consensus == (0, False)
 
 
 def test_idle_expert_parallel_rank_keeps_amortized_consensus_dummy_forward(handoff_loop):
-    """EP>1 ranks still reuse consensus within the interval and join busy peers."""
-    dummy_forward = mock.Mock()
-    engine = _CoordinatorLoopPrefillEngine(
-        ep_world_size=2, peer_work=1, iterations=4, dummy_forward=dummy_forward
-    )
+    """EP>1 ranks still reuse consensus within the interval and step to join busy peers.
+
+    Once its request leaves, each step admits nothing, so the controller runs a dummy forward.
+    """
+    engine = _CoordinatorLoopPrefillEngine(ep_world_size=2, peer_work=1, iterations=4)
 
     _run_coordinator_loop(engine, handoff_loop)
 
     assert engine.all_reduce_inputs == [1]
-    assert engine.step_calls == 1
-    assert dummy_forward.call_count == 3
-    assert engine.context.step_count == 3
+    assert engine.step_calls == 4
+
+
+@pytest.mark.parametrize(
+    "use_coordinator,is_mp_coordinator", [(True, True), (True, False), (False, True)]
+)
+def test_external_engine_reports_read_done_from_mp_coordinator_only(
+    use_coordinator, is_mp_coordinator
+):
+    engine = object.__new__(StateHandoffDynamicInferenceEngine)
+    engine.use_coordinator = use_coordinator
+    engine.is_mp_coordinator = is_mp_coordinator
+    engine.socket_for_receiving_requests = mock.Mock()
+    engine._notify_kv_read_done(7)
+    if use_coordinator and is_mp_coordinator:
+        engine.socket_for_receiving_requests.send.assert_called_once_with(
+            msgpack.packb([Headers.KV_READ_DONE.value, 7], use_bin_type=True)
+        )
+    else:
+        engine.socket_for_receiving_requests.send.assert_not_called()

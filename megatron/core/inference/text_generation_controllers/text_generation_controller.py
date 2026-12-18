@@ -229,6 +229,11 @@ class DynamicBatchControllerStepResult:
     output: Optional[Dict] = None
     primer_only: bool = False
 
+    @property
+    def no_op(self) -> bool:
+        """Whether the step ran no forward: it produced no output and launched no primer."""
+        return self.output is None and not self.primer_only
+
 
 @dataclass
 class _AsyncScheduleRequestResult:
@@ -305,6 +310,10 @@ class TextGenerationController(MTPControllerMixin):
         self.tokenizer = tokenizer
         self.extra_eos_token_id_set = self._build_extra_eos_token_id_set(tokenizer)
         self.num_speculative_tokens = inference_config.num_speculative_tokens
+        self.mtp_verification = getattr(inference_config, "mtp_verification", "exact_match")
+        self.mtp_draft_sample_method = getattr(
+            inference_config, "mtp_draft_sample_method", "greedy"
+        )
 
         pg_collection = inference_config.pg_collection
         if pg_collection is not None:
@@ -864,7 +873,6 @@ class TextGenerationController(MTPControllerMixin):
 
         # Remove Float16Module wrapper if it exists
         unwrapped_model = unwrap_model(self.inference_wrapped_model.model)
-        model_config = get_model_config(unwrapped_model)
         set_moe_metadata_sync(unwrapped_model)
 
         # Initialize attention state and optionally publish CPU bookkeeping to GPU.
@@ -903,12 +911,9 @@ class TextGenerationController(MTPControllerMixin):
                 "moe_pad_experts_for_cuda_graph_inference cannot be True when "
                 "transformer_impl is 'inference_optimized'"
             )
-        if moe_pad_experts_for_cuda_graph_inference:
-            if context.using_cuda_graph_this_step():
-                capacity_factor = model_config.num_moe_experts / model_config.moe_router_topk
-                set_decode_expert_padding(unwrapped_model, True, capacity_factor=capacity_factor)
-            else:
-                set_decode_expert_padding(unwrapped_model, False)
+        self._set_expert_padding_for_graph_decision(
+            context.using_cuda_graph_this_step(), unwrapped_model
+        )
 
         if nccl_all_reduce_for_prefill and symmetric_ar_type is not None:
             if context.is_decode_only():
@@ -1196,20 +1201,24 @@ class TextGenerationController(MTPControllerMixin):
             sample_gather_indices = required_logit_indices
         nvtx_range_pop("mtp-spec-decoding/verify/logit-indices")
 
-        # Sample tokens from logits
-        nvtx_range_push("mtp-spec-decoding/verify/sample")
-        output_tokens = self._sampling.sample_speculative(
-            sample_logits,
-            sample_num_decode,
-            sample_num_prefill,
-            self.num_speculative_tokens,
-            context,
-            gather_indices=sample_gather_indices,
-        )
-        nvtx_range_pop("mtp-spec-decoding/verify/sample")
-
         num_prefill_requests = context.num_prefill_requests
         num_decode_requests = active_request_count - num_prefill_requests
+
+        # Decode requests verified by rejection sampling (host-side; None under exact match).
+        rejection_plan = (
+            self._mtp_rejection_plan(num_decode_requests) if self._mtp_rejection_enabled() else None
+        )
+
+        # Sample tokens from logits (all verify rows except those the rejection sampler writes).
+        nvtx_range_push("mtp-spec-decoding/verify/sample")
+        output_tokens = self._sample_speculative_verify_rows(
+            sample_logits,
+            sample_gather_indices,
+            sample_num_decode,
+            sample_num_prefill,
+            rejection_plan,
+        )
+        nvtx_range_pop("mtp-spec-decoding/verify/sample")
 
         # Verify speculative tokens against input tokens.
         nvtx_range_push("mtp-spec-decoding/verify/verify-tokens")
@@ -1220,6 +1229,16 @@ class TextGenerationController(MTPControllerMixin):
                 required_logit_indices[:actual_required_count].long()
             ]
         input_tokens_required = input_ids[0, input_row_indices]
+        if rejection_plan is not None:
+            # Writes the planned requests' rows so the exact-match verifier below reproduces
+            # speculative (rejection) sampling acceptance; see `_apply_mtp_rejection_sampling`.
+            self._apply_mtp_rejection_sampling(
+                output_tokens,
+                sample_logits,
+                sample_gather_indices,
+                input_tokens_required.reshape(-1),
+                rejection_plan,
+            )
         last_one_indices, accepted_tokens_mask, input_tokens_required = (
             self._verify_speculative_tokens(
                 output_tokens,
@@ -1790,35 +1809,80 @@ class TextGenerationController(MTPControllerMixin):
 
         self._run_dummy_serial_mtp_forward()
 
-    def _run_dummy_async_sched_step(self, input_ids: Tensor, position_ids: Tensor) -> None:
-        """Run an async-scheduling dummy step in MTP then base-forward order.
+    def _set_expert_padding_for_graph_decision(self, graphed: bool, unwrapped_model=None) -> None:
+        """Turn MoE expert padding on for a CUDA-graphed step and off for an eager one.
+
+        The graphs were captured with drop-and-pad on. The choice also changes the MoE
+        collectives (a dropless dispatcher gathers per-expert token counts, a padded one does
+        not), so every EP rank must take it from the same EP-synced graph decision.
 
         Args:
-            input_ids (Tensor): Dummy input token IDs.
-            position_ids (Tensor): Dummy input position IDs.
+            graphed (bool): Whether the step the MoE passes belong to uses CUDA graphs.
+            unwrapped_model: The model whose MoE layers to update (default: this controller's).
         """
-        context = self.inference_wrapped_model.inference_context
-        if self.model_config.moe_pad_experts_for_cuda_graph_inference:
-            if not context.using_cuda_graph_this_step():
-                set_decode_expert_padding(self._unwrapped_model, False)
+        if not self.model_config.moe_pad_experts_for_cuda_graph_inference:
+            return
+        if unwrapped_model is None:
+            unwrapped_model = self._unwrapped_model
+        if graphed:
+            model_config = get_model_config(unwrapped_model)
+            capacity_factor = model_config.num_moe_experts / model_config.moe_router_topk
+            set_decode_expert_padding(unwrapped_model, True, capacity_factor=capacity_factor)
+        else:
+            set_decode_expert_padding(unwrapped_model, False)
 
+    def _run_dummy_async_sched_mtp(self) -> None:
+        """Run the MTP half of an async-scheduling dummy step.
+
+        An async-scheduling step with a pending forward runs that forward's MTP passes before
+        this step's context initialization (``MTP -> init -> forward``). The initialization
+        can issue blocking host-side expert-parallel collectives: the batch-dimension sync
+        with the NCCL dispatcher, and the decode-only sync with
+        ``inference_flashinfer_mxfp8_token_capacity``. Every rank must reach those at the
+        same point relative to the MTP passes' MoE collectives, else a rank blocked in the
+        host sync never issues the MoE collectives a peer's MTP pass is waiting on. Dummy and
+        primer steps therefore run their MTP mirror before their context initialization too,
+        with the graph decision of the previous initialization, as the real ranks' MTP does.
+
+        That decision is `_mtp_resolved_padded_count` (None iff the previous step was eager),
+        which also sizes the mirror. It sets the MoE expert padding too, as the previous
+        initialization did on every rank. The context's own graph flag cannot be used: an idle
+        rank's previous dummy step reset it, so it reads eager after a graphed step.
+        """
+        self._set_expert_padding_for_graph_decision(
+            getattr(self, "_mtp_resolved_padded_count", None) is not None
+        )
         self._run_dummy_serial_mtp_forward()
-        self._run_dummy_base_forward(input_ids, position_ids)
 
     @torch.inference_mode()
     def dummy_forward(self) -> None:
-        """Run the mode-specific dummy step used by idle expert-parallel ranks."""
+        """Run the mode-specific dummy step used by idle expert-parallel ranks.
+
+        Collective order matches the real steps of the same mode: legacy steps run
+        ``init -> forward -> MTP``, async-scheduling steps ``MTP -> init -> forward``.
+
+        Returns once the step's work is queued and its bookkeeping H2D has landed, without
+        waiting for its forwards. The H2D waits behind the previous step's work, so the host runs
+        at most one step ahead of its GPU, and the pinned bookkeeping buffers are free to
+        restage for the next step.
+        """
         context = self.inference_wrapped_model.inference_context
-        input_ids, position_ids, _ = self._dynamic_step_context_init(is_dummy_forward=True)
+        async_sched = context.config.async_sched_mode == AsyncScheduleMode.ASYNC
+        if async_sched:
+            self._run_dummy_async_sched_mtp()
+        input_ids, position_ids, bookkeeping_done_event = self._dynamic_step_context_init(
+            is_dummy_forward=True, record_bookkeeping_done_event=True
+        )
 
         if context.config.async_sched_mode == AsyncScheduleMode.LEGACY:
             self._run_dummy_legacy_step(input_ids, position_ids)
-        elif context.config.async_sched_mode == AsyncScheduleMode.ASYNC:
-            self._run_dummy_async_sched_step(input_ids, position_ids)
+        elif async_sched:
+            self._run_dummy_base_forward(input_ids, position_ids)
         else:
             raise AssertionError(
                 f"Unexpected async scheduling mode: {context.config.async_sched_mode}"
             )
+        self._synchronize_async_sched_event(bookkeeping_done_event)
 
         # Clear temporary dummy state while preserving reusable prefix state and counters.
         context.reset(preserve_prefix_cache=True, preserve_counters=True)
@@ -2323,8 +2387,8 @@ class TextGenerationController(MTPControllerMixin):
         sampled_mtp_tokens_cpu = None
         if sampled_mtp_tokens_gpu is not None:
             sampled_mtp_tokens_cpu = self._async_sched_sampled_mtp_tokens_cpu_buffer[
-                :, : sampled_tokens_gpu.numel()
-            ]
+                : sampled_mtp_tokens_gpu.numel()
+            ].view(sampled_mtp_tokens_gpu.shape)
         accepted_tokens_cpu = None
         if accepted_tokens_gpu is not None:
             accepted_tokens_cpu = self._async_sched_accepted_tokens_cpu_buffer[
@@ -2908,13 +2972,15 @@ class TextGenerationController(MTPControllerMixin):
         if self._async_sched_forward.is_valid:
             return False, None
 
-        # Initialize, forward, and record the pending logits state.
+        # Initialize, forward, and record the pending logits state. The MTP mirror runs
+        # before the initialization, in the order of a step with a pending forward
+        # (see `_run_dummy_async_sched_mtp`).
         with torch.inference_mode():
+            if self.num_speculative_tokens > 0 and self._moe_dispatch_spans_ranks():
+                self._run_dummy_async_sched_mtp()
             input_ids_gpu_view, position_ids_gpu_view, bookkeeping_done_event = (
                 self._dynamic_step_context_init(record_bookkeeping_done_event=True)
             )
-            if self.num_speculative_tokens > 0 and self._moe_dispatch_spans_ranks():
-                self._run_dummy_serial_mtp_forward()
             self._run_async_sched_forward(input_ids_gpu_view, position_ids_gpu_view)
 
         return True, bookkeeping_done_event
@@ -3660,6 +3726,36 @@ class TextGenerationController(MTPControllerMixin):
 
         Returns:
             DynamicBatchControllerStepResult: One controller-step result.
+        """
+        result = await self._run_dynamic_batch_step(
+            skip_bookkeeping,
+            run_async_overlap=run_async_overlap,
+            schedule_waiting_requests=schedule_waiting_requests,
+            finalize_requests=finalize_requests,
+        )
+        # The step ran no forward: this rank has no active request and admitted none,
+        # either because it has no work or because, e.g., pending KV handoffs hold every
+        # recurrent-state slot. The engine steps whenever an EP peer has work, and that
+        # peer's forward waits on this rank's MoE collectives: join it.
+        if result.no_op and self._moe_dispatch_spans_ranks():
+            nvtx_range_push("EP-dummy-forward")
+            # Returns without waiting for its forwards; the host stays at most one step ahead
+            # (see `dummy_forward`).
+            self.dummy_forward()
+            nvtx_range_pop("EP-dummy-forward")
+        return result
+
+    async def _run_dynamic_batch_step(
+        self,
+        skip_bookkeeping: Optional[bool] = False,
+        *,
+        run_async_overlap: bool = True,
+        schedule_waiting_requests: Optional[Callable[[], None]] = None,
+        finalize_requests: Optional[Callable[..., None]] = None,
+    ) -> DynamicBatchControllerStepResult:
+        """Dispatch one step to the legacy or async-scheduling path.
+
+        See `async_generate_output_tokens_dynamic_batch` for the arguments.
         """
         context = self.inference_wrapped_model.inference_context
         mode = context.config.async_sched_mode

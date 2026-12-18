@@ -1113,6 +1113,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
         exempt_reason="bincount / scatter_add_ / index_add_ on integer counts: exact regardless of order.",
     ),
     KernelEntry(
+        name="mtp_rejection_sampling_point_mass",
+        sources=("megatron/core/inference/text_generation_controllers/mtp_controller_mixin.py",),
+        kind="torch-op",
+        training_path=False,
+        exempt_reason="One scatter_add_ that turns a request's stored draft distribution into a "
+        "point mass at its verified drafts: the index has one entry per (request, depth) row, so "
+        "no element receives two additions and the result does not depend on their order.",
+    ),
+    KernelEntry(
         name="inference_nvls_symmetric_memory_collectives",
         sources=(
             "megatron/core/inference/communication/torch_symm_triton/barrier.py",
@@ -1308,8 +1317,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         training_path=False,
         notes="MXFP8Tensor dispatches the Megatron quantize kernel (replayed: "
         "test_mxfp8_quantize_replays) or FlashInfer mxfp8_quantize / mm_mxfp8 / fused MoE, which need "
-        "flashinfer on Blackwell. The clamped CUTLASS BF16/MXFP8 adapters are replayed "
-        "by test_flashinfer_clamped_relu2_replays with top-k=1, including CUDA graphs; "
+        "flashinfer on Blackwell. Row-padded weights (TP shards whose rows are not 16-aligned) and "
+        "the dense mm_mxfp8 on them, through torch scaled_mm (the inference default) and FlashInfer "
+        "(which needs the padded rows % 32), are replayed by "
+        "test_row_padded_mxfp8_weight_quantize_replays and test_row_padded_mm_mxfp8_replays, which "
+        "also check that the padding rows never reach the real output columns; the load-time "
+        "conversion and refit of BF16 shards TE could not store by "
+        "test_deferred_mxfp8_weight_conversion_replays. The clamped CUTLASS BF16/MXFP8 adapters "
+        "are replayed by test_flashinfer_clamped_relu2_replays with top-k=1, including CUDA graphs; "
         "the default atomic top-k finalize and routed backend are not covered by that test.",
     ),
     KernelEntry(
@@ -1345,11 +1360,16 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="inference_flashinfer_sampling",
         sources=("megatron/core/inference/sampling/flashinfer_sampling.py",),
+        tests=(K + "test_flashinfer_sampling.py",),
         kind="dispatch",
         training_path=False,
-        exempt_reason="FlashInfer top-k / top-p sampling kernels driven by an explicit torch.Generator "
-        "with deterministic=True; a seed-restore replay test needs flashinfer in the unit-test "
-        "container and is tracked as a follow-up.",
+        notes="FlashInfer sampling kernels driven by an explicit torch.Generator with "
+        "deterministic=True. Replayed under side-stream contention at a 131072-token "
+        "vocabulary: chain_speculative_sampling with p != q (rejection and residual rows) and "
+        "q == p (bonus rows); probs_kernel (top_k_mask_logits, temperature softmax, "
+        "deterministic top_p_renorm_probs) on a mixed top-k / top-p batch; and "
+        "sample_from_probs (sampling_from_probs) on full and top-k-supported rows, with a "
+        "fresh seeded generator per replay. Skipped without flashinfer.",
     ),
     KernelEntry(
         name="inference_tp_layers",

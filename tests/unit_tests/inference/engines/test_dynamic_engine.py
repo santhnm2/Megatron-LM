@@ -53,6 +53,7 @@ from megatron.core.inference.contexts.mtp_metadata import MTPForwardMode
 from megatron.core.inference.disaggregation.engine import StateHandoffDynamicInferenceEngine
 from megatron.core.inference.engines import DynamicInferenceEngine
 from megatron.core.inference.engines.dynamic import coordinator as dynamic_engine_coordinator
+from megatron.core.inference.engines.dynamic import loop as dynamic_engine_loop
 from megatron.core.inference.engines.dynamic import multimodal as dynamic_engine_multimodal
 from megatron.core.inference.engines.dynamic import requests as dynamic_engine_requests
 from megatron.core.inference.engines.dynamic_engine import EngineState, RequestEntry
@@ -1811,6 +1812,8 @@ class DynamicEngineTestConfig:
     position_embedding_type: Optional[str] = None
     use_flashinfer_fused_rope: Optional[bool] = None
     sampling_backend: str = 'torch'
+    mtp_verification: str = 'rejection'
+    mtp_draft_sample_method: str = 'greedy'
     temperature: float = 1.0
     top_k: int = 0
     top_p: float = 0.0
@@ -2148,6 +2151,8 @@ class DynamicInferenceEngineTestBase:
                 num_speculative_tokens=test_config.num_speculative_tokens,
                 mamba_replay_ssm=test_config.mamba_replay_ssm,
                 mamba_replay_buffer_len=test_config.mamba_replay_buffer_len,
+                mtp_verification=test_config.mtp_verification,
+                mtp_draft_sample_method=test_config.mtp_draft_sample_method,
                 sampling_backend=test_config.sampling_backend,
                 offset_sampling_seed_by_dp_rank=test_config.offset_sampling_seed_by_dp_rank,
                 async_sched_mode=test_config.async_sched_mode,
@@ -5323,6 +5328,53 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
         while env.engine.has_unfinished_requests():
             env.engine.step_modern()
         assert len(request.generated_tokens) == 4
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @pytest.mark.parametrize("async_sched_mode", list(AsyncScheduleMode))
+    @torch.inference_mode()
+    def test_step_without_forward_is_logged_as_idle(self, async_sched_mode, caplog) -> None:
+        """A logged step that runs no forward is reported as idle in both scheduling modes.
+
+        Such a step (e.g. on an expert-parallel rank without local work, or with every request
+        blocked) consumes and launches no forward. With console logging on every step, it must
+        be logged as idle rather than raise, and the engine must then serve as usual.
+        """
+        num_tokens_to_generate = 4
+        test_config = DynamicEngineTestConfig(
+            model_provider="gpt",
+            num_requests=2,
+            min_prompt_length=8,
+            max_prompt_length=16,
+            num_tokens_to_generate=num_tokens_to_generate,
+            context_max_requests=4,
+            async_sched_mode=async_sched_mode,
+        )
+        env = self._build_test_env(test_config)
+        engine = env.engine
+        engine.logging_step_interval = 1
+        with caplog.at_level(logging.INFO, logger=dynamic_engine_loop.logger.name):
+            engine.step_modern()  # No requests yet: this step runs no forward.
+            steps = 1
+            for request in env.requests:
+                request.sampling_params.termination_id = -1
+                engine._add_request(request)
+            finished = {}
+            while engine.has_unfinished_requests():
+                for request in engine.step_modern()["finished_requests"]:
+                    finished[request.request_id] = request
+                steps += 1
+
+        # Decode-only step lines are wrapped in a color escape, so match the prefix anywhere.
+        step_logs = [r.getMessage() for r in caplog.records if "* rank" in r.getMessage()]
+        assert len(step_logs) == steps
+        assert "[idle + " in step_logs[0]
+        assert sorted(finished) == [r.request_id for r in env.requests]
+        for request in finished.values():
+            assert request.status == Status.COMPLETED
+            assert len(request.generated_tokens) == num_tokens_to_generate
 
     @pytest.mark.internal
     @pytest.mark.skipif(

@@ -1084,17 +1084,31 @@ def test_run_async_sched_forward_primer(is_valid):
 
 @pytest.mark.parametrize(
     "mode, expected_order",
-    [(AsyncScheduleMode.LEGACY, ["base", "mtp"]), (AsyncScheduleMode.ASYNC, ["mtp", "base"])],
+    [
+        (AsyncScheduleMode.LEGACY, ["init", "base", "mtp"]),
+        (AsyncScheduleMode.ASYNC, ["mtp", "init", "base"]),
+    ],
 )
 def test_dummy_forward_matches_mode_forward_order(mode, expected_order):
-    """Real and idle EP ranks issue MTP and base collectives in the same order."""
+    """Real and idle EP ranks issue MTP, init and base collectives in the same order.
+
+    Context init can run blocking host-side EP collectives (the NCCL dispatcher's batch
+    sync, the token-capacity decode-only sync), so its position relative to the MTP
+    passes' MoE collectives must match the real step's: legacy steps run
+    init -> forward -> MTP, async steps run the pending forward's MTP before init.
+    """
     context = _make_async_sched_context()
     context.config.async_sched_mode = mode
     controller = _make_async_sched_controller(context)
     input_ids = torch.tensor([[1]])
     position_ids = torch.tensor([[0]])
     order = []
-    controller._dynamic_step_context_init = mock.Mock(return_value=(input_ids, position_ids, None))
+
+    def init(**_):
+        order.append("init")
+        return input_ids, position_ids, None
+
+    controller._dynamic_step_context_init = mock.Mock(side_effect=init)
     controller._run_dummy_base_forward = mock.Mock(side_effect=lambda *_: order.append("base"))
     controller._run_dummy_serial_mtp_forward = mock.Mock(side_effect=lambda: order.append("mtp"))
 
@@ -1106,32 +1120,103 @@ def test_dummy_forward_matches_mode_forward_order(mode, expected_order):
 
 @pytest.mark.parametrize(
     "num_speculative_tokens, ep_size, expected_order",
-    [(0, 2, ["base"]), (2, 1, ["base"]), (2, 2, ["mtp", "base"])],
+    [(0, 2, ["init", "base"]), (2, 1, ["init", "base"]), (2, 2, ["mtp", "init", "base"])],
 )
 def test_async_sched_primer_matches_dummy_mtp_order(
     num_speculative_tokens, ep_size, expected_order
 ):
-    """An EP primer inserts dummy MTP collectives only when its peers do."""
+    """An EP primer inserts dummy MTP collectives only when its peers do, before init.
+
+    Peers with a pending forward run its MTP before their init, so the primer's mirror
+    must also precede its init (and any host-side EP sync the init issues).
+    """
     context = _make_async_sched_context(total_request_count=1)
     model_config = SimpleNamespace(
         params_dtype=torch.float32,
         expert_model_parallel_size=ep_size,
         num_moe_experts=4 if ep_size > 1 else None,
         moe_enable_routing_replay=False,
+        moe_pad_experts_for_cuda_graph_inference=False,
     )
     controller = _make_async_sched_controller(context, model_config)
     controller.num_speculative_tokens = num_speculative_tokens
     controller._async_sched_forward = AsyncScheduleForwardState()
-    controller._dynamic_step_context_init = mock.Mock(
-        return_value=(torch.tensor([[1]]), torch.tensor([[0]]), "bookkeeping")
-    )
     order = []
+
+    def init(**_):
+        order.append("init")
+        return torch.tensor([[1]]), torch.tensor([[0]]), "bookkeeping"
+
+    controller._dynamic_step_context_init = mock.Mock(side_effect=init)
     controller._run_dummy_serial_mtp_forward = mock.Mock(side_effect=lambda: order.append("mtp"))
     controller._run_async_sched_forward = mock.Mock(side_effect=lambda *_: order.append("base"))
 
     controller._run_async_sched_forward_primer()
 
     assert order == expected_order
+
+
+@pytest.mark.parametrize("graphed", [True, False], ids=["graphed", "eager"])
+def test_async_sched_mtp_mirror_pads_experts_by_previous_graph_decision(graphed):
+    """Consecutive dummy steps and a primer pad experts as the previous step's init did.
+
+    The mirror runs before its step's init and stands in for the previous forward's MTP,
+    which a serving peer runs with the expert padding of its previous init. Padded and
+    dropless MoE dispatch issue different collectives (only dropless gathers token counts),
+    so the mirror must follow the saved graph decision, not the context's graph flag, which
+    the previous dummy step's reset cleared.
+    """
+    context = _make_async_sched_context(total_request_count=1)
+    graph_flag = [False]
+    context.using_cuda_graph_this_step = lambda: graph_flag[0]
+    context.reset = mock.Mock(side_effect=lambda **_: graph_flag.__setitem__(0, False))
+    model_config = SimpleNamespace(
+        params_dtype=torch.float32,
+        expert_model_parallel_size=2,
+        num_moe_experts=4,
+        moe_router_topk=2,
+        moe_enable_routing_replay=False,
+        moe_pad_experts_for_cuda_graph_inference=True,
+    )
+    controller = _make_async_sched_controller(context, model_config)
+    controller._unwrapped_model = SimpleNamespace(config=model_config)
+    controller.num_speculative_tokens = 2
+    controller._moe_dispatch_spans_ranks = lambda: True
+    expert_padding = [not graphed]  # Stale, opposite to the decision.
+    mirror_padding = []
+
+    def init(**_):
+        # As the real init: an EP-synced graph decision, and padding set from it.
+        graph_flag[0] = graphed
+        controller._mtp_resolved_padded_count = 8 if graphed else None
+        expert_padding[0] = graphed
+        return torch.tensor([[1]]), torch.tensor([[0]]), None
+
+    controller._dynamic_step_context_init = mock.Mock(side_effect=init)
+    controller._run_dummy_base_forward = mock.Mock()
+    controller._run_async_sched_forward = mock.Mock()
+    controller._run_dummy_serial_mtp_forward = mock.Mock(
+        side_effect=lambda: mirror_padding.append(expert_padding[0])
+    )
+    controller._mtp_resolved_padded_count = 8 if graphed else None
+
+    def set_padding(model, set_to=False, capacity_factor=None):
+        assert model is controller._unwrapped_model
+        assert capacity_factor == (2.0 if set_to else None)
+        expert_padding[0] = set_to
+
+    with mock.patch(
+        "megatron.core.inference.text_generation_controllers.text_generation_controller."
+        "set_decode_expert_padding",
+        side_effect=set_padding,
+    ):
+        controller.dummy_forward()
+        controller.dummy_forward()
+        assert not graph_flag[0]  # The real reset clears the flag after every dummy step.
+        controller._async_sched_forward = AsyncScheduleForwardState()
+        controller._run_async_sched_forward_primer()
+
+    assert mirror_padding == [graphed] * 3
 
 
 def test_async_sched_router_returns_empty_result_without_active_requests():
@@ -1151,6 +1236,60 @@ def test_async_sched_router_returns_empty_result_without_active_requests():
     assert not controller._async_sched_forward.is_valid
     assert controller._async_sched_forward.cuda_graph_request_count is None
     controller._validate_async_sched_support_for_step.assert_called_once_with(True)
+
+
+@pytest.mark.parametrize("dispatch_spans_ranks", [True, False])
+@pytest.mark.parametrize(
+    "mode, run_async_overlap",
+    [
+        (AsyncScheduleMode.LEGACY, True),
+        (AsyncScheduleMode.ASYNC, True),
+        # The no-overlap path runs the admission callback, which admits nothing here.
+        (AsyncScheduleMode.ASYNC, False),
+    ],
+)
+def test_step_without_forward_joins_ep_peers_with_dummy_forward(
+    mode, run_async_overlap, dispatch_spans_ranks
+):
+    """A step that admits nothing still issues the MoE collectives its EP peers wait on."""
+    context = _make_async_sched_context(total_request_count=0)
+    context.active_token_count = 0
+    context.config.async_sched_mode = mode
+    controller = _make_async_sched_controller(context)
+    controller._async_sched_forward = AsyncScheduleForwardState()
+    controller._validate_async_sched_support_for_step = mock.Mock()
+    controller._moe_dispatch_spans_ranks = mock.Mock(return_value=dispatch_spans_ranks)
+    controller.dummy_forward = mock.Mock()
+    admit_nothing = mock.Mock()
+
+    result = asyncio.run(
+        controller.async_generate_output_tokens_dynamic_batch(
+            run_async_overlap=run_async_overlap, schedule_waiting_requests=admit_nothing
+        )
+    )
+
+    assert result.output is None and not result.primer_only
+    assert controller.dummy_forward.call_count == int(dispatch_spans_ranks)
+    if mode == AsyncScheduleMode.ASYNC and not run_async_overlap:
+        admit_nothing.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "step_result",
+    [
+        DynamicBatchControllerStepResult(decode_only=DecodeOnly(True, True), output={}),
+        DynamicBatchControllerStepResult(decode_only=DecodeOnly(None, False), primer_only=True),
+    ],
+)
+def test_step_with_forward_skips_dummy_forward(step_result):
+    """A step that ran a forward already joined its peers' collectives; a dummy would desync."""
+    controller = _make_async_sched_controller()
+    controller._run_dynamic_batch_step = mock.AsyncMock(return_value=step_result)
+    controller._moe_dispatch_spans_ranks = mock.Mock(return_value=True)
+    controller.dummy_forward = mock.Mock()
+
+    assert asyncio.run(controller.async_generate_output_tokens_dynamic_batch()) is step_result
+    controller.dummy_forward.assert_not_called()
 
 
 @pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16])
@@ -3824,6 +3963,104 @@ class TestTextGenerationController(TextGenerationControllerTestBase):
 
         assert sampled_tokens.shape == (2,)
         assert sampled_mtp_tokens.shape == (num_spec, 2)
+
+    @pytest.mark.internal
+    @pytest.mark.parametrize("backend", ["torch", "flashinfer"])
+    @pytest.mark.parametrize(
+        "mtp_verification,draft_method",
+        [("exact_match", "probabilistic"), ("rejection", "probabilistic"), ("rejection", "greedy")],
+    )
+    def test_speculative_rejection_sampling_returns_target_logprobs(
+        self, backend: str, mtp_verification: str, draft_method: str
+    ):
+        """Draft -> verify -> log-probs with MTP rejection sampling on the real controller.
+
+        Emitted tokens (accepted drafts, then the replacement / bonus token) must carry the
+        TARGET model's log-probs, and the rejection path must consume the recorded drafts.
+        Greedy drafts are the argmax, allocate no q buffer and verify by exact match.
+        """
+        if backend == "flashinfer":
+            pytest.importorskip("flashinfer")
+        num_spec, n = 2, 3
+        stride = num_spec + 1
+        self.setup_model(
+            torch.float32,
+            static=False,
+            num_speculative_tokens=num_spec,
+            max_requests=4,
+            mtp_num_layers=num_spec,
+            sampling_backend=backend,
+            materialize_only_last_token_logits=True,
+        )
+        ctrl = self.text_generation_controller
+        ctrl.mtp_verification = mtp_verification
+        ctrl.mtp_draft_sample_method = draft_method
+        ctrl._init_mtp_sampling_tensors()
+        rejection = mtp_verification == "rejection" and draft_method == "probabilistic"
+        assert (ctrl._mtp_draft_probs is not None) == rejection
+        assert ctrl._mtp_rejection_enabled() == rejection
+
+        ctx = ctrl.inference_wrapped_model.inference_context
+        ctx.total_request_count = n
+        ctx.paused_request_count = 0
+        ctx.request_in_prefill_status_tensor = torch.zeros(n, device='cuda')
+        ctx.request_query_lengths = torch.full((n,), stride, dtype=torch.int32, device='cuda')
+        ctx.num_prefill_requests = 0
+        ctx.pad_active_slices()
+        ctx.request_ids[:n] = torch.tensor([7, 3, 11], dtype=torch.int32)
+        for label, value in (("temperature", 1.0), ("top_k", 0), ("top_p", 0.0)):
+            ctx.active_request_metadata[label][:n] = value
+            getattr(ctx.gpu_view, label)[:n] = value
+        ctx.gpu_view.request_in_prefill_status[:n] = 0
+        ctx.gpu_view.request_query_lengths[:n] = stride
+
+        torch.manual_seed(5)
+        for depth in range(num_spec):
+            draft_logits = torch.randn(n, self.vocab_size, device='cuda') * 2
+            ctrl._sampled_mtp_tokens_cuda[depth, :n] = ctrl._sample_mtp_draft(
+                depth, draft_logits, n
+            )
+            if draft_method == "greedy":
+                assert torch.equal(
+                    ctrl._sampled_mtp_tokens_cuda[depth, :n], draft_logits.argmax(dim=-1)
+                )
+        ctrl._record_mtp_draft_rows(ctx, n)
+        drafts = ctrl._sampled_mtp_tokens_cuda[:, :n].T.clone()
+        base = torch.randint(0, self.vocab_size, (n, 1), device='cuda')
+        input_ids = torch.cat([base, drafts], dim=1).reshape(1, -1)
+        logits = torch.randn(1, n * stride, self.vocab_size, device='cuda') * 2
+        ctrl._all_logits_cuda = logits
+
+        chain_results = []
+        real_chain = ctrl._sampling.chain_speculative_sampling
+
+        def chain_spy(draft_probs, draft_token_ids, target_probs):
+            result = real_chain(draft_probs, draft_token_ids, target_probs)
+            chain_results.append(result)
+            return result
+
+        ctrl._sampling.chain_speculative_sampling = chain_spy
+        ctrl._dynamic_step_sample_logits_and_verify_tokens(input_ids)
+        assert len(chain_results) == (1 if rejection else 0)
+        assert ctrl._mtp_draft_request_ids is None
+
+        accepted = ctrl._accepted_token_counts_per_request[:n].tolist()
+        sampled = ctrl._sampled_tokens_cuda[:n]
+        if rejection:
+            chain_tokens, num_accepted = chain_results[0]
+            assert num_accepted.tolist() == accepted
+            assert torch.equal(sampled, chain_tokens.gather(1, num_accepted[:, None]).squeeze(1))
+
+        log_probs_list, _ = ctrl._dynamic_step_calculate_log_probs_speculative()
+        target_log_probs = torch.log_softmax(logits[0].float(), dim=-1)
+        for i in range(n):
+            a = accepted[i]
+            emitted = drafts[i, :a].tolist() + [int(sampled[i])]
+            assert ctrl._accepted_tokens_per_request[i, :a].tolist() == emitted[:a]
+            expected = [
+                target_log_probs[i * stride + j, tok].item() for j, tok in enumerate(emitted)
+            ]
+            assert log_probs_list[i] == pytest.approx(expected, abs=1e-5)
 
     @pytest.mark.internal
     def test_rewind_kv_cache_with_prefix_caching_ref_counts(self):

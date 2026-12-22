@@ -16,7 +16,11 @@ import torch.distributed as dist
 import zmq
 
 from megatron.core import parallel_state
-from megatron.core.inference.config import KVCacheManagementMode, PrefixCachingEvictionPolicy
+from megatron.core.inference.config import (
+    AsyncScheduleMode,
+    KVCacheManagementMode,
+    PrefixCachingEvictionPolicy,
+)
 from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
 from megatron.core.inference.contexts.kv_block_allocator import KVBlockAllocator
 from megatron.core.inference.contexts.prefix_cache_block_state import PrefixCacheBlockState
@@ -499,11 +503,16 @@ def test_setup_applies_role_specific_pinning_and_graph_gating(engine_cls, role):
     [(0, (2, 4, 5), 18, 1), (1, (2, 5, 4), 18, 1), (3, (2, 5, 4), 44, 3)],
     ids=["mamba2", "gdp-h1", "gdp-h3"],
 )
+@pytest.mark.parametrize("async_mode", list(AsyncScheduleMode))
 def test_handoff_roles_use_live_ssm_buffers_and_decode_rejects_durable_cache(
-    gdp_num_householder, recurrent_shape, conv_width, planner_householder
+    gdp_num_householder, recurrent_shape, conv_width, planner_householder, async_mode
 ):
     class _Backend:
         instances = []
+        async_pulls = False
+
+        def enable_async_pulls(self):
+            self.async_pulls = True
 
         def __init__(self, **kwargs):
             self.kwargs = kwargs
@@ -518,7 +527,9 @@ def test_handoff_roles_use_live_ssm_buffers_and_decode_rejects_durable_cache(
     engine = object.__new__(InferenceStateHandoffMixin)
     engine._initialize_disaggregation_state()
     engine.context = SimpleNamespace(
-        config=SimpleNamespace(kv_transport_backend="nixl", cuda_graph_all_prefills=False),
+        config=SimpleNamespace(
+            kv_transport_backend="nixl", cuda_graph_all_prefills=False, async_sched_mode=async_mode
+        ),
         kv_cache_management_mode=KVCacheManagementMode.PERSIST,
         moe_enable_routing_replay=False,
         cache_dsa_indexer_keys=False,
@@ -574,6 +585,11 @@ def test_handoff_roles_use_live_ssm_buffers_and_decode_rejects_durable_cache(
         engine.context.mamba_ssm_states = torch.empty(1, 9, *recurrent_shape)
         engine.setup_kv_transfer("decode")
 
+    assert [backend.async_pulls for backend in _Backend.instances] == [
+        async_mode == AsyncScheduleMode.ASYNC,
+        False,
+        False,
+    ]
     assert _Backend.instances[1].kwargs["memory_buffer"] is engine.context.mamba_conv_states
     assert _Backend.instances[2].kwargs["memory_buffer"] is engine.context.mamba_ssm_states
     assert [backend.kwargs["expected_num_blocks"] for backend in _Backend.instances[1:]] == [9, 9]
@@ -588,6 +604,7 @@ def test_handoff_roles_use_live_ssm_buffers_and_decode_rejects_durable_cache(
     ):
         engine.setup_kv_transfer("prefill")
 
+    assert not any(backend.async_pulls for backend in _Backend.instances)
     assert _Backend.instances[1].kwargs["memory_buffer"] is engine.context.mamba_conv_states
     assert _Backend.instances[2].kwargs["memory_buffer"] is engine.context.mamba_ssm_states
     assert [backend.kwargs["expected_num_blocks"] for backend in _Backend.instances[1:]] == [9, 9]

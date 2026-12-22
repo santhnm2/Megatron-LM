@@ -17,7 +17,9 @@ import functools
 import importlib.metadata as importlib_metadata
 import logging
 import os
+import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -349,6 +351,64 @@ class NixlPullHandle:
             time.sleep(_POLL_INTERVAL_S)
 
 
+class _QueuedPull:
+    """A read remains transport-owned from queueing through terminal completion.
+
+    Only the engine polls and releases transfers. A future completing means the
+    worker finished posting the read, not that the destination is ready.
+    """
+
+    def __init__(self, owner: _NixlAgentContext, posted: Future[NixlPullHandle]) -> None:
+        self._owner = owner
+        self._posted = posted
+        self._queued_at = time.perf_counter()
+
+    @property
+    def storage_safe(self) -> bool:
+        """Keep slots pinned even if the worker has yet to post the first read."""
+        if not self._posted.done():
+            return False
+        error = self._posted.exception()
+        if error is not None:
+            return not isinstance(error, TransferStartError) or error.storage_safe
+        return self._posted.result().storage_safe
+
+    def poll(self) -> bool:
+        """Make progress without waiting for the submission thread."""
+        if not self._posted.done():
+            if time.perf_counter() - self._queued_at > _POLL_TIMEOUT_S:
+                raise TimeoutError("NIXL read submission timed out")
+            return False
+        error = self._posted.exception()
+        handle = self._posted.result() if error is None else None
+        if handle is not None and handle.done:
+            return handle.poll()
+        if not self._owner.agent_lock.acquire(blocking=False):
+            if time.perf_counter() - self._queued_at > _POLL_TIMEOUT_S:
+                raise TimeoutError("NIXL agent busy during read completion")
+            return False
+        try:
+            if isinstance(error, TransferStartError):
+                # Keep cleanup handles behind this same lock, including when
+                # the engine revisits a quarantined import after a timeout.
+                for cleanup in error.cleanup_handles:
+                    if not cleanup.storage_safe and not cleanup.poll():
+                        return False
+                raise RuntimeError(f"NIXL read submission failed: {error}") from error
+            if error is not None:
+                raise error
+            return handle.poll()
+        finally:
+            self._owner.agent_lock.release()
+            if self.storage_safe:
+                self._owner.pending.discard(self)
+
+    def wait(self) -> None:
+        """Drain a cancelled or failed import before recycling its buffers."""
+        while not self.poll():
+            time.sleep(_POLL_INTERVAL_S)
+
+
 class _NixlAgentContext:
     """NIXL resources shared by the state buffers on one rank."""
 
@@ -366,6 +426,25 @@ class _NixlAgentContext:
         # Exported metadata snapshots the agent's registrations, and peers load
         # an agent once by name, so a later registration would be unreachable.
         self.metadata_exported = False
+        # KV, DSA and both recurrent buffers share the same agent and worker.
+        self.worker: Optional[ThreadPoolExecutor] = None
+        self.agent_lock = threading.Lock()
+        self.pending: set[_QueuedPull] = set()
+
+    def drain(self) -> None:
+        """Finish posted reads before deregistering any of the shared buffers."""
+        if self.worker is None:
+            return
+        # Stop accepting work, but keep the submission timeout active while draining.
+        self.worker.shutdown(wait=False)
+        for pull in list(self.pending):
+            try:
+                pull.wait()
+            except Exception:
+                if not pull.storage_safe:
+                    raise
+                logger.exception("NIXL read failed while draining a closing agent")
+        self.worker.shutdown(wait=True)
 
     def acquire(self) -> Any:
         """Retain the shared agent for one buffer registration."""
@@ -640,7 +719,34 @@ class NixlTransferBackend:
             num_local_layers=int(meta["layer_end"]) - int(meta["layer_start"]),
         )
 
+    def enable_async_pulls(self) -> None:
+        """Offload descriptor planning and posting for all buffers on this decode rank."""
+        context = self._agent_context
+        if context.worker is None:
+            context.worker = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="nixl-pull",
+                initializer=torch.cuda.set_device,
+                initargs=(self._device_id,),
+            )
+
     def begin_pull_blocks(
+        self, peer_meta: Any, src_block_ids: List[int], dst_block_ids: List[int]
+    ) -> NixlPullHandle | _QueuedPull:
+        """Queue a one-sided read on async decode, retaining the ordinary poll contract."""
+        context = self._agent_context
+        if context.worker is None:
+            return self._begin_pull_blocks(peer_meta, src_block_ids, dst_block_ids)
+
+        def post() -> NixlPullHandle:
+            with context.agent_lock:
+                return self._begin_pull_blocks(peer_meta, src_block_ids, dst_block_ids)
+
+        pull = _QueuedPull(context, context.worker.submit(post))
+        context.pending.add(pull)
+        return pull
+
+    def _begin_pull_blocks(
         self, peer_meta: Any, src_block_ids: List[int], dst_block_ids: List[int]
     ) -> NixlPullHandle:
         """Submit a pull and return a handle that can be polled later."""
@@ -806,15 +912,12 @@ class NixlTransferBackend:
                 )
                 try:
                     cleanup.wait()
-                except TimeoutError:
+                except Exception:
                     # Tell the owner not to recycle the destination storage while
                     # an already-submitted transfer may still write to it.
-                    storage_safe = False
-                    unsafe_cleanup = cleanup
-                except Exception:
-                    # Transfer errors are reported only after every submitted
-                    # transfer has reached a terminal state.
-                    pass
+                    if not cleanup.storage_safe:
+                        storage_safe = False
+                        unsafe_cleanup = cleanup
             if isinstance(exc, TransferStartError):
                 if unsafe_cleanup is not None:
                     exc.resources = (unsafe_cleanup, exc.resources)
@@ -987,6 +1090,7 @@ class NixlTransferBackend:
             return
         agent = self._agent
         agent_context = self._agent_context
+        agent_context.drain()
         try:
             agent.deregister_memory(self._reg_handle)
         except Exception:  # noqa: BLE001 - shutdown path

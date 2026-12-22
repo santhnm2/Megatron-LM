@@ -1,5 +1,8 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import threading
+from unittest.mock import Mock
+
 import numpy as np
 import pytest
 import torch
@@ -901,3 +904,124 @@ def test_nixl_kv_head_reshard_pull_is_bit_exact(monkeypatch):
         expected[:, :, 2, :, rank] = sources[rank][:, :, 1, :, 0]
         expected[:, :, 0, :, rank] = sources[rank][:, :, 3, :, 0]
     assert torch.equal(decode_buffer, expected)
+
+
+@pytest.fixture
+def async_nixl(monkeypatch):
+    """Two buffers registered on one decode agent with controllable read progress."""
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    agent = Mock()
+    agent.get_agent_metadata.return_value = b"peer"
+    agent.add_remote_agent.return_value = "peer"
+    agent.check_xfer_state.return_value = "DONE"
+    monkeypatch.setattr(nixl_mod, "_HAVE_NIXL", True)
+    monkeypatch.setattr(nixl_mod, "nixl_agent", lambda *_: agent)
+    monkeypatch.setattr(nixl_mod, "nixl_agent_config", lambda **_: object())
+    monkeypatch.setattr(torch.cuda, "set_device", Mock())
+    kv = nixl_mod.NixlTransferBackend("decode", torch.zeros(2, 3, 5), expected_num_blocks=3)
+    state = kv.new_registered_buffer(
+        agent_name="state", memory_buffer=torch.zeros(2, 3, 5), expected_num_blocks=3
+    )
+    peer = dict(kv.export_meta(), agent_name="prefill")
+    kv.enable_async_pulls()
+    try:
+        yield kv, state, peer, agent
+    finally:
+        state.close()
+        kv.close()
+
+
+def test_async_nixl_polls_without_waiting_for_shared_worker(async_nixl):
+    kv, state, peer, agent = async_nixl
+    entered = threading.Event()
+    resume = threading.Event()
+    threads = []
+
+    def transfer(xfer):
+        threads.append(threading.get_ident())
+        if len(threads) == 2:
+            entered.set()
+            assert resume.wait(5)
+
+    agent.transfer.side_effect = transfer
+    first = kv.begin_pull_blocks(peer, [1], [0])
+    second = state.begin_pull_blocks(peer, [1], [0])
+    try:
+        assert entered.wait(5)
+        assert not first.poll() and not second.poll()
+        assert not first.storage_safe and not second.storage_safe
+        agent.check_xfer_state.assert_not_called()
+        assert threads[0] == threads[1] != threading.get_ident()
+        torch.cuda.set_device.assert_called_once_with(kv._device_id)
+    finally:
+        resume.set()
+
+    agent.check_xfer_state.side_effect = ["PENDING", "DONE", "DONE"]
+    second._posted.result(timeout=5)
+    assert not second.poll() and not second.storage_safe
+    first.wait()
+    assert first.poll() and first.storage_safe
+    second.wait()
+    assert second.storage_safe
+    assert agent.release_xfer_handle.call_count == 2
+    assert not kv._agent_context.pending
+
+
+def test_async_nixl_post_failure_drains_before_reuse(async_nixl):
+    kv, _, peer, agent = async_nixl
+    agent.transfer.side_effect = RuntimeError("post failed")
+    agent.check_xfer_state.side_effect = ["PENDING", "DONE"]
+    pull = kv.begin_pull_blocks(peer, [0], [1])
+    assert pull._posted.exception(timeout=5) is not None
+    assert not pull.poll() and not pull.storage_safe
+    with pytest.raises(RuntimeError, match="post failed"):
+        pull.wait()
+    assert pull.storage_safe
+    agent.release_xfer_handle.assert_called_once()
+    assert not kv._agent_context.pending
+
+
+def test_async_nixl_close_drains_sibling_before_deregistering(async_nixl):
+    kv, state, peer, agent = async_nixl
+    agent.check_xfer_state.side_effect = ["PENDING", "DONE"]
+    pull = state.begin_pull_blocks(peer, [0], [1])
+    kv.close()
+    assert pull.storage_safe
+    calls = [call[0] for call in agent.method_calls]
+    assert calls.index("release_xfer_handle") < calls.index("deregister_memory")
+
+
+def test_async_nixl_poll_error_keeps_registration_alive(async_nixl):
+    kv, _, peer, agent = async_nixl
+    agent.check_xfer_state.side_effect = [RuntimeError("lost progress"), "DONE"]
+    pull = kv.begin_pull_blocks(peer, [0], [1])
+    with pytest.raises(RuntimeError, match="lost progress"):
+        kv.close()
+    assert not pull.storage_safe
+    agent.deregister_memory.assert_not_called()
+    kv.close()
+    assert pull.storage_safe
+    agent.release_xfer_handle.assert_called_once()
+
+
+def test_async_nixl_timed_out_submission_stays_pinned(async_nixl, monkeypatch):
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    kv, _, peer, agent = async_nixl
+    resume = threading.Event()
+    agent.transfer.side_effect = lambda _: resume.wait(5)
+    pull = kv.begin_pull_blocks(peer, [0], [1])
+    try:
+        monkeypatch.setattr(nixl_mod, "_POLL_TIMEOUT_S", -1)
+        with pytest.raises(TimeoutError, match="submission"):
+            kv.close()
+        assert not pull.storage_safe
+        agent.deregister_memory.assert_not_called()
+    finally:
+        resume.set()
+
+    pull._posted.result(timeout=5)
+    kv.close()
+    assert pull.storage_safe
+    agent.release_xfer_handle.assert_called_once()

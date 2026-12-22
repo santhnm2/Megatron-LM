@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Dict
 import numpy as np
 import torch
 
-from megatron.core.inference.config import KVCacheManagementMode
+from megatron.core.inference.config import AsyncScheduleMode, KVCacheManagementMode
 from megatron.core.inference.disaggregation.coordinator_setup import NativeDisaggregationConfig
 from megatron.core.inference.disaggregation.decode_admission import (
     additional_decode_blocks,
@@ -554,6 +554,13 @@ class InferenceStateHandoffMixin:
             }
         else:
             ssm_peer_metas = {}
+
+        if (
+            role == "decode"
+            and self.context.config.kv_transport_backend == "nixl"
+            and self.context.config.async_sched_mode == AsyncScheduleMode.ASYNC
+        ):
+            self._kv_transfer_agent.enable_async_pulls()
 
         # The state buffers share one NIXL agent, and each descriptor carries a snapshot of
         # that agent's registrations. A peer loads the agent once, from whichever descriptor

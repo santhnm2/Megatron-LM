@@ -33,6 +33,7 @@ from megatron.core.inference.config import (
 from megatron.core.inference.disaggregation.handoff_ownership import HandoffClaimStatus
 from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_request import normalize_media_cache_keychain
+from megatron.core.inference.routing import dp_engine_identity
 
 from .state import CONTROL_TRANSITIONS
 
@@ -121,7 +122,8 @@ def handle_submit_request(coordinator, sender_identity, metadata, bodies):
         bounded media descriptor -- a content key plus modality and token-expansion
         flags -- carrying the identity the routing policy keys on. Both are small
         by construction, which is why they are decoded and repacked here on every
-        request.
+        request. An optional fifth field pins an externally routed request to
+        its DP rank. It is consumed here and never forwarded to the engine.
     ``bodies``: ``[prompt, block_hashes, media, offload_params]``.
 
         ``prompt`` is a string or token id list. It is forwarded to the engine
@@ -156,26 +158,35 @@ def handle_submit_request(coordinator, sender_identity, metadata, bodies):
     # rank and every client, so an IndexError raised out of it takes the whole
     # coordinator down; a client that framed its request wrongly should only cost
     # itself that request.
-    if len(metadata) != 4 or len(bodies) != 4:
+    if len(metadata) not in (4, 5) or len(bodies) != 4:
         logging.error(
             "Coordinator: malformed SUBMIT_REQUEST with %d metadata fields, %d bodies "
-            "(expected 3 fields after the header and 4 bodies)",
+            "(expected 3 or 4 fields after the header and 4 bodies)",
             len(metadata) - 1,
             len(bodies),
         )
         return
 
-    _, client_request_id, sampling_params, media_meta = metadata
+    _, client_request_id, sampling_params, media_meta = metadata[:4]
+    target_identity = None
     prompt_frame = bodies[0]
     media_frame = bodies[2]
     offload_frame = bodies[3]
 
     try:
+        if len(metadata) == 5:
+            rank = metadata[4]
+            if type(rank) is not int or rank < 0 or coordinator.is_disaggregated_inference():
+                raise ValueError("Invalid external DP rank for this service")
+            # Pool indices shift on disconnect and sort lexicographically at startup.
+            target_identity = dp_engine_identity(rank).encode()
+            if target_identity not in coordinator.identity_to_rank_index:
+                raise ValueError(f"DP rank {rank} is unavailable")
         media_hash_keychain = normalize_media_cache_keychain(
             media_meta.get("media_hash_keychain") if isinstance(media_meta, dict) else None
         )
     except ValueError as error:
-        logging.warning("Coordinator: rejecting malformed media cache keychain: %s", error)
+        logging.warning("Coordinator: rejecting invalid submission: %s", error)
         coordinator._send_to_client(
             [
                 sender_identity,
@@ -230,7 +241,8 @@ def handle_submit_request(coordinator, sender_identity, metadata, bodies):
     # rather than a second spelling of it: a policy added to one and not the
     # other would have the client skip hashes this handler still expects.
     if (
-        coordinator.enable_prefix_caching
+        target_identity is None
+        and coordinator.enable_prefix_caching
         and coordinator.block_size_tokens is not None
         and routes_on_prefix(coordinator.prefix_caching_coordinator_policy)
     ):
@@ -262,9 +274,12 @@ def handle_submit_request(coordinator, sender_identity, metadata, bodies):
         )
         return
 
-    # Account for the fact that some engines may have died.
-    for _ in range(len(coordinator.identities_of_data_parallel_ranks)):
-        next_identity = coordinator.get_best_data_parallel_rank(
+    # Never silently redirect an external placement if its engine disconnects.
+    attempts = (
+        1 if target_identity is not None else len(coordinator.identities_of_data_parallel_ranks)
+    )
+    for _ in range(attempts):
+        next_identity = target_identity or coordinator.get_best_data_parallel_rank(
             request_hashes, media_hash_keychain=media_hash_keychain
         )
         if coordinator._send_to_engine(

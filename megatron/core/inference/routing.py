@@ -7,6 +7,11 @@ from collections.abc import Sequence
 import numpy as np
 
 
+def dp_engine_identity(dp_rank: int) -> str:
+    """Stable ZMQ identity for a DP leader, independent of live pool ordering."""
+    return f"mp-coord-{dp_rank}"
+
+
 def select_engine(
     identities: Sequence[bytes],
     loads: np.ndarray,

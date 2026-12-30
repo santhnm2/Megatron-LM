@@ -9,6 +9,13 @@ lightweight Dynamo parent connects to a private TP/PP/EP rank group and
 Megatron coordinator through `InferenceClient`. Individual model-parallel
 ranks are not registered as Dynamo workers.
 
+For disaggregated prefill, a worker advertises its attention DP size to Dynamo.
+Each DP leader publishes its own KV events. When Dynamo supplies
+`routing.dp_rank`, the coordinator sends the request to that rank and keeps
+the usual ownership and load accounting. An unavailable target fails the
+request. Without a target, Megatron chooses the rank as usual. Decode and
+aggregated services retain their existing local placement.
+
 ## Layout
 
 ```text
@@ -81,7 +88,7 @@ Deployment systems that own process placement can instead pass
 `--parent-event-port`. They must launch
 `megatron.inference.integrations.dynamo.engine_service` separately with the
 resulting `tcp://<host>:<port>` as `--dynamo-parent-event-address`. Only global
-rank zero connects to this endpoint. The backend does not select nodes, invoke
+rank zero and prefill DP leaders connect to this endpoint. The backend does not select nodes, invoke
 a scheduler, or configure the external rank group's rendezvous.
 
 ### Multi-node SLURM replica

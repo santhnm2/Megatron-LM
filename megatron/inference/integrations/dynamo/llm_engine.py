@@ -22,6 +22,7 @@ import zmq
 import zmq.asyncio
 from dynamo._core import Context
 from dynamo.common.backend.disagg import require_prefill_result
+from dynamo.common.backend.dp_rank import forced_dp_rank
 from dynamo.common.backend.engine import (
     EngineConfig,
     GenerateChunk,
@@ -120,10 +121,8 @@ class MegatronLLMEngine(LLMEngine):
         self._shutting_down = False
         self._engine_endpoint: InferenceEngineEndpoint | None = None
         self._ready_messages: queue.Queue[dict] = queue.Queue(maxsize=1)
-        self._kv_queue: queue.Queue[tuple[str, dict]] = queue.Queue()
-        self._publisher: Optional[KvEventPublisher] = None
+        self._kv_streams: dict[int, _RankKVStream] = {}
         self._publisher_lock = threading.Lock()
-        self._published_block_hashes: set[int] = set()
         self._event_receiver: Optional[EngineEventReceiver] = None
         self._release_context: zmq.asyncio.Context | None = None
         self._handoff_channels: dict[str, HandoffChannel] = {}
@@ -373,7 +372,11 @@ class MegatronLLMEngine(LLMEngine):
                 raise RuntimeError("Megatron engine endpoint is not initialized")
             params.do_kv_handoff = True
             params.num_tokens_to_generate = 0
-            stream = self.client.add_request_streaming(token_ids, params)
+            size = endpoint.capabilities.logical_data_parallel_size
+            target = forced_dp_rank(request) if size > 1 else None
+            if target is not None and not 0 <= target < size:
+                raise InferenceRequestRejected(f"Invalid prefill DP rank {target}")
+            stream = self.client.add_request_streaming(token_ids, params, target_dp_rank=target)
             self._request_ids[context_id] = stream.request_id
             # A cancelled client must not discard the final handoff metadata. Let
             # prefill finish and retain an owner that can release its KV/SSM state.
@@ -832,7 +835,7 @@ class MegatronLLMEngine(LLMEngine):
             self._event_receiver.stop()
             self._event_receiver = None
         with self._publisher_lock:
-            self._publisher = None
+            self._kv_streams.clear()
         if self._log_tasks:
             await asyncio.gather(*self._log_tasks, return_exceptions=True)
             self._log_tasks.clear()
@@ -873,7 +876,17 @@ class MegatronLLMEngine(LLMEngine):
             return []
         if not endpoint.capabilities.enable_prefix_caching:
             return []
-        return [PushSource(on_ready=self._set_publisher, dp_rank=0)]
+        return [
+            PushSource(on_ready=self._kv_stream(rank).attach, dp_rank=rank)
+            for rank in range(endpoint.capabilities.logical_data_parallel_size)
+        ]
+
+    def _kv_stream(self, rank: int) -> "_RankKVStream":
+        # Events can arrive on the receiver thread before Dynamo attaches publishers.
+        with self._publisher_lock:
+            if rank not in self._kv_streams:
+                self._kv_streams[rank] = _RankKVStream()
+            return self._kv_streams[rank]
 
     def _on_engine_event(self, kind: str, payload: dict) -> None:
         if kind == "progress":
@@ -888,23 +901,34 @@ class MegatronLLMEngine(LLMEngine):
         if kind in ("stored", "removed", "cleared"):
             if self.config.role == "decode":
                 return
-            with self._publisher_lock:
-                if self._publisher is None:
-                    self._kv_queue.put((kind, payload))
-                else:
-                    self._publish_event(self._publisher, kind, payload)
+            rank = payload.pop("dp_rank", 0)
+            self._kv_stream(rank).observe(kind, payload)
             return
         logger.warning("Ignoring unknown Megatron engine event %s", kind)
 
-    def _set_publisher(self, publisher: KvEventPublisher) -> None:
-        with self._publisher_lock:
+
+class _RankKVStream:
+    """Buffer events and track advertised blocks independently for one DP rank."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pending: list[tuple[str, dict]] = []
+        self._publisher: KvEventPublisher | None = None
+        self._published_block_hashes: set[int] = set()
+
+    def observe(self, kind: str, payload: dict) -> None:
+        with self._lock:
+            if self._publisher is None:
+                self._pending.append((kind, payload))
+            else:
+                self._publish_event(self._publisher, kind, payload)
+
+    def attach(self, publisher: KvEventPublisher) -> None:
+        with self._lock:
             self._publisher = publisher
-            try:
-                while True:
-                    kind, payload = self._kv_queue.get_nowait()
-                    self._publish_event(publisher, kind, payload)
-            except queue.Empty:
-                pass
+            for kind, payload in self._pending:
+                self._publish_event(publisher, kind, payload)
+            self._pending.clear()
 
     def _publish_event(self, publisher: KvEventPublisher, kind: str, payload: dict) -> None:
         try:

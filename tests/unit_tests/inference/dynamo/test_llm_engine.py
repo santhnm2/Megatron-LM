@@ -56,7 +56,7 @@ def _config(role="aggregated"):
     )
 
 
-def _endpoint(address="tcp://127.0.0.1:5555"):
+def _endpoint(address="tcp://127.0.0.1:5555", dp_size=1):
     return InferenceEngineEndpoint.from_dict(
         {
             "coordinator_address": address,
@@ -68,7 +68,7 @@ def _endpoint(address="tcp://127.0.0.1:5555"):
                 "max_num_batched_tokens": 4096,
                 "bos_token_id": 1,
                 "enable_prefix_caching": True,
-                "logical_data_parallel_size": 1,
+                "logical_data_parallel_size": dp_size,
                 "prefix_caching_coordinator_policy": "first_prefix_block",
             },
         }
@@ -326,20 +326,24 @@ async def test_generate_applies_configured_streaming_interval():
 
 
 @pytest.mark.asyncio
-async def test_prefill_release_uses_registered_engine_endpoint():
+@pytest.mark.parametrize("target", [None, 0, 1])
+async def test_prefill_release_uses_registered_engine_endpoint(target):
     stream = _stream(
         {"final": {"request_id": 36, "disaggregated_params": {"block_ids": [4, 5]}}}, request_id=36
     )
     engine = MegatronLLMEngine(_config("prefill"))
-    engine._engine_endpoint = _endpoint("tcp://prefill:5000")
+    engine._engine_endpoint = _endpoint("tcp://prefill:5000", dp_size=2)
     engine.client = SimpleNamespace(
         add_request_streaming=MagicMock(return_value=stream),
         coordinator_instance_id="prefill-instance",
     )
     request = {"token_ids": [1], "sampling_options": {}, "stop_conditions": {"max_tokens": 1}}
 
+    if target is not None:
+        request["routing"] = {"dp_rank": target}
     chunks = [chunk async for chunk in engine.generate(request, _Context())]
 
+    assert engine.client.add_request_streaming.call_args.kwargs["target_dp_rank"] == target
     assert chunks[-1]["finish_reason"] == "length"
     assert chunks[-1]["disaggregated_params"]["release"] == {
         "coordinator_addr": "tcp://prefill:5000",
@@ -886,12 +890,12 @@ def test_kv_startup_buffer_only_keeps_events_for_publishing_roles(role):
     engine._on_engine_event("removed", {"block_hashes": [1]})
     assert engine._ready_messages.get_nowait() == _endpoint().to_dict()
     if role == "decode":
-        assert engine._kv_queue.empty()
+        assert not engine._kv_streams
     else:
         publisher = MagicMock(spec=KvEventPublisher)
-        engine._set_publisher(publisher)
+        engine._kv_stream(0).attach(publisher)
         publisher.publish_removed.assert_called_once_with(block_hashes=[1])
-        assert engine._kv_queue.empty()
+        assert not engine._kv_stream(0)._pending
 
 
 def test_kv_clear_removes_advertised_hashes_and_retains_them_on_failure():
@@ -900,16 +904,16 @@ def test_kv_clear_removes_advertised_hashes_and_retains_them_on_failure():
     engine._on_engine_event("stored", stored)
     engine._on_engine_event("removed", {"block_hashes": [1]})
     publisher = MagicMock(spec=KvEventPublisher)
-    engine._set_publisher(publisher)
+    engine._kv_stream(0).attach(publisher)
     publisher.publish_stored.assert_called_once_with(**stored)
     publisher.publish_removed.assert_called_once_with(block_hashes=[1])
     publisher.publish_removed.side_effect = RuntimeError("publisher unavailable")
     engine._on_engine_event("cleared", {})
-    assert engine._published_block_hashes == {2}
+    assert engine._kv_stream(0)._published_block_hashes == {2}
     publisher.publish_removed.side_effect = None
     engine._on_engine_event("cleared", {})
     publisher.publish_removed.assert_called_with(block_hashes=[2])
-    assert not engine._published_block_hashes
+    assert not engine._kv_stream(0)._published_block_hashes
     calls = publisher.publish_removed.call_count
     engine._on_engine_event("cleared", {})
     assert publisher.publish_removed.call_count == calls
@@ -1009,3 +1013,26 @@ async def test_shutdown_drains_cancelled_prefill_before_stopping_engine():
     assert names.index("release_handoff") < names.index("stop_engines")
     client.release_handoff.assert_called_once_with(99)
     assert not engine._cleanup_tasks
+
+
+@pytest.mark.asyncio
+async def test_prefill_kv_sources_are_independent_even_for_shared_prefixes():
+    engine = MegatronLLMEngine(_config("prefill"))
+    engine.client = MagicMock()
+    engine._engine_endpoint = _endpoint(dp_size=2)
+    stored = {"block_hashes": [10], "token_ids": [7], "num_block_tokens": [1]}
+    for rank in (1, 0):
+        engine._on_engine_event("stored", {**stored, "dp_rank": rank})
+    sources = await engine.kv_event_sources()
+    assert [src.dp_rank for src in sources] == [0, 1]
+    publishers = [MagicMock(spec=KvEventPublisher) for _ in sources]
+    sources[1].on_ready(publishers[1])
+    engine._on_engine_event("removed", {"dp_rank": 0, "block_hashes": [10]})
+    sources[0].on_ready(publishers[0])
+    for publisher in publishers:
+        publisher.publish_stored.assert_called_once_with(**stored)
+    publishers[0].publish_removed.assert_called_once_with(block_hashes=[10])
+    publishers[1].publish_removed.assert_not_called()
+    engine._on_engine_event("cleared", {"dp_rank": 1})
+    publishers[1].publish_removed.assert_called_once_with(block_hashes=[10])
+    assert publishers[0].publish_removed.call_count == 1

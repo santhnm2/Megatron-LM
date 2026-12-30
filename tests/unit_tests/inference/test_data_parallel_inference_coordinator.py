@@ -236,6 +236,38 @@ class _StubCoordinator:
         return True
 
 
+@pytest.mark.parametrize("rank", [0, 10])
+def test_external_dp_placement_preserves_identity_and_load(rank):
+    client = InferenceClient.__new__(InferenceClient)
+    client.next_request_id = 5
+    client._submit_stream = lambda frames, request_id: frames
+    frames = client.add_request_streaming([1, 2], SamplingParams(), target_dp_rank=rank)
+    assert msgpack.unpackb(frames[2]) is None
+    identity = f"mp-coord-{rank}".encode()
+    coordinator = _StubCoordinator(identity)
+    coordinator.prefix_caching_coordinator_policy = None
+    coordinator.schedule_records = None
+    HANDLERS[Headers.SUBMIT_REQUEST](
+        coordinator, b"client-0", msgpack.unpackb(frames[0]), frames[1:]
+    )
+    assert coordinator.request_id_to_rank == {100: identity}
+    assert coordinator._pending_counts.tolist() == [1]
+    [(dest, outgoing)] = coordinator.sent
+    assert dest == identity and outgoing[1] == frames[1]
+    assert len(msgpack.unpackb(outgoing[0])) == 4
+
+
+@pytest.mark.parametrize("rank", [-1, 1, True, "0", None])
+def test_external_dp_placement_rejects_invalid_or_disconnected_rank(rank):
+    coordinator = _StubCoordinator(b"mp-coord-0")
+    coordinator.router_socket = unittest.mock.Mock()
+    metadata = [Headers.SUBMIT_REQUEST.value, 5, {}, None, rank]
+    HANDLERS[Headers.SUBMIT_REQUEST](coordinator, b"client-0", metadata, [b""] * 4)
+    assert not coordinator.sent and not coordinator.request_id_to_client_id
+    _, payload = coordinator.router_socket.send_multipart.call_args.args[0]
+    assert msgpack.unpackb(payload)[:2] == [Headers.REQUEST_ERROR.value, 5]
+
+
 @pytest.mark.parametrize("native_disaggregation", [False, True])
 def test_kv_handoff_round_trip_keeps_prompt_in_its_own_frame(native_disaggregation):
     """Client -> coordinator -> engine for a KV handoff, asserting the framing.

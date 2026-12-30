@@ -11,7 +11,7 @@ import torch.distributed as dist
 
 from megatron.core.inference.engine_endpoint import InferenceEngineEndpoint
 from megatron.core.inference.engines.dynamic_engine import DynamicInferenceEngine
-from megatron.core.utils import get_pg_size
+from megatron.core.utils import get_pg_rank, get_pg_size
 from megatron.inference.integrations.dynamo.args import add_engine_service_args
 from megatron.inference.integrations.dynamo.dynamic_engine import DynamoDynamicInferenceEngine
 from megatron.inference.integrations.dynamo.telemetry import EngineEventReporter
@@ -67,7 +67,15 @@ async def _serve() -> None:
     reporter = EngineEventReporter(engine, args.dynamo_parent_event_address)
     if disaggregated:
         engine.set_progress_callback(lambda: reporter.observe("progress", {}))
-    reporter.start()
+    # One complete expert replica can contain several attention DP ranks.
+    # The request coordinator addresses the latter. Keep decode placement local.
+    pg = engine.pg_collection
+    prefill = args.role == "prefill"
+    routing_size = get_pg_size(pg.dp) if prefill else replica_count
+    if prefill and get_pg_rank(pg.tp) == 0 and get_pg_rank(pg.pp) == 0:
+        reporter.start(dp_rank=get_pg_rank(pg.dp))
+    elif not prefill:
+        reporter.start()
 
     try:
         address = await engine.start_listening_to_data_parallel_coordinator(
@@ -75,7 +83,7 @@ async def _serve() -> None:
         )
         if dist.get_rank() == 0:
             endpoint = InferenceEngineEndpoint.from_engine(
-                address, engine, logical_data_parallel_size=replica_count
+                address, engine, logical_data_parallel_size=routing_size
             )
             reporter.observe("ready", endpoint.to_dict())
         await engine.engine_loop_task

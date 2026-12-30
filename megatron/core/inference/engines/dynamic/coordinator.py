@@ -35,6 +35,7 @@ from megatron.core.inference.inference_request import (
     resolve_multimodal_data_for_engine,
 )
 from megatron.core.inference.media_preprocessing import get_media_token_ids
+from megatron.core.inference.routing import dp_engine_identity
 from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.inference.utils import await_process_call
 from megatron.core.utils import (
@@ -352,7 +353,9 @@ class CoordinatorMixin:
         torch.distributed.broadcast_object_list(bcast, src=mp_src, group=mp_group)
         [mp_req_addr] = bcast
 
-        identity = disagg_config.identity if disagg_config is not None else f'mp-coord-{dp_rank}'
+        identity = (
+            disagg_config.identity if disagg_config is not None else dp_engine_identity(dp_rank)
+        )
         if self.is_mp_coordinator:
             # 1. Create dealer sockets where tp_rank = 0 and pp_rank = 0
             #    These will receive requests from an InferenceCoordinator.

@@ -262,7 +262,14 @@ class InferenceClient:
         return request_id, self._submit_request(frames, request_id)
 
     def _pack_submit_frames(
-        self, request_id, prompt, sampling_params, multi_modal_data, *, offload_params=None
+        self,
+        request_id,
+        prompt,
+        sampling_params,
+        multi_modal_data,
+        *,
+        offload_params=None,
+        target_dp_rank=None,
     ):
         """Build the multipart frames for a SUBMIT_REQUEST.
 
@@ -313,17 +320,27 @@ class InferenceClient:
             else None
         )
         media_meta, media_payload = split_multimodal_data(serialized_multi_modal_data)
+        metadata = [
+            Headers.SUBMIT_REQUEST.value,
+            request_id,
+            sampling_params.serialize(),
+            media_meta,
+        ]
+        if target_dp_rank is not None:
+            # Placement has already been decided. Keep the original wire format for
+            # ordinary clients and avoid computing unused coordinator hashes.
+            metadata.append(target_dp_rank)
+            hashes = None
+        else:
+            hashes = self._block_hashes(prompt, expandable_token_ids)
         return [
-            msgpack.packb(
-                [Headers.SUBMIT_REQUEST.value, request_id, sampling_params.serialize(), media_meta],
-                use_bin_type=True,
-            ),
+            msgpack.packb(metadata, use_bin_type=True),
             self._pack_prompt(prompt),
             # Routing hashes, when the caller computed them. None means it did
             # not, and the coordinator hashes the prompt itself -- deliberately
             # distinct from an empty list, which means the caller hashed and the
             # prompt was shorter than one block.
-            msgpack.packb(self._block_hashes(prompt, expandable_token_ids), use_bin_type=True),
+            msgpack.packb(hashes, use_bin_type=True),
             msgpack.packb(media_payload, use_bin_type=True),
             msgpack.packb(offload_params, use_bin_type=True),
         ]
@@ -515,6 +532,7 @@ class InferenceClient:
         *,
         multi_modal_data=None,
         offload_params: Optional[dict] = None,
+        target_dp_rank: Optional[int] = None,
     ) -> AsyncStream[dict]:
         """Submit a streaming inference request.
 
@@ -547,6 +565,8 @@ class InferenceClient:
                     or modeling formats.
             offload_params: Opaque JSON/msgpack-compatible metadata forwarded
                 to the engine's payload stager.
+            target_dp_rank: Explicit engine rank selected by an external router.
+                Leave unset to let the coordinator choose.
 
         Returns:
             AsyncStream[dict]: Per-step partial and final reply frames.
@@ -555,7 +575,12 @@ class InferenceClient:
         request_id = self.next_request_id
         self.next_request_id += 1
         frames = self._pack_submit_frames(
-            request_id, prompt, sampling_params, multi_modal_data, offload_params=offload_params
+            request_id,
+            prompt,
+            sampling_params,
+            multi_modal_data,
+            offload_params=offload_params,
+            target_dp_rank=target_dp_rank,
         )
         return self._submit_stream(frames, request_id)
 

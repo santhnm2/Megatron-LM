@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Private engine-event transport between Megatron rank zero and its parent."""
+"""Private engine-event transport between Megatron leaders and their parent."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import zmq
 
 
 class EngineEventReporter:
-    """Queue rank-zero engine events for the parent-owned socket."""
+    """Queue leader events for the parent-owned socket."""
 
     def __init__(self, engine, parent_address: str) -> None:
         self.engine = engine
@@ -25,10 +25,16 @@ class EngineEventReporter:
         self._ready = queue.Queue(maxsize=1)
         self._thread = None
 
-    def start(self) -> None:
-        if self.engine.rank != 0:
+    def start(self, *, dp_rank: int | None = None) -> None:
+        """Report one prefill DP leader's events, or global rank zero by default."""
+        if dp_rank is None and self.engine.rank != 0:
             return
-        self.engine.context.dynamo_helper.add_kv_event_listener(self.observe)
+
+        def observe_kv(kind, payload):
+            # Leave the original payload untouched for other cache listeners.
+            self.observe(kind, {**payload, "dp_rank": dp_rank} if dp_rank is not None else payload)
+
+        self.engine.context.dynamo_helper.add_kv_event_listener(observe_kv)
         self._thread = threading.Thread(
             target=self._run, daemon=True, name="megatron-engine-event-reporter"
         )
@@ -79,7 +85,7 @@ class EngineEventReporter:
 
 
 class EngineEventReceiver:
-    """Own the parent endpoint receiving rank-zero engine events."""
+    """Own the parent endpoint receiving engine events."""
 
     def __init__(
         self, callback: Callable[[str, dict], None], bind_host: str, bind_port: int | None = None

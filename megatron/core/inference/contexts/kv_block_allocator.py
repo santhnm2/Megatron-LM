@@ -124,8 +124,8 @@ class KVBlockAllocator:
         return 0
 
     def get_paused_used(self):
-        """Compute number of paused blocks used."""
-        if self.pc_state is None:
+        """Compute physical GPU blocks still held by paused requests."""
+        if self.pc_state is None and getattr(self.context, "request_offload", None) is None:
             return (
                 self.context.request_kv_block_counts[: self.context.paused_request_count]
                 .sum()

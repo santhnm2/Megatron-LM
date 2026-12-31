@@ -60,6 +60,8 @@ def _make_context(
     max_tokens: int = 256,
     multi_latent_attention: bool = False,
     enable_chunked_prefill: bool = False,
+    request_offload_gb: float = 0,
+    enable_prefix_caching: bool = False,
 ) -> DynamicInferenceContext:
     """Build a real `DynamicInferenceContext`, MTP-KV-enabled unless a gate is switched off."""
     if is_hybrid_model:
@@ -87,7 +89,10 @@ def _make_context(
             max_sequence_length=MAX_SEQUENCE_LENGTH,
             use_cuda_graphs_for_non_decode_steps=True,
             buffer_size_gb=0.1,
-            paused_buffer_size_gb=0.02,
+            paused_buffer_size_gb=0 if request_offload_gb else 0.02,
+            request_offload_gb=request_offload_gb,
+            disaggregation_role="decode" if request_offload_gb else None,
+            enable_prefix_caching=enable_prefix_caching,
             block_size_tokens=BLOCK_SIZE_TOKENS,
             max_tokens=max_tokens,
             max_requests=max_requests,
@@ -1405,6 +1410,126 @@ class TestMtpSpareBlockLifecycle:
         assert self._reserved_blocks(context, row)
         self._assert_main_token_mapping(context)
         context.kv_block_allocator.release_memory_blocks(held[1:])
+
+    @pytest.mark.parametrize("hybrid", [False, True])
+    def test_request_offload_round_trip(self, hybrid):
+        """Reassign and overwrite the old pages, then retire the live row and resume."""
+        ctx = _make_context(request_offload_gb=0.001, is_hybrid_model=hybrid)
+        ctx.add_request(self._request(ctx, 21, request_id=1))
+        ctx.add_request(self._request(ctx, 7, request_id=2))
+        alloc = ctx.kv_block_allocator
+        held = alloc.allocate_memory_blocks(alloc.pool_avail).clone()
+        original = self._row_blocks(ctx, 0)
+        if hybrid:
+            slot = int(ctx.mamba_metadata.request_to_mamba_state_idx[0])
+        for i, block in enumerate(original):
+            ctx.memory_buffer[:, :, block].normal_()
+        expected = ctx.memory_buffer[:, :, original].clone()
+        self._step(ctx, [1, 1])
+        assert ctx.paused_request_count == 1 and ctx.request_offload.used == 2
+        assert self._row_blocks(ctx, 0) == [-1, -1, original[-1]]
+        assert alloc.get_paused_used() == 1
+        assert ctx.paused_tokens.tolist() == [100]
+        assert ctx.paused_speculative_tokens.tolist() == [[101], [101]]
+        reused = alloc.allocate_memory_blocks(2).clone()
+        assert set(reused.tolist()) == set(original[:-1])
+        ctx.memory_buffer[:, :, reused.tolist()] = 0
+        alloc.release_memory_blocks(held[:3])
+        self._step(ctx, [0])
+        assert ctx.paused_request_count == 0 and not ctx.request_offload.records
+        assert ctx.request_offload.used == 0 and ctx.total_request_count == 1
+        assert int(ctx.request_ids[0]) == 1
+        restored = self._row_blocks(ctx, 0)
+        assert len(restored) == 4
+        assert torch.equal(ctx.memory_buffer[:, :, restored[:3]], expected)
+        assert ctx.token_to_input_ids[:3].tolist() == [100, 101, 101]
+        if hybrid:
+            assert int(ctx.mamba_metadata.request_to_mamba_state_idx[0]) == slot
+        self._assert_main_token_mapping(ctx)
+        alloc.release_memory_blocks(held[3:])
+        alloc.release_memory_blocks(reused)
+        self._step(ctx, [0])
+        assert alloc.pool_avail == alloc.pool_size - 1
+
+    def test_request_offload_shared_and_registered_pages(self):
+        ctx = _make_context(request_offload_gb=0.001, enable_prefix_caching=True)
+        alloc = ctx.kv_block_allocator
+        ids = alloc.allocate_memory_blocks(4).clone()
+        _seed_requests(ctx, [ids.tolist()])
+        ctx.request_ids[0] = 123
+        ctx.request_query_lengths[0] = 29
+        ctx.request_kv_block_counts[0] = 4
+        ctx.request_last_kv_block_id[0] = ids[-1]
+        ctx.paused_request_count = 1
+        alloc.register_kv_block_hashes(ids[:2].tolist(), [100, 200], parent_hashes=[0, 100])
+        alloc.retain_memory_blocks([int(ids[0])])
+        offload = ctx.request_offload
+        assert offload.try_park(ctx)
+        assert self._row_blocks(ctx, 0) == [int(ids[0]), -1, -1, int(ids[-1])]
+        assert alloc.pc_state.block_ref_counts[ids[0]] == 2
+        assert alloc.pc_state.block_ref_counts[ids[1]] == 0
+        offload.restore_suffix(ctx, 0)
+        restored = self._row_blocks(ctx, 0)
+        assert len(set(restored)) == 4 and min(restored) >= 0
+        assert alloc.pc_state.block_ref_counts[restored].tolist() == [2, 1, 1, 1]
+        assert alloc.pc_state.block_hashes[restored[1]] == -1
+
+    def test_request_offload_lifo_and_index_keys(self):
+        from megatron.core.inference.contexts.request_offload import RequestOffload
+
+        ctx = _make_context(request_offload_gb=0.001)
+        ctx.add_request(self._request(ctx, 21, request_id=1))
+        ctx.add_request(self._request(ctx, 13, request_id=2))
+        ctx.paused_request_count = 2
+        ctx.cache_dsa_indexer_keys = True
+        ctx.dsa_memory_buffer = torch.randn(
+            2, ctx.kv_block_allocator.pool_size, 8, 4, device=ctx.memory_buffer.device
+        )
+        offload = ctx.request_offload = RequestOffload(ctx, 1 << 20)
+        offload.chunk = 1
+        expected = [ctx.dsa_memory_buffer[:, self._row_blocks(ctx, r)].clone() for r in range(2)]
+        old = self._row_blocks(ctx, 0)[:-1] + self._row_blocks(ctx, 1)[:-1]
+        assert offload.try_park(ctx) and offload.try_park(ctx)
+        assert offload.used == 3
+        ctx.dsa_memory_buffer[:, old] = 0
+        for row in (1, 0):
+            offload.restore_suffix(ctx, row)
+            assert offload.used == 2 * row
+            assert torch.equal(ctx.dsa_memory_buffer[:, self._row_blocks(ctx, row)], expected[row])
+        assert offload.try_park(ctx)
+        ctx.cache_dsa_indexer_keys = False
+        ctx.reset_metadata()
+        assert not offload.records and offload.used == 0
+
+    def test_request_offload_budget_exhausted(self):
+        ctx = _make_context(request_offload_gb=0.001)
+        ctx.request_offload.capacity = 1
+        ctx.add_request(self._request(ctx, 21, request_id=1))
+        ctx.add_request(self._request(ctx, 7, request_id=2))
+        alloc = ctx.kv_block_allocator
+        held = alloc.allocate_memory_blocks(alloc.pool_avail).clone()
+        self._step(ctx, [1, 1])
+        assert ctx.paused_request_count == ctx.request_offload.used == 0
+        assert ctx.total_request_count == 1 and int(ctx.request_ids[0]) == 2
+        alloc.release_memory_blocks(held)
+        self._step(ctx, [0])
+        assert alloc.pool_avail == alloc.pool_size - 1
+
+    def test_request_offload_progress_when_all_paused(self):
+        ctx = _make_context(request_offload_gb=0.001)
+        for request_id in [1, 2]:
+            ctx.add_request(self._request(ctx, 21, request_id=request_id))
+        alloc = ctx.kv_block_allocator
+        held = alloc.allocate_memory_blocks(alloc.pool_avail).clone()
+        self._step(ctx, [1, 1])
+        assert ctx.total_request_count == 2 and ctx.paused_request_count == 1
+        assert ctx.request_offload.used == 2
+        self._step(ctx, [0])
+        assert ctx.total_request_count == 1 and ctx.paused_request_count == 0
+        assert ctx.request_offload.used == 0
+        alloc.release_memory_blocks(held)
+        self._step(ctx, [0])
+        assert alloc.pool_avail == alloc.pool_size - 1
 
     def test_async_prepare_checks_draft_headroom_before_mutating_state(self):
         context = _make_context()

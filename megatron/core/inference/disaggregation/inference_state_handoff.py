@@ -1214,6 +1214,11 @@ class InferenceStateHandoffMixin:
         Side: decode engine; pull and push transport paths.
         """
 
+        # Let the live batch drain before consuming space needed to restore host KV.
+        offload = getattr(self.context, "request_offload", None)
+        if offload is not None and offload.records:
+            return False
+
         # Recovery publishes prefix hashes before its forward completes. Do not
         # reuse those blocks or reserve a later chunk's hashes until it finishes.
         if self.context.num_prefill_requests or self.context.chunked_prefill_request_id != -1:

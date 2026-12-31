@@ -528,6 +528,9 @@ class InferenceConfig:
     buffer size of `buffer_size_gb + paused_buffer_size_gb`.
     """
 
+    request_offload_gb: float = 0.0
+    """Pinned CPU GiB per decode rank for paused requests. Zero disables offload."""
+
     paused_buffer_size_gb: Optional[int] = None
     """
     Memory used to derive the paused-request block retention budget. This does not reserve blocks

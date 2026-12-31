@@ -20,6 +20,7 @@ from megatron.core.inference.batch_dimensions_utils import (
     InferenceBatchDimensions,
 )
 from megatron.core.inference.config import AsyncScheduleMode, InferenceConfig, KVCacheManagementMode
+from megatron.core.inference.contexts.request_offload import RequestOffload
 from megatron.core.inference.disaggregation.transfer_memory import create_transfer_mem_pool
 from megatron.core.inference.inference_request import DynamicInferenceRequest
 from megatron.core.inference.moe import InferenceGroupedGemmBackend
@@ -429,6 +430,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
     TOKEN_ROUNDER = _TOKEN_ROUNDER
     REQUEST_ROUNDER = 4
     TMS_TAG = "inference_context"
+    request_offload: Optional[RequestOffload] = None
 
     # True when any pipeline stage holds recurrent (Mamba/GDN) layers. `__init__` sets it
     # from a pipeline collective; the default describes an attention-only model.
@@ -1424,10 +1426,33 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         # initialize_all_tensors() when num_speculative_tokens > 0.
         self.mtp_decoder_hidden_states = None
 
+        budget = inference_config.request_offload_gb
+        if budget < 0 or not math.isfinite(budget):
+            raise ValueError("Expected a finite non-negative request offload budget")
+        if budget and inference_config.disaggregation_role != "prefill":
+            if (
+                inference_config.disaggregation_role != "decode"
+                or model_config.pipeline_model_parallel_size != 1
+                or self.unified_memory_level
+                or self.kv_cache_management_mode != KVCacheManagementMode.PERSIST
+                or self.kv_block_allocator.paused_limit
+                or self.cache_mla_latent
+                or (self.cache_dsa_indexer_keys and self.dsa_indexer_key_dtype == "nvfp4")
+                or self.moe_enable_routing_replay
+                or inference_config.mamba_replay_ssm
+            ):
+                raise ValueError(
+                    "Request offload requires PP1 decode, persistent GPU KV, no paused GPU "
+                    "budget, no MLA, no packed DSA and no replay"
+                )
+
         # Allocate GPU state.
         self.is_tensor_state_allocated = False
         self._bookkeeping_no_real_work = False
         self.initialize_all_tensors()
+
+        if budget and inference_config.disaggregation_role == "decode":
+            self.request_offload = RequestOffload(self, int(budget * 1024**3))
 
         # Print info.
         pool_size = self.kv_block_allocator.pool_size
@@ -4360,6 +4385,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             self.lifetime_prefill_token_count = 0
             self.async_sched_step_count = 0
             self.async_sched_compaction_step_count = 0
+        if self.request_offload is not None:
+            self.request_offload.discard_suffix(0)
         self.paused_request_count = 0
         self.batch_dimensions = InferenceBatchDimensions(
             token_count=0, prefill_req_count=0, decode_req_count=0
@@ -5337,6 +5364,9 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             return releasable_counts
 
         if not self.enable_prefix_caching:
+            if self.request_offload is not None and self.request_offload.records:
+                rows = self.request_to_kv_block_ids[request_start_idx:request_end_idx]
+                return [0, *(rows >= 0).sum(dim=1).flip(0).cumsum(0).tolist()]
             suffix_block_counts = (
                 self.request_kv_block_counts[request_start_idx:request_end_idx]
                 .flip(dims=[0])
@@ -5373,6 +5403,18 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         )
         return releases_by_suffix.cumsum(dim=0).tolist()
 
+    def _paused_block_demand(self, active_count: int) -> Tensor:
+        """Charge paused rows for restoring missing pages before allocating lookahead."""
+        needs = self._next_decode_block_counts(slice(0, self.paused_request_count))
+        if self.request_offload is not None and self.request_offload.records:
+            records = self.request_offload.records
+            for row, record in enumerate(records):
+                needs[row] += record.columns.numel()
+            # Leave one growth page per live row to avoid immediate repeated spills.
+            # Cumulative demand is computed from the right. Charge this reserve once.
+            needs[len(records) - 1] += active_count
+        return needs
+
     def resume_paused_requests(
         self, active_request_count: int, newly_paused_request_ids: Optional[torch.Tensor]
     ) -> tuple[int, Optional[torch.Tensor]]:
@@ -5392,9 +5434,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         if self.paused_request_count > 0:
             # Check which paused requests will actually need a new block upon
             # resuming. Flip before cumsum because requests resume from the right.
-            needs_new_block = self._next_decode_block_counts(
-                slice(0, self.paused_request_count)
-            ).flip(dims=[0])
+            needs_new_block = self._paused_block_demand(active_request_count).flip(dims=[0])
 
             # Constrain resumptions by the maximum allowed active requests and tokens
             max_allowed_active = min(
@@ -5423,6 +5463,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             resume_end = self.paused_request_count + resume_request_count
             resumed_request_ids = self.request_ids[resume_start:resume_end]
 
+            if self.request_offload is not None:
+                self.request_offload.restore_suffix(self, resume_start)
             resume_slice = slice(resume_start, resume_end)
             if self.enable_mtp_kv_cache:
                 self._allocate_mtp_decode_blocks(resume_slice)
@@ -5486,7 +5528,19 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         allowed_to_resume = max(0, max_allowed_active - active_request_count)
 
         # Budget the same block counts as resume, including MTP draft lookahead.
-        needs_new_block = self._next_decode_block_counts(slice(0, self.paused_request_count))
+        offload = self.request_offload
+        if offload is not None and self.paused_request_count:
+            retained_paused_request_count = offload.park_overflow(
+                self, active_request_count, allowed_to_resume
+            )
+            if (
+                active_request_count
+                and self.chunked_prefill_request_id == -1
+                and retained_paused_request_count == self.paused_request_count
+            ):
+                return None
+
+        needs_new_block = self._paused_block_demand(active_request_count)
         block_count_avail = self.kv_block_allocator.get_allocatable_count()
 
         def plan_eviction(retained: int) -> Optional[int]:
@@ -5557,6 +5611,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         evict_request_ids = self.request_ids[evict_start_idx:evict_end_idx].clone()
 
         # Release memory.
+        if offload is not None:
+            offload.discard_suffix(evict_start_idx)
         self.release_memory_blocks_from_request_indexes(evict_request_idxs)
 
         # Move evicted requests to the right of active requests, while minimizing

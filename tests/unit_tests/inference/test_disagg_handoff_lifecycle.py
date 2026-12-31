@@ -1092,6 +1092,20 @@ def test_import_waits_for_recovery_prefill(handoff_loop, prefills, chunked_id):
     assert engine._pending_kv_imports[0].request_id == 7
 
 
+def test_request_offload_defers_new_handoff_until_resume(handoff_loop):
+    engine = _HandoffHarness(handoff_loop)
+    engine.context.request_offload = SimpleNamespace(records=[object()])
+    engine.add_request_with_kv_handoff(
+        7, [1, 2, 3, 4], SamplingParams(num_tokens_to_generate=3), {"resume_tokens": [99]}, [100]
+    )
+    assert not engine._pending_kv_imports
+    assert not engine._pending_handoff_hash_owners
+    assert not engine._kv_transfer_agent.calls
+    engine.context.request_offload.records.clear()
+    assert engine._drain_deferred_kv_handoffs() == 1
+    assert engine._pending_kv_imports[0].request_id == 7
+
+
 def test_matching_inflight_prefix_waits_for_hash_owner(handoff_loop):
     engine = _HandoffHarness(handoff_loop)
     params = SamplingParams(num_tokens_to_generate=2)
